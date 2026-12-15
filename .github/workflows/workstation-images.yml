@@ -68,7 +68,7 @@ jobs:
       - name: Install Podman and QEMU multi-arch emulation
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends podman qemu-user-static
+          sudo apt-get install -y podman qemu-user-binfmt || sudo apt-get install -y podman qemu-user-static
           podman --version
 
       - name: Log in to GHCR via Podman
@@ -124,7 +124,7 @@ jobs:
       - name: Install Podman and QEMU multi-arch emulation
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends podman qemu-user-static
+          sudo apt-get install -y podman qemu-user-binfmt || sudo apt-get install -y podman qemu-user-static
 
       - name: Log in to GHCR via Podman
         if: github.event.inputs.push_images != 'false'
@@ -175,7 +175,7 @@ jobs:
       - name: Install Podman and QEMU multi-arch emulation
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends podman qemu-user-static
+          sudo apt-get install -y podman qemu-user-binfmt || sudo apt-get install -y podman qemu-user-static
 
       - name: Log in to GHCR via Podman
         if: github.event.inputs.push_images != 'false'
