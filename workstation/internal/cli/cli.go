@@ -1,0 +1,863 @@
+package cli
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"sort"
+	"strings"
+
+	"github.com/aits/workstation/internal/config"
+	"github.com/aits/workstation/internal/container"
+	"github.com/aits/workstation/internal/profile"
+	"github.com/aits/workstation/internal/runtime"
+)
+
+// Version is overridden at build time via -ldflags.
+var Version = "0.1.0-dev"
+
+// App encapsulates the AITS Workstation CLI.
+type App struct {
+	Stdout         io.Writer
+	Stderr         io.Writer
+	Stdin          io.Reader
+	Version        string
+	ConfigPath     string
+	RuntimeFactory func(cfg *config.Config) (runtime.Runtime, error)
+}
+
+// NewApp constructs a production CLI App.
+func NewApp() *App {
+	return &App{
+		Stdout:  os.Stdout,
+		Stderr:  os.Stderr,
+		Stdin:   os.Stdin,
+		Version: Version,
+	}
+}
+
+// Run executes the CLI with args (excluding argv[0]) and returns an exit code.
+func (a *App) Run(ctx context.Context, args []string) int {
+	st := NewStyler(a.Stdout)
+	if len(args) == 0 {
+		a.printRootHelp(st)
+		return 0
+	}
+
+	cmd := args[0]
+	rest := args[1:]
+
+	var err error
+	switch cmd {
+	case "-h", "--help", "help":
+		a.printRootHelp(st)
+		return 0
+	case "version", "--version", "-v":
+		fmt.Fprintf(a.Stdout, "aits workstation %s\n", a.version())
+		return 0
+	case "start":
+		err = a.cmdStart(ctx, st, rest)
+	case "stop":
+		err = a.cmdStop(ctx, st, rest)
+	case "restart":
+		err = a.cmdRestart(ctx, st, rest)
+	case "exec":
+		err = a.cmdExec(ctx, st, rest)
+	case "rm", "remove":
+		err = a.cmdRemove(ctx, st, rest)
+	case "ls", "list", "ps":
+		err = a.cmdList(ctx, st, rest)
+	case "info":
+		err = a.cmdInfo(ctx, st, rest)
+	case "image", "images":
+		err = a.cmdImage(ctx, st, rest)
+	case "profile", "profiles":
+		err = a.cmdProfile(st, rest)
+	case "config":
+		err = a.cmdConfig(st, rest)
+	default:
+		err = fmt.Errorf("unknown command %q (run `aits --help` for usage)", cmd)
+	}
+
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		errSt := NewStyler(a.Stderr)
+		fmt.Fprintf(a.Stderr, "%s %v\n", errSt.Red("error:"), err)
+		return 1
+	}
+	return 0
+}
+
+func (a *App) version() string {
+	if a.Version != "" {
+		return a.Version
+	}
+	return Version
+}
+
+func (a *App) loadConfig() (*config.Config, string, error) {
+	path := a.ConfigPath
+	if path == "" {
+		var err error
+		path, err = config.ConfigPath()
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	cfg, err := config.Load(path)
+	if err != nil {
+		return nil, path, err
+	}
+	return cfg, path, nil
+}
+
+func (a *App) newManager() (*container.Manager, *config.Config, error) {
+	cfg, _, err := a.loadConfig()
+	if err != nil {
+		return nil, nil, err
+	}
+	var rt runtime.Runtime
+	if a.RuntimeFactory != nil {
+		rt, err = a.RuntimeFactory(cfg)
+	} else {
+		rtName, detErr := config.DetectRuntime(cfg.Runtime, nil)
+		if detErr != nil {
+			return nil, nil, detErr
+		}
+		execImpl := &runtime.ExecExecutor{
+			Stdin:  a.Stdin,
+			Stdout: a.Stdout,
+			Stderr: a.Stderr,
+		}
+		rt, err = runtime.NewCLIRuntime(runtime.Kind(rtName), execImpl)
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	return container.NewManager(cfg, rt), cfg, nil
+}
+
+// --- Commands ---
+
+func (a *App) cmdStart(ctx context.Context, st Styler, args []string) error {
+	fs := flag.NewFlagSet("start", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+
+	var (
+		image       string
+		profileRef  string
+		vpnPath     string
+		gui         bool
+		desktop     bool
+		desktopPort int
+		logFlag     bool
+		logMethod   string
+		logCompress bool
+		network     string
+		cwd         bool
+		shell       string
+		tz          string
+		detach      bool
+		mounts      stringSliceFlag
+		devices     stringSliceFlag
+		caps        stringSliceFlag
+		envs        stringSliceFlag
+	)
+
+	fs.StringVar(&image, "image", "", "Container image (e.g. aits/ad:latest)")
+	fs.StringVar(&profileRef, "profile", "", "Declarative YAML profile (<name> or <source>/<name>)")
+	fs.StringVar(&vpnPath, "vpn", "", "Path to OpenVPN (.ovpn) or WireGuard (.conf) config")
+	fs.BoolVar(&gui, "gui", false, "Enable native X11/Wayland GUI forwarding")
+	fs.BoolVar(&desktop, "desktop", false, "Enable containerized XFCE + noVNC desktop")
+	fs.IntVar(&desktopPort, "desktop-port", container.DefaultDesktopPort, "Localhost port for noVNC desktop")
+	fs.BoolVar(&logFlag, "log", false, "Record shell session logs to /workspace/logs")
+	fs.StringVar(&logMethod, "log-method", "", "Session log recorder: asciinema or script")
+	fs.BoolVar(&logCompress, "log-compress", false, "Compress recorded session logs with gzip")
+	fs.StringVar(&network, "network", "", "Container network mode (bridge, host, or custom network)")
+	fs.BoolVar(&cwd, "cwd", false, "Mount current working directory as /workspace")
+	fs.Var(&mounts, "mount", "Extra bind mount host:container[:ro|rw] (repeatable)")
+	fs.Var(&devices, "device", "Host device passthrough e.g. /dev/bus/usb (repeatable)")
+	fs.Var(&caps, "cap", "Extra Linux capability e.g. NET_RAW (repeatable)")
+	fs.Var(&envs, "env", "Environment variable KEY=VALUE (repeatable)")
+	fs.StringVar(&shell, "shell", "", "Interactive shell inside container (default: /bin/zsh)")
+	fs.StringVar(&tz, "tz", "", "Container timezone (e.g. UTC, America/New_York)")
+	fs.BoolVar(&detach, "detach", false, "Start container in background without attaching shell")
+
+	fs.Usage = func() {
+		fmt.Fprintf(a.Stderr, "%s\n  aits start <name> [flags]\n\n%s\n", st.Bold("Usage:"), st.Bold("Flags:"))
+		fs.PrintDefaults()
+	}
+
+	reordered := reorderFlags(args, map[string]bool{
+		"gui": true, "desktop": true, "log": true, "log-compress": true,
+		"cwd": true, "detach": true, "h": true, "help": true,
+	})
+	if err := fs.Parse(reordered); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return errors.New("usage: aits start <name> [flags]")
+	}
+	name := fs.Arg(0)
+
+	// Track which bool flags were explicitly passed so we don't clobber profile settings.
+	setFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
+
+	opts := container.StartOptions{
+		Name:        name,
+		Image:       image,
+		ProfileRef:  profileRef,
+		VPNPath:     vpnPath,
+		DesktopPort: desktopPort,
+		Shell:       shell,
+		LogMethod:   logMethod,
+		Network:     network,
+		CWD:         cwd,
+		Mounts:      mounts,
+		Devices:     devices,
+		Caps:        caps,
+		Env:         envs,
+		Timezone:    tz,
+		Detach:      detach,
+	}
+	if setFlags["gui"] {
+		v := gui
+		opts.GUI = &v
+	}
+	if setFlags["desktop"] {
+		v := desktop
+		opts.Desktop = &v
+	}
+	if setFlags["log"] {
+		v := logFlag
+		opts.Log = &v
+	}
+	if setFlags["log-compress"] {
+		v := logCompress
+		opts.LogCompress = &v
+	}
+
+	mgr, _, err := a.newManager()
+	if err != nil {
+		return err
+	}
+
+	meta, err := mgr.Start(ctx, opts)
+	if err != nil {
+		return err
+	}
+
+	if detach || meta.DesktopEnabled {
+		fmt.Fprintf(a.Stdout, "%s Started %s (%s)\n", st.Green("✓"), st.Bold(meta.EngagementName), meta.Image)
+		if meta.WorkspaceHost != "" {
+			fmt.Fprintf(a.Stdout, "  Workspace: %s -> /workspace\n", meta.WorkspaceHost)
+		}
+		if meta.DesktopEnabled {
+			fmt.Fprintf(a.Stdout, "  Desktop:   http://127.0.0.1:%d/vnc.html (password: %s)\n", meta.DesktopPort, st.Yellow(meta.DesktopPassword))
+		}
+	}
+	return nil
+}
+
+func (a *App) cmdStop(ctx context.Context, st Styler, args []string) error {
+	if len(args) < 1 || isHelpArg(args[0]) {
+		return errors.New("usage: aits stop <name>")
+	}
+	mgr, _, err := a.newManager()
+	if err != nil {
+		return err
+	}
+	if err := mgr.Stop(ctx, args[0]); err != nil {
+		return err
+	}
+	fmt.Fprintf(a.Stdout, "%s Stopped %s\n", st.Green("✓"), st.Bold(container.EngagementName(args[0])))
+	return nil
+}
+
+func (a *App) cmdRestart(ctx context.Context, st Styler, args []string) error {
+	if len(args) < 1 || isHelpArg(args[0]) {
+		return errors.New("usage: aits restart <name>")
+	}
+	mgr, _, err := a.newManager()
+	if err != nil {
+		return err
+	}
+	if err := mgr.Restart(ctx, args[0]); err != nil {
+		return err
+	}
+	fmt.Fprintf(a.Stdout, "%s Restarted %s\n", st.Green("✓"), st.Bold(container.EngagementName(args[0])))
+	return nil
+}
+
+func (a *App) cmdExec(ctx context.Context, _ Styler, args []string) error {
+	if len(args) < 1 || isHelpArg(args[0]) {
+		return errors.New("usage: aits exec <name> -- <cmd...>")
+	}
+	name := args[0]
+	cmdArgs := args[1:]
+	if len(cmdArgs) > 0 && cmdArgs[0] == "--" {
+		cmdArgs = cmdArgs[1:]
+	}
+	mgr, _, err := a.newManager()
+	if err != nil {
+		return err
+	}
+	return mgr.Exec(ctx, name, cmdArgs)
+}
+
+func (a *App) cmdRemove(ctx context.Context, st Styler, args []string) error {
+	fs := flag.NewFlagSet("rm", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	var wipeWorkspace bool
+	var force bool
+	fs.BoolVar(&wipeWorkspace, "wipe-workspace", false, "Also delete ~/.aits/workspaces/<name>")
+	fs.BoolVar(&force, "force", false, "Force remove a running container")
+	fs.BoolVar(&force, "f", false, "Force remove a running container (shorthand)")
+
+	reordered := reorderFlags(args, map[string]bool{
+		"wipe-workspace": true, "force": true, "f": true, "h": true, "help": true,
+	})
+	if err := fs.Parse(reordered); err != nil {
+		return err
+	}
+	if fs.NArg() < 1 {
+		return errors.New("usage: aits rm <name> [--wipe-workspace] [--force]")
+	}
+	name := fs.Arg(0)
+
+	mgr, _, err := a.newManager()
+	if err != nil {
+		return err
+	}
+	if err := mgr.Remove(ctx, name, force, wipeWorkspace); err != nil {
+		return err
+	}
+	msg := fmt.Sprintf("%s Removed %s", st.Green("✓"), st.Bold(container.EngagementName(name)))
+	if wipeWorkspace {
+		msg += " (workspace wiped)"
+	}
+	fmt.Fprintln(a.Stdout, msg)
+	return nil
+}
+
+func (a *App) cmdList(ctx context.Context, st Styler, args []string) error {
+	fs := flag.NewFlagSet("ls", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	var all bool
+	fs.BoolVar(&all, "all", true, "Show stopped containers as well")
+	fs.BoolVar(&all, "a", true, "Show stopped containers as well")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	mgr, _, err := a.newManager()
+	if err != nil {
+		return err
+	}
+	list, err := mgr.List(ctx, all)
+	if err != nil {
+		return err
+	}
+	if len(list) == 0 {
+		fmt.Fprintln(a.Stdout, st.Dim("No AITS containers found. Start one with `aits start <name>`."))
+		return nil
+	}
+
+	rows := make([][]string, 0, len(list))
+	for _, c := range list {
+		engName := c.Labels[container.LabelName]
+		if engName == "" {
+			engName = container.EngagementName(c.Name)
+		}
+		var flags []string
+		if c.Labels[container.LabelVPN] != "" {
+			flags = append(flags, "vpn:"+c.Labels[container.LabelVPN])
+		}
+		if c.Labels[container.LabelGUI] != "" {
+			flags = append(flags, "gui:"+c.Labels[container.LabelGUI])
+		}
+		if c.Labels[container.LabelDesktop] == "true" {
+			flags = append(flags, "desktop:"+c.Labels[container.LabelDesktopPort])
+		}
+		if c.Labels[container.LabelLog] == "true" {
+			flags = append(flags, "log")
+		}
+		rows = append(rows, []string{
+			engName,
+			c.State,
+			c.Image,
+			c.Labels[container.LabelProfile],
+			strings.Join(flags, ","),
+			c.Status,
+		})
+	}
+	printTable(a.Stdout, st, []string{"NAME", "STATE", "IMAGE", "PROFILE", "FEATURES", "STATUS"}, rows)
+	return nil
+}
+
+func (a *App) cmdInfo(ctx context.Context, st Styler, args []string) error {
+	fs := flag.NewFlagSet("info", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	var profileRef string
+	fs.StringVar(&profileRef, "profile", "", "Inspect a YAML container profile instead of a container")
+	reordered := reorderFlags(args, map[string]bool{"h": true, "help": true})
+	if err := fs.Parse(reordered); err != nil {
+		return err
+	}
+
+	if profileRef != "" {
+		return a.showProfile(st, profileRef)
+	}
+	if fs.NArg() == 0 {
+		return a.cmdList(ctx, st, nil)
+	}
+
+	name := fs.Arg(0)
+	mgr, _, err := a.newManager()
+	if err != nil {
+		return err
+	}
+	info, err := mgr.Info(ctx, name)
+	if err != nil {
+		return err
+	}
+
+	engName := info.Labels[container.LabelName]
+	if engName == "" {
+		engName = container.EngagementName(info.Name)
+	}
+	fmt.Fprintf(a.Stdout, "%s %s\n", st.BoldCyan("Container:"), st.Bold(engName))
+	fmt.Fprintf(a.Stdout, "  Runtime Name: %s\n", info.Name)
+	fmt.Fprintf(a.Stdout, "  ID:           %s\n", info.ID)
+	fmt.Fprintf(a.Stdout, "  Image:        %s\n", info.Image)
+	fmt.Fprintf(a.Stdout, "  State:        %s\n", info.State)
+	if info.Network != "" {
+		fmt.Fprintf(a.Stdout, "  Network:      %s\n", info.Network)
+	}
+	if info.IPAddress != "" {
+		fmt.Fprintf(a.Stdout, "  IP Address:   %s\n", info.IPAddress)
+	}
+	if ws := info.Labels[container.LabelWorkspace]; ws != "" {
+		fmt.Fprintf(a.Stdout, "  Workspace:    %s -> /workspace\n", ws)
+	}
+	if prof := info.Labels[container.LabelProfile]; prof != "" {
+		fmt.Fprintf(a.Stdout, "  Profile:      %s\n", prof)
+	}
+	if vpn := info.Labels[container.LabelVPN]; vpn != "" {
+		fmt.Fprintf(a.Stdout, "  VPN:          %s (isolated netns)\n", vpn)
+	}
+	if gui := info.Labels[container.LabelGUI]; gui != "" {
+		fmt.Fprintf(a.Stdout, "  GUI:          %s\n", gui)
+	}
+	if info.Labels[container.LabelDesktop] == "true" {
+		port := info.Labels[container.LabelDesktopPort]
+		pass := info.Labels[container.LabelDesktopPass]
+		fmt.Fprintf(a.Stdout, "  Desktop URL:  http://127.0.0.1:%s/vnc.html\n", port)
+		fmt.Fprintf(a.Stdout, "  Desktop Pass: %s\n", st.Yellow(pass))
+	}
+	if info.Labels[container.LabelLog] == "true" {
+		fmt.Fprintf(a.Stdout, "  Logging:      %s (/workspace/logs)\n", info.Labels[container.LabelLogMethod])
+	}
+	if len(info.Mounts) > 0 {
+		fmt.Fprintln(a.Stdout, "  Mounts:")
+		for _, m := range info.Mounts {
+			fmt.Fprintf(a.Stdout, "    - %s\n", m)
+		}
+	}
+	return nil
+}
+
+func (a *App) cmdImage(ctx context.Context, st Styler, args []string) error {
+	if len(args) == 0 || isHelpArg(args[0]) {
+		fmt.Fprintf(a.Stdout, "%s\n  aits image ls [--all]\n  aits image pull <image>\n  aits image build [-f Dockerfile] -t <tag> [context]\n  aits image rm <image> [--force]\n", st.Bold("Usage:"))
+		return nil
+	}
+	sub := args[0]
+	rest := args[1:]
+
+	mgr, _, err := a.newManager()
+	if err != nil {
+		return err
+	}
+	rt := mgr.Runtime
+
+	switch sub {
+	case "ls", "list":
+		fs := flag.NewFlagSet("image ls", flag.ContinueOnError)
+		fs.SetOutput(a.Stderr)
+		var all bool
+		fs.BoolVar(&all, "all", false, "Show all images, not only aits/*")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		filter := "aits/*"
+		if all {
+			filter = ""
+		}
+		imgs, err := rt.Images(ctx, filter)
+		if err != nil {
+			return err
+		}
+		if len(imgs) == 0 {
+			fmt.Fprintln(a.Stdout, st.Dim("No matching images found."))
+			return nil
+		}
+		rows := make([][]string, 0, len(imgs))
+		for _, img := range imgs {
+			rows = append(rows, []string{img.Repository, img.Tag, img.ID, img.Size, img.Created})
+		}
+		printTable(a.Stdout, st, []string{"REPOSITORY", "TAG", "IMAGE ID", "SIZE", "CREATED"}, rows)
+		return nil
+
+	case "pull":
+		if len(rest) < 1 {
+			return errors.New("usage: aits image pull <image>")
+		}
+		return rt.Pull(ctx, rest[0])
+
+	case "build":
+		fs := flag.NewFlagSet("image build", flag.ContinueOnError)
+		fs.SetOutput(a.Stderr)
+		var dockerfile, tag string
+		var noCache bool
+		var buildArgs stringSliceFlag
+		fs.StringVar(&dockerfile, "f", "", "Path to Dockerfile")
+		fs.StringVar(&dockerfile, "file", "", "Path to Dockerfile")
+		fs.StringVar(&tag, "t", "", "Image name and tag (e.g. aits/base:latest)")
+		fs.StringVar(&tag, "tag", "", "Image name and tag")
+		fs.BoolVar(&noCache, "no-cache", false, "Do not use cache when building image")
+		fs.Var(&buildArgs, "build-arg", "Build-time variable KEY=VALUE (repeatable)")
+
+		reordered := reorderFlags(rest, map[string]bool{"no-cache": true, "h": true, "help": true})
+		if err := fs.Parse(reordered); err != nil {
+			return err
+		}
+		ctxDir := "."
+		if fs.NArg() > 0 {
+			ctxDir = fs.Arg(0)
+		}
+		baMap := map[string]string{}
+		for _, kv := range buildArgs {
+			parts := strings.SplitN(kv, "=", 2)
+			if len(parts) != 2 {
+				return fmt.Errorf("invalid --build-arg %q: expected KEY=VALUE", kv)
+			}
+			baMap[parts[0]] = parts[1]
+		}
+		return rt.Build(ctx, runtime.BuildSpec{
+			ContextDir: ctxDir,
+			Dockerfile: dockerfile,
+			Tag:        tag,
+			BuildArgs:  baMap,
+			NoCache:    noCache,
+		})
+
+	case "rm", "remove":
+		fs := flag.NewFlagSet("image rm", flag.ContinueOnError)
+		fs.SetOutput(a.Stderr)
+		var force bool
+		fs.BoolVar(&force, "force", false, "Force image removal")
+		fs.BoolVar(&force, "f", false, "Force image removal")
+		reordered := reorderFlags(rest, map[string]bool{"force": true, "f": true, "h": true, "help": true})
+		if err := fs.Parse(reordered); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: aits image rm <image> [--force]")
+		}
+		if err := rt.RemoveImage(ctx, fs.Arg(0), force); err != nil {
+			return err
+		}
+		fmt.Fprintf(a.Stdout, "%s Removed image %s\n", st.Green("✓"), fs.Arg(0))
+		return nil
+
+	default:
+		return fmt.Errorf("unknown image subcommand %q (expected ls, pull, build, rm)", sub)
+	}
+}
+
+func (a *App) cmdProfile(st Styler, args []string) error {
+	if len(args) == 0 || isHelpArg(args[0]) {
+		fmt.Fprintf(a.Stdout, "%s\n  aits profile ls\n  aits profile show <name>\n  aits profile validate <name|path>\n  aits profile init <name> [--source local] [--force]\n", st.Bold("Usage:"))
+		return nil
+	}
+	sub := args[0]
+	rest := args[1:]
+
+	cfg, _, err := a.loadConfig()
+	if err != nil {
+		return err
+	}
+
+	switch sub {
+	case "ls", "list":
+		list, err := profile.List(cfg.Paths.Profiles)
+		if err != nil {
+			return err
+		}
+		if len(list) == 0 {
+			fmt.Fprintln(a.Stdout, st.Dim("No profiles found. Create one with `aits profile init <name>`."))
+			return nil
+		}
+		rows := make([][]string, 0, len(list))
+		for _, p := range list {
+			rows = append(rows, []string{p.Source + "/" + p.Name, p.Image, p.Network, p.Description})
+		}
+		printTable(a.Stdout, st, []string{"PROFILE", "IMAGE", "NETWORK", "DESCRIPTION"}, rows)
+		return nil
+
+	case "show":
+		if len(rest) < 1 {
+			return errors.New("usage: aits profile show <name>")
+		}
+		return a.showProfile(st, rest[0])
+
+	case "validate":
+		if len(rest) < 1 {
+			return errors.New("usage: aits profile validate <name|path>")
+		}
+		p, err := profile.Find(cfg.Paths.Profiles, rest[0])
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(a.Stdout, "%s Profile %s is valid and secret-free (%s)\n", st.Green("✓"), st.Bold(p.Source+"/"+p.Name), p.FilePath)
+		return nil
+
+	case "init":
+		fs := flag.NewFlagSet("profile init", flag.ContinueOnError)
+		fs.SetOutput(a.Stderr)
+		var source string
+		var force bool
+		fs.StringVar(&source, "source", "local", "Profile source namespace (directory under profiles/)")
+		fs.BoolVar(&force, "force", false, "Overwrite existing profile")
+		reordered := reorderFlags(rest, map[string]bool{"force": true, "h": true, "help": true})
+		if err := fs.Parse(reordered); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: aits profile init <name> [--source local] [--force]")
+		}
+		createdPath, err := profile.Init(cfg.Paths.Profiles, source, fs.Arg(0), force)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(a.Stdout, "%s Created profile %s\n", st.Green("✓"), createdPath)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown profile subcommand %q (expected ls, show, validate, init)", sub)
+	}
+}
+
+func (a *App) showProfile(st Styler, ref string) error {
+	cfg, _, err := a.loadConfig()
+	if err != nil {
+		return err
+	}
+	p, err := profile.Find(cfg.Paths.Profiles, ref)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(a.Stdout, "%s %s\n", st.BoldCyan("Profile:"), st.Bold(p.Source+"/"+p.Name))
+	fmt.Fprintf(a.Stdout, "  File:        %s\n", p.FilePath)
+	if p.Description != "" {
+		fmt.Fprintf(a.Stdout, "  Description: %s\n", p.Description)
+	}
+	if p.Image != "" {
+		fmt.Fprintf(a.Stdout, "  Image:       %s\n", p.Image)
+	}
+	if p.Network != "" {
+		fmt.Fprintf(a.Stdout, "  Network:     %s\n", p.Network)
+	}
+	if p.VPNPath != "" {
+		fmt.Fprintf(a.Stdout, "  VPN Path:    %s\n", p.VPNPath)
+	}
+	if p.GUI != nil {
+		fmt.Fprintf(a.Stdout, "  GUI:         %t\n", *p.GUI)
+	}
+	if p.Desktop != nil {
+		fmt.Fprintf(a.Stdout, "  Desktop:     %t\n", *p.Desktop)
+	}
+	if p.Shell != "" {
+		fmt.Fprintf(a.Stdout, "  Shell:       %s\n", p.Shell)
+	}
+	if p.Log != nil {
+		fmt.Fprintf(a.Stdout, "  Log:         %t (%s)\n", *p.Log, p.LogMethod)
+	}
+	if p.Timezone != "" {
+		fmt.Fprintf(a.Stdout, "  Timezone:    %s\n", p.Timezone)
+	}
+	if len(p.Env) > 0 {
+		fmt.Fprintln(a.Stdout, "  Env:")
+		keys := make([]string, 0, len(p.Env))
+		for k := range p.Env {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(a.Stdout, "    %s=%s\n", k, p.Env[k])
+		}
+	}
+	if len(p.Mounts) > 0 {
+		fmt.Fprintf(a.Stdout, "  Mounts:      %s\n", strings.Join(p.Mounts, ", "))
+	}
+	if len(p.Devices) > 0 {
+		fmt.Fprintf(a.Stdout, "  Devices:     %s\n", strings.Join(p.Devices, ", "))
+	}
+	if len(p.Caps) > 0 {
+		fmt.Fprintf(a.Stdout, "  Caps:        %s\n", strings.Join(p.Caps, ", "))
+	}
+	return nil
+}
+
+func (a *App) cmdConfig(st Styler, args []string) error {
+	if len(args) == 0 || isHelpArg(args[0]) {
+		fmt.Fprintf(a.Stdout, "%s\n  aits config show\n  aits config init [--force]\n  aits config path\n", st.Bold("Usage:"))
+		return nil
+	}
+	sub := args[0]
+	rest := args[1:]
+
+	cfgPath := a.ConfigPath
+	if cfgPath == "" {
+		var err error
+		cfgPath, err = config.ConfigPath()
+		if err != nil {
+			return err
+		}
+	}
+
+	switch sub {
+	case "path":
+		fmt.Fprintln(a.Stdout, cfgPath)
+		return nil
+
+	case "init":
+		fs := flag.NewFlagSet("config init", flag.ContinueOnError)
+		fs.SetOutput(a.Stderr)
+		var force bool
+		fs.BoolVar(&force, "force", false, "Overwrite existing config.yml")
+		if err := fs.Parse(rest); err != nil {
+			return err
+		}
+		_, created, err := config.Init(cfgPath, force)
+		if err != nil {
+			return err
+		}
+		if created {
+			fmt.Fprintf(a.Stdout, "%s Initialized AITS config at %s\n", st.Green("✓"), cfgPath)
+		} else {
+			fmt.Fprintf(a.Stdout, "%s Config already exists at %s (use --force to reset)\n", st.Cyan("i"), cfgPath)
+		}
+		return nil
+
+	case "show":
+		cfg, err := config.Load(cfgPath)
+		if err != nil {
+			return err
+		}
+		fmt.Fprint(a.Stdout, cfg.MarshalYAML())
+		return nil
+
+	default:
+		return fmt.Errorf("unknown config subcommand %q (expected show, init, path)", sub)
+	}
+}
+
+func (a *App) printRootHelp(st Styler) {
+	fmt.Fprintf(a.Stdout, `%s — Isolated Containerized Offensive Security Environments
+
+%s
+  aits <command> [arguments]
+
+%s
+  %s      Create/start an engagement container and attach shell
+  %s       Stop a running engagement container
+  %s    Restart an engagement container
+  %s       Execute a command inside a running container
+  %s         Remove a container (optional --wipe-workspace)
+  %s         List AITS engagement containers
+  %s       Show detailed container or --profile metadata
+
+%s
+  %s      Manage container images (ls, pull, build, rm)
+  %s    Manage declarative YAML profiles (ls, show, validate, init)
+  %s     Manage global configuration (show, init, path)
+  %s    Print version information
+
+%s
+  aits start acme --image aits/ad:latest --vpn ~/acme.ovpn --log
+  aits start web-lab --profile web --gui --cwd
+  aits info acme
+  aits exec acme -- aih ls creds
+  aits rm acme --wipe-workspace
+`,
+		st.BoldCyan("AITS Workstation"),
+		st.Bold("Usage:"),
+		st.Bold("Container Lifecycle:"),
+		st.Cyan("start"),
+		st.Cyan("stop"),
+		st.Cyan("restart"),
+		st.Cyan("exec"),
+		st.Cyan("rm"),
+		st.Cyan("ls"),
+		st.Cyan("info"),
+		st.Bold("Management:"),
+		st.Cyan("image"),
+		st.Cyan("profile"),
+		st.Cyan("config"),
+		st.Cyan("version"),
+		st.Bold("Examples:"),
+	)
+}
+
+// --- Helpers ---
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+func isHelpArg(s string) bool {
+	return s == "-h" || s == "--help" || s == "help"
+}
+
+// reorderFlags moves flags before positional arguments so operators can write
+// either `aits start --gui acme` or `aits start acme --gui`. Stops at `--`.
+func reorderFlags(args []string, boolFlags map[string]bool) []string {
+	var flags, positionals, afterDash []string
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			afterDash = args[i:]
+			break
+		}
+		if strings.HasPrefix(arg, "-") && arg != "-" {
+			flags = append(flags, arg)
+			if strings.Contains(arg, "=") {
+				continue
+			}
+			name := strings.TrimLeft(arg, "-")
+			if !boolFlags[name] && i+1 < len(args) {
+				i++
+				flags = append(flags, args[i])
+			}
+		} else {
+			positionals = append(positionals, arg)
+		}
+	}
+	out := make([]string, 0, len(args))
+	out = append(out, flags...)
+	out = append(out, positionals...)
+	out = append(out, afterDash...)
+	return out
+}

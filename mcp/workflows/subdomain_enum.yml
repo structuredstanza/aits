@@ -1,0 +1,36 @@
+name: subdomain_enum
+description: Passive subdomain discovery, DNS resolution, and live HTTP service probing for an authorized target domain.
+
+variables:
+  - name: domain
+    description: Root domain to enumerate (e.g. example.local)
+    required: true
+  - name: out_dir
+    description: Artifact output directory inside /workspace
+    required: false
+    default: /workspace/recon/subdomains
+
+steps:
+  - name: prepare_workspace
+    command: "mkdir -p {{out_dir}}"
+    timeout_sec: 15
+
+  - name: passive_subfinder
+    command: "subfinder -d {{domain}} -silent -o {{out_dir}}/subdomains.txt && cat {{out_dir}}/subdomains.txt"
+    timeout_sec: 180
+    parser: raw
+    save_artifact: "{{out_dir}}/subdomains.txt"
+
+  - name: probe_http
+    command: "httpx -l {{out_dir}}/subdomains.txt -silent -status-code -title -tech-detect -o {{out_dir}}/live_http.txt && cat {{out_dir}}/live_http.txt"
+    continue_on_error: true
+    timeout_sec: 240
+    parser: raw
+    save_artifact: "{{out_dir}}/live_http.txt"
+
+  - name: nuclei_surface
+    command: "nuclei -l {{out_dir}}/live_http.txt -severity medium,high,critical -jsonl -silent -o {{out_dir}}/nuclei.jsonl && cat {{out_dir}}/nuclei.jsonl"
+    continue_on_error: true
+    timeout_sec: 300
+    parser: nuclei
+    save_artifact: "{{out_dir}}/nuclei.jsonl"

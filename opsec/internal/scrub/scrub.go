@@ -1,0 +1,687 @@
+package scrub
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/aits/opsec/internal/roe"
+)
+
+// Options configures a Scrubber instance.
+type Options struct {
+	RoE         *roe.RoE
+	MapPath     string
+	HistoryPath string
+	Policy      roe.CloudLLMPolicy
+}
+
+// Finding records a single hard-block, secret redaction, PII redaction, or pseudonymization.
+type Finding struct {
+	Type        string `json:"type"` // hard_block | secret | pii | pseudonym
+	Rule        string `json:"rule"`
+	Replacement string `json:"replacement,omitempty"`
+}
+
+// Result is returned by Scrubber.Scrub.
+type Result struct {
+	Blocked         bool      `json:"blocked"`
+	Reason          string    `json:"reason,omitempty"`
+	Scrubbed        string    `json:"scrubbed"`
+	RedactionsCount int       `json:"redactions_count"`
+	PseudonymsCount int       `json:"pseudonyms_count"`
+	Findings        []Finding `json:"findings,omitempty"`
+}
+
+// mapData is the 0600 on-disk reversible pseudonymization map.
+// Secrets are NEVER stored in this structure.
+type mapData struct {
+	Version  int               `json:"version"`
+	Counters map[string]int    `json:"counters"`
+	Forward  map[string]string `json:"forward"` // category|canonical_real -> alias (e.g. "IP|10.10.20.14" -> "IP_01")
+	Reverse  map[string]string `json:"reverse"` // alias -> original real value (e.g. "IP_01" -> "10.10.20.14")
+}
+
+// historyStore mirrors aits-hist's .aits-history.json format.
+type historyStore struct {
+	Creds []struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+		NTHash   string `json:"nt_hash"`
+		Domain   string `json:"domain"`
+	} `json:"creds"`
+	Hosts []struct {
+		IP       string `json:"ip"`
+		Hostname string `json:"hostname"`
+	} `json:"hosts"`
+}
+
+// Scrubber performs fail-closed Cloud LLM egress scrubbing and reversible pseudonymization.
+type Scrubber struct {
+	mu      sync.Mutex
+	roe     *roe.RoE
+	policy  roe.CloudLLMPolicy
+	mapPath string
+
+	data *mapData
+
+	// Dynamic engagement context (from RoE + aits-hist)
+	knownSecrets    []string // irreversibly redacted, NEVER persisted to map
+	knownUsers      []string
+	knownHosts      []string
+	knownDomains    []string
+	knownClients    []string
+	customRegexes   []*regexp.Regexp
+	redactionSeq    int
+	secretCache     map[string]string // in-memory per-run dedup only, never written to disk
+}
+
+// New initializes a Scrubber, loading any existing pseudonym map and optional aits-hist context.
+func New(opts Options) (*Scrubber, error) {
+	policy := opts.Policy
+	if policy == "" && opts.RoE != nil {
+		policy = opts.RoE.CloudLLMPolicy
+	}
+	if policy == "" {
+		policy = roe.CloudPolicyPseudonymize
+	}
+
+	s := &Scrubber{
+		roe:     opts.RoE,
+		policy:  policy,
+		mapPath: strings.TrimSpace(opts.MapPath),
+		data: &mapData{
+			Version:  1,
+			Counters: make(map[string]int),
+			Forward:  make(map[string]string),
+			Reverse:  make(map[string]string),
+		},
+		secretCache: make(map[string]string),
+	}
+
+	if opts.RoE != nil {
+		s.knownClients = append(s.knownClients, opts.RoE.ClientNames...)
+		s.knownDomains = append(s.knownDomains, opts.RoE.InternalDomains...)
+		s.customRegexes = append(s.customRegexes, opts.RoE.CompiledCustomRegex()...)
+	}
+
+	if s.mapPath != "" {
+		if err := s.loadMapUnlocked(); err != nil {
+			return nil, err
+		}
+	}
+
+	if strings.TrimSpace(opts.HistoryPath) != "" {
+		if err := s.LoadHistory(opts.HistoryPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
+
+	return s, nil
+}
+
+// LoadHistory ingests credentials and hosts from an aits-hist .aits-history.json file.
+func (s *Scrubber) LoadHistory(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	var hs historyStore
+	if err := json.Unmarshal(raw, &hs); err != nil {
+		return fmt.Errorf("parse history %s: %w", path, err)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, c := range hs.Creds {
+		if pw := strings.TrimSpace(c.Password); len(pw) >= 4 {
+			s.knownSecrets = appendUnique(s.knownSecrets, pw)
+		}
+		if nt := strings.TrimSpace(c.NTHash); len(nt) >= 16 {
+			s.knownSecrets = appendUnique(s.knownSecrets, nt)
+		}
+		if u := strings.TrimSpace(c.Username); len(u) >= 2 {
+			s.knownUsers = appendUnique(s.knownUsers, u)
+		}
+		if d := strings.TrimSpace(c.Domain); strings.Contains(d, ".") {
+			s.knownDomains = appendUnique(s.knownDomains, d)
+		}
+	}
+	for _, h := range hs.Hosts {
+		if hn := strings.TrimSpace(h.Hostname); len(hn) >= 2 {
+			s.knownHosts = appendUnique(s.knownHosts, hn)
+		}
+	}
+	return nil
+}
+
+// Hard-block detectors for raw sensitive dumps.
+var (
+	rePEMPrivateKey = regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY-----`)
+	reSecretsDumpLn = regexp.MustCompile(`(?m)^[^\s:]{1,128}:\d+:[a-fA-F0-9]{32}:[a-fA-F0-9]{32}:::`)
+	reKerbDumpLn    = regexp.MustCompile(`(?m)^[^\s:]{1,128}:aes(?:256|128)-cts-hmac-sha1-96:[a-fA-F0-9]{32,}`)
+	reNTDSMarker    = regexp.MustCompile(`(?i)(?:dumping domain credentials.*lmhash:nthash|ntds\.dit\b.*(?:hash|drsuapi|bootkey|pek|aes256|secretsdump)|drsuapi.*dumping)`)
+	reCCacheBase64  = regexp.MustCompile(`(?i)(?:\.ccache|krb5cc|krbtgt).*?(?:BQQ[A-Za-z0-9+/=]{24,}|doI[A-Za-z0-9+/=]{40,})`)
+	reLSASSDump     = regexp.MustCompile(`(?i)(?:TURNUJOn|lsass\.dmp.*(?:base64|raw|minidump|sekurlsa::minidump))`)
+)
+
+func checkHardBlocks(text string) (string, string, bool) {
+	if rePEMPrivateKey.MatchString(text) {
+		return "pem_private_key", "hard-blocked: raw PEM private key detected; never send private keys to Cloud LLMs", true
+	}
+	if matches := reSecretsDumpLn.FindAllString(text, 3); len(matches) >= 3 {
+		return "secretsdump_block", "hard-blocked: multi-line secretsdump NTLM hash block detected", true
+	}
+	if matches := reKerbDumpLn.FindAllString(text, 2); len(matches) >= 2 {
+		return "kerberos_key_dump", "hard-blocked: multi-line Kerberos key dump block detected", true
+	}
+	if reNTDSMarker.MatchString(text) || strings.Contains(text, "\xef\xcd\xab\x89") {
+		return "ntds_dit_dump", "hard-blocked: raw NTDS.dit credential dump artifact detected", true
+	}
+	if strings.Contains(text, "\x05\x04") && strings.Contains(strings.ToLower(text), "krbtgt") {
+		return "ccache_binary", "hard-blocked: raw binary Kerberos .ccache ticket detected", true
+	}
+	if reCCacheBase64.MatchString(text) {
+		return "ccache_base64", "hard-blocked: base64-encoded Kerberos .ccache/.kirbi ticket detected", true
+	}
+	if strings.Contains(text, "MDMP\x93\xa7") || reLSASSDump.MatchString(text) {
+		return "lsass_raw_dump", "hard-blocked: raw LSASS minidump artifact detected", true
+	}
+	return "", "", false
+}
+
+type secretRule struct {
+	name     string
+	kind     string // "secret" | "pii"
+	re       *regexp.Regexp
+	groupIdx int // 0 = full match, >0 = capture group to redact
+}
+
+var secretRules = []secretRule{
+	{name: "aws_access_key", kind: "secret", re: regexp.MustCompile(`\b(?:AKIA|ASIA|AIDA|AROA)[0-9A-Z]{16}\b`)},
+	{name: "github_token", kind: "secret", re: regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b`)},
+	{name: "slack_token", kind: "secret", re: regexp.MustCompile(`\bxox[baprs]-[0-9A-Za-z-]{10,}\b`)},
+	{name: "stripe_key", kind: "secret", re: regexp.MustCompile(`\b(?:sk|rk|pk)_live_[0-9A-Za-z]{16,}\b`)},
+	{name: "anthropic_key", kind: "secret", re: regexp.MustCompile(`\bsk-ant-[A-Za-z0-9\-_]{20,}\b`)},
+	{name: "openai_key", kind: "secret", re: regexp.MustCompile(`\bsk-(?:proj-)?[A-Za-z0-9\-_]{20,}\b`)},
+	{name: "google_api_key", kind: "secret", re: regexp.MustCompile(`\bAIza[0-9A-Za-z\-_]{35}\b`)},
+	{name: "jwt_token", kind: "secret", re: regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)},
+	{name: "net_ntlmv2_hash", kind: "secret", re: regexp.MustCompile(`\b[^\s:]{1,64}::[^\s:]{1,64}:[a-fA-F0-9]{16}:[a-fA-F0-9]{32}:[a-fA-F0-9]{32,}\b`)},
+	{name: "ntlm_hash_pair", kind: "secret", re: regexp.MustCompile(`\b[a-fA-F0-9]{32}:[a-fA-F0-9]{32}\b`)},
+	{name: "labeled_nt_hash", kind: "secret", re: regexp.MustCompile(`(?i)(?:ntlm|nt_hash|nthash|lmhash|hash)\s*[:=]\s*([a-fA-F0-9]{32})\b`), groupIdx: 1},
+	{name: "db_connection_uri", kind: "secret", re: regexp.MustCompile(`(?i)\b(?:postgres|postgresql|mysql|mongodb|mongodb\+srv|redis|amqp|mssql)://[^\s'"<>]+`)},
+	{name: "bearer_token", kind: "secret", re: regexp.MustCompile(`(?i)\b(?:Bearer|Basic)\s+([A-Za-z0-9\-._~+/=]{12,})`), groupIdx: 1},
+	{name: "generic_secret_kv", kind: "secret", re: regexp.MustCompile(`(?i)\b(?:password|passwd|pwd|secret|api_key|apikey|access_token|auth_token|client_secret|aws_secret_access_key)\s*[:=]\s*['"]?([^\s'",;]{6,})['"]?`), groupIdx: 1},
+	{name: "pii_ssn", kind: "pii", re: regexp.MustCompile(`\b\d{3}-\d{2}-\d{4}\b`)},
+	{name: "pii_email", kind: "pii", re: regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`)},
+}
+
+var (
+	reCandidateToken = regexp.MustCompile(`[A-Za-z0-9+/=_\-]{20,}`)
+	reIPv4           = regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b`)
+	reDomainBackslashUser = regexp.MustCompile(`\b([A-Za-z0-9._\-]{2,32})\\([A-Za-z0-9._\-]{2,64})\b`)
+	rePlaceholder    = regexp.MustCompile(`^(?:\[REDACTED_SECRET_\d+\]|(?:IP|HOST|DOMAIN|USER|CLIENT)_\d+)$`)
+	reHexOnly        = regexp.MustCompile(`^[a-fA-F0-9]+$`)
+	reUUID           = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+)
+
+// Scrub processes outbound text according to the configured CloudLLMPolicy.
+func (s *Scrubber) Scrub(text string) Result {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.policy == roe.CloudPolicyLocalOnly {
+		return Result{
+			Blocked: true,
+			Reason:  "cloud_llm_policy is local_only; outbound Cloud LLM transmission is denied",
+			Findings: []Finding{{
+				Type: "hard_block",
+				Rule: "local_only_policy",
+			}},
+		}
+	}
+
+	if rule, reason, blocked := checkHardBlocks(text); blocked {
+		return Result{
+			Blocked: true,
+			Reason:  reason,
+			Findings: []Finding{{
+				Type: "hard_block",
+				Rule: rule,
+			}},
+		}
+	}
+
+	out := text
+	var findings []Finding
+	redactions := 0
+	pseudonyms := 0
+
+	nextSecretPlaceholder := func(secret string) string {
+		if existing, ok := s.secretCache[secret]; ok {
+			return existing
+		}
+		s.redactionSeq++
+		ph := fmt.Sprintf("[REDACTED_SECRET_%02d]", s.redactionSeq)
+		s.secretCache[secret] = ph
+		return ph
+	}
+
+	// 1. Dynamic known secrets from aits-hist (longest-first, irreversible)
+	sortedSecrets := append([]string(nil), s.knownSecrets...)
+	sort.Slice(sortedSecrets, func(i, j int) bool { return len(sortedSecrets[i]) > len(sortedSecrets[j]) })
+	for _, sec := range sortedSecrets {
+		if sec == "" || !strings.Contains(out, sec) {
+			continue
+		}
+		ph := nextSecretPlaceholder(sec)
+		count := strings.Count(out, sec)
+		out = strings.ReplaceAll(out, sec, ph)
+		redactions += count
+		findings = append(findings, Finding{Type: "secret", Rule: "aits_hist_secret", Replacement: ph})
+	}
+
+	// 2. Custom RoE regexes (irreversible)
+	for i, re := range s.customRegexes {
+		out = re.ReplaceAllStringFunc(out, func(m string) string {
+			if isAlreadyScrubbed(m) {
+				return m
+			}
+			ph := nextSecretPlaceholder(m)
+			redactions++
+			findings = append(findings, Finding{Type: "secret", Rule: fmt.Sprintf("custom_regex_%d", i+1), Replacement: ph})
+			return ph
+		})
+	}
+
+	// 3. Built-in Gitleaks/TruffleHog-style secret & PII regexes
+	for _, rule := range secretRules {
+		if rule.groupIdx == 0 {
+			out = rule.re.ReplaceAllStringFunc(out, func(m string) string {
+				if isAlreadyScrubbed(m) {
+					return m
+				}
+				ph := nextSecretPlaceholder(m)
+				redactions++
+				findings = append(findings, Finding{Type: rule.kind, Rule: rule.name, Replacement: ph})
+				return ph
+			})
+		} else {
+			out = replaceSubmatch(out, rule.re, rule.groupIdx, func(m string) string {
+				if isAlreadyScrubbed(m) {
+					return m
+				}
+				ph := nextSecretPlaceholder(m)
+				redactions++
+				findings = append(findings, Finding{Type: rule.kind, Rule: rule.name, Replacement: ph})
+				return ph
+			})
+		}
+	}
+
+	// 4. Shannon entropy scanner for uncategorized high-entropy secrets
+	out = reCandidateToken.ReplaceAllStringFunc(out, func(tok string) string {
+		if isAlreadyScrubbed(tok) || shouldSkipEntropy(tok) {
+			return tok
+		}
+		if isHighEntropySecret(tok) {
+			ph := nextSecretPlaceholder(tok)
+			redactions++
+			findings = append(findings, Finding{Type: "secret", Rule: "high_entropy", Replacement: ph})
+			return ph
+		}
+		return tok
+	})
+
+	// 5. Reversible pseudonymization (when policy == pseudonymize)
+	mapDirty := false
+	if s.policy == roe.CloudPolicyPseudonymize {
+		// 5a. Client names (longest first, case-insensitive)
+		clients := append([]string(nil), s.knownClients...)
+		sort.Slice(clients, func(i, j int) bool { return len(clients[i]) > len(clients[j]) })
+		for _, client := range clients {
+			if strings.TrimSpace(client) == "" {
+				continue
+			}
+			re := regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(client) + `\b`)
+			out = re.ReplaceAllStringFunc(out, func(m string) string {
+				alias := s.aliasUnlocked("CLIENT", strings.ToLower(client), client)
+				mapDirty = true
+				pseudonyms++
+				findings = append(findings, Finding{Type: "pseudonym", Rule: "client", Replacement: alias})
+				return alias
+			})
+		}
+
+		// 5b. FQDNs under internal domains (e.g. dc01.acme.local -> HOST_01) BEFORE bare internal domains
+		domains := append([]string(nil), s.knownDomains...)
+		sort.Slice(domains, func(i, j int) bool { return len(domains[i]) > len(domains[j]) })
+		for _, dom := range domains {
+			d := strings.ToLower(strings.TrimSpace(dom))
+			if d == "" {
+				continue
+			}
+			reHost := regexp.MustCompile(`(?i)\b([a-z0-9][a-z0-9\-]*(?:\.[a-z0-9][a-z0-9\-]*)*\.` + regexp.QuoteMeta(d) + `)\b`)
+			out = reHost.ReplaceAllStringFunc(out, func(m string) string {
+				alias := s.aliasUnlocked("HOST", strings.ToLower(m), m)
+				mapDirty = true
+				pseudonyms++
+				findings = append(findings, Finding{Type: "pseudonym", Rule: "host", Replacement: alias})
+				return alias
+			})
+		}
+
+		// 5c. Known hostnames from aits-hist (longest first)
+		hosts := append([]string(nil), s.knownHosts...)
+		sort.Slice(hosts, func(i, j int) bool { return len(hosts[i]) > len(hosts[j]) })
+		for _, host := range hosts {
+			if strings.TrimSpace(host) == "" {
+				continue
+			}
+			re := regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(host) + `\b`)
+			out = re.ReplaceAllStringFunc(out, func(m string) string {
+				alias := s.aliasUnlocked("HOST", strings.ToLower(host), m)
+				mapDirty = true
+				pseudonyms++
+				findings = append(findings, Finding{Type: "pseudonym", Rule: "host", Replacement: alias})
+				return alias
+			})
+		}
+
+		// 5d. Internal domains (longest first)
+		for _, dom := range domains {
+			d := strings.TrimSpace(dom)
+			if d == "" {
+				continue
+			}
+			re := regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(d) + `\b`)
+			out = re.ReplaceAllStringFunc(out, func(m string) string {
+				alias := s.aliasUnlocked("DOMAIN", strings.ToLower(d), d)
+				mapDirty = true
+				pseudonyms++
+				findings = append(findings, Finding{Type: "pseudonym", Rule: "domain", Replacement: alias})
+				return alias
+			})
+		}
+
+		// 5e. IPv4 addresses (excluding 127.0.0.1 and 0.0.0.0)
+		out = reIPv4.ReplaceAllStringFunc(out, func(ipStr string) string {
+			ip := net.ParseIP(ipStr)
+			if ip == nil || ip.IsLoopback() || ip.IsUnspecified() {
+				return ipStr
+			}
+			alias := s.aliasUnlocked("IP", ipStr, ipStr)
+			mapDirty = true
+			pseudonyms++
+			findings = append(findings, Finding{Type: "pseudonym", Rule: "ip", Replacement: alias})
+			return alias
+		})
+
+		// 5f. Known usernames from aits-hist
+		users := append([]string(nil), s.knownUsers...)
+		sort.Slice(users, func(i, j int) bool { return len(users[i]) > len(users[j]) })
+		for _, user := range users {
+			if strings.TrimSpace(user) == "" {
+				continue
+			}
+			re := regexp.MustCompile(`\b` + regexp.QuoteMeta(user) + `\b`)
+			out = re.ReplaceAllStringFunc(out, func(m string) string {
+				alias := s.aliasUnlocked("USER", strings.ToLower(user), user)
+				mapDirty = true
+				pseudonyms++
+				findings = append(findings, Finding{Type: "pseudonym", Rule: "user", Replacement: alias})
+				return alias
+			})
+		}
+
+		// 5g. DOMAIN\username patterns
+		out = replaceSubmatch(out, reDomainBackslashUser, 2, func(u string) string {
+			if isAlreadyScrubbed(u) {
+				return u
+			}
+			alias := s.aliasUnlocked("USER", strings.ToLower(u), u)
+			mapDirty = true
+			pseudonyms++
+			findings = append(findings, Finding{Type: "pseudonym", Rule: "user", Replacement: alias})
+			return alias
+		})
+	}
+
+	if mapDirty && s.mapPath != "" {
+		_ = s.saveMapUnlocked()
+	}
+
+	return Result{
+		Blocked:         false,
+		Scrubbed:        out,
+		RedactionsCount: redactions,
+		PseudonymsCount: pseudonyms,
+		Findings:        findings,
+	}
+}
+
+// Rehydrate restores pseudonymized aliases (IP_01, HOST_01, DOMAIN_01, USER_01, CLIENT_01)
+// back to their real engagement values locally. Irreversible [REDACTED_SECRET_NN] tokens are untouched.
+func (s *Scrubber) Rehydrate(text string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if len(s.data.Reverse) == 0 {
+		return text
+	}
+
+	aliases := make([]string, 0, len(s.data.Reverse))
+	for alias := range s.data.Reverse {
+		aliases = append(aliases, alias)
+	}
+	// Replace longest aliases first so IP_10 is matched before IP_1
+	sort.Slice(aliases, func(i, j int) bool { return len(aliases[i]) > len(aliases[j]) })
+
+	out := text
+	for _, alias := range aliases {
+		realVal := s.data.Reverse[alias]
+		re := regexp.MustCompile(`\b` + regexp.QuoteMeta(alias) + `\b`)
+		out = re.ReplaceAllString(out, realVal)
+	}
+	return out
+}
+
+// SaveMap atomically writes the reversible pseudonym map with 0600 permissions.
+func (s *Scrubber) SaveMap() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.mapPath == "" {
+		return nil
+	}
+	return s.saveMapUnlocked()
+}
+
+func (s *Scrubber) aliasUnlocked(category, canonicalKey, realVal string) string {
+	fwdKey := category + "|" + canonicalKey
+	if existing, ok := s.data.Forward[fwdKey]; ok {
+		return existing
+	}
+	s.data.Counters[category]++
+	alias := fmt.Sprintf("%s_%02d", category, s.data.Counters[category])
+	s.data.Forward[fwdKey] = alias
+	s.data.Reverse[alias] = realVal
+	return alias
+}
+
+func (s *Scrubber) loadMapUnlocked() error {
+	raw, err := os.ReadFile(s.mapPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("read pseudonym map %s: %w", s.mapPath, err)
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	var loaded mapData
+	if err := json.Unmarshal(raw, &loaded); err != nil {
+		return fmt.Errorf("parse pseudonym map %s: %w", s.mapPath, err)
+	}
+	if loaded.Counters == nil {
+		loaded.Counters = make(map[string]int)
+	}
+	if loaded.Forward == nil {
+		loaded.Forward = make(map[string]string)
+	}
+	if loaded.Reverse == nil {
+		loaded.Reverse = make(map[string]string)
+	}
+	s.data = &loaded
+	return nil
+}
+
+func (s *Scrubber) saveMapUnlocked() error {
+	dir := filepath.Dir(s.mapPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create map dir: %w", err)
+	}
+	payload, err := json.MarshalIndent(s.data, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal pseudonym map: %w", err)
+	}
+	payload = append(payload, '\n')
+
+	tmp, err := os.CreateTemp(dir, ".aits-opsec-map-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp map: %w", err)
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if _, err := tmp.Write(payload); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, s.mapPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return os.Chmod(s.mapPath, 0o600)
+}
+
+// ShannonEntropy computes the Shannon entropy in bits per byte of s.
+func ShannonEntropy(s string) float64 {
+	if len(s) == 0 {
+		return 0
+	}
+	freq := make(map[byte]float64)
+	for i := 0; i < len(s); i++ {
+		freq[s[i]]++
+	}
+	n := float64(len(s))
+	var ent float64
+	for _, count := range freq {
+		p := count / n
+		ent -= p * math.Log2(p)
+	}
+	return ent
+}
+
+func isHighEntropySecret(tok string) bool {
+	if len(tok) < 20 {
+		return false
+	}
+	// Require mixed character classes for non-hex tokens to avoid flagging long CLI flags/identifiers
+	hasUpper, hasLower, hasDigit := false, false, false
+	for i := 0; i < len(tok); i++ {
+		c := tok[i]
+		switch {
+		case c >= 'A' && c <= 'Z':
+			hasUpper = true
+		case c >= 'a' && c <= 'z':
+			hasLower = true
+		case c >= '0' && c <= '9':
+			hasDigit = true
+		}
+	}
+	ent := ShannonEntropy(tok)
+	if reHexOnly.MatchString(tok) {
+		return len(tok) >= 32 && hasDigit && (hasLower || hasUpper) && ent >= 3.5
+	}
+	return hasUpper && hasLower && hasDigit && ent >= 4.3
+}
+
+func shouldSkipEntropy(tok string) bool {
+	if strings.HasPrefix(tok, "--") || strings.Contains(tok, "/") {
+		return true
+	}
+	if reUUID.MatchString(tok) {
+		return true
+	}
+	// Skip all-lowercase or all-uppercase snake/kebab identifiers without digits
+	hasDigit := false
+	for i := 0; i < len(tok); i++ {
+		if tok[i] >= '0' && tok[i] <= '9' {
+			hasDigit = true
+			break
+		}
+	}
+	return !hasDigit
+}
+
+func isAlreadyScrubbed(s string) bool {
+	return rePlaceholder.MatchString(s) || strings.Contains(s, "[REDACTED_SECRET_")
+}
+
+func replaceSubmatch(src string, re *regexp.Regexp, groupIdx int, repl func(string) string) string {
+	idxs := re.FindAllStringSubmatchIndex(src, -1)
+	if len(idxs) == 0 {
+		return src
+	}
+	var b strings.Builder
+	last := 0
+	for _, loc := range idxs {
+		if len(loc) <= groupIdx*2+1 {
+			continue
+		}
+		start, end := loc[groupIdx*2], loc[groupIdx*2+1]
+		if start < last || start < 0 || end < 0 {
+			continue
+		}
+		b.WriteString(src[last:start])
+		b.WriteString(repl(src[start:end]))
+		last = end
+	}
+	b.WriteString(src[last:])
+	return b.String()
+}
+
+func appendUnique(slice []string, val string) []string {
+	for _, existing := range slice {
+		if existing == val {
+			return slice
+		}
+	}
+	return append(slice, val)
+}

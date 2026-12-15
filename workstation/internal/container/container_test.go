@@ -1,0 +1,272 @@
+package container
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/aits/workstation/internal/config"
+	"github.com/aits/workstation/internal/runtime"
+)
+
+type fakeRuntime struct {
+	runCalls     []runtime.RunSpec
+	execCalls    []runtime.ExecSpec
+	startCalls   []string
+	stopCalls    []string
+	removeCalls  []string
+	inspectReply *runtime.ContainerInfo
+	inspectErr   error
+}
+
+func (f *fakeRuntime) Kind() runtime.Kind { return runtime.KindPodman }
+func (f *fakeRuntime) Binary() string     { return "podman" }
+func (f *fakeRuntime) Run(_ context.Context, spec runtime.RunSpec) (string, error) {
+	f.runCalls = append(f.runCalls, spec)
+	return "cid123456", nil
+}
+func (f *fakeRuntime) Exec(_ context.Context, spec runtime.ExecSpec) error {
+	f.execCalls = append(f.execCalls, spec)
+	return nil
+}
+func (f *fakeRuntime) Start(_ context.Context, name string) error {
+	f.startCalls = append(f.startCalls, name)
+	return nil
+}
+func (f *fakeRuntime) Stop(_ context.Context, name string, _ int) error {
+	f.stopCalls = append(f.stopCalls, name)
+	return nil
+}
+func (f *fakeRuntime) Remove(_ context.Context, name string, _ bool) error {
+	f.removeCalls = append(f.removeCalls, name)
+	return nil
+}
+func (f *fakeRuntime) List(_ context.Context, _ bool, _ string) ([]runtime.ContainerInfo, error) {
+	return nil, nil
+}
+func (f *fakeRuntime) Inspect(_ context.Context, _ string) (*runtime.ContainerInfo, error) {
+	return f.inspectReply, f.inspectErr
+}
+func (f *fakeRuntime) Images(_ context.Context, _ string) ([]runtime.ImageInfo, error) {
+	return nil, nil
+}
+func (f *fakeRuntime) Pull(_ context.Context, _ string) error                   { return nil }
+func (f *fakeRuntime) Build(_ context.Context, _ runtime.BuildSpec) error       { return nil }
+func (f *fakeRuntime) RemoveImage(_ context.Context, _ string, _ bool) error    { return nil }
+
+func newTestManager(t *testing.T, env map[string]string) (*Manager, *fakeRuntime, string) {
+	t.Helper()
+	tmp := t.TempDir()
+	t.Setenv("AITS_HOME", tmp)
+	cfg, err := config.DefaultConfig()
+	if err != nil {
+		t.Fatalf("DefaultConfig: %v", err)
+	}
+	fr := &fakeRuntime{}
+	mgr := NewManager(cfg, fr)
+	mgr.EnvLookup = func(k string) string { return env[k] }
+	mgr.Getwd = func() (string, error) { return filepath.Join(tmp, "cwd-project"), nil }
+	return mgr, fr, tmp
+}
+
+func TestBuildRunSpec_MountsVPNDesktopLogging(t *testing.T) {
+	mgr, _, tmp := newTestManager(t, nil)
+
+	vpnFile := filepath.Join(tmp, "client.ovpn")
+	if err := os.WriteFile(vpnFile, []byte("client\nremote 10.0.0.1 1194\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	bTrue := true
+	spec, meta, err := mgr.BuildRunSpec(StartOptions{
+		Name:        "acme-corp",
+		Image:       "aits/ad:latest",
+		VPNPath:     vpnFile,
+		Desktop:     &bTrue,
+		DesktopPort: 6085,
+		Log:         &bTrue,
+		LogMethod:   "asciinema",
+		LogCompress: &bTrue,
+		Env:         []string{"TARGET_DOMAIN=acme.local"},
+	})
+	if err != nil {
+		t.Fatalf("BuildRunSpec failed: %v", err)
+	}
+
+	if spec.Name != "aits-acme-corp" || spec.Hostname != "acme-corp" || spec.Workdir != "/workspace" {
+		t.Errorf("unexpected container naming/workdir: %+v", spec)
+	}
+
+	// Verify workspace, my-resources, resources (ro), and vpn (ro) mounts.
+	foundWS, foundMyRes, foundResRO, foundVPNRO := false, false, false, false
+	for _, m := range spec.Mounts {
+		switch m.Target {
+		case "/workspace":
+			foundWS = !m.ReadOnly && strings.HasSuffix(m.Source, filepath.Join("workspaces", "acme-corp"))
+		case "/opt/my-resources":
+			foundMyRes = !m.ReadOnly
+		case "/opt/resources":
+			foundResRO = m.ReadOnly
+		case "/etc/aits/vpn/client.ovpn":
+			foundVPNRO = m.ReadOnly && m.Source == vpnFile
+		}
+	}
+	if !foundWS || !foundMyRes || !foundResRO || !foundVPNRO {
+		t.Errorf("mounts missing expected entries: ws=%v myRes=%v resRO=%v vpnRO=%v (%+v)",
+			foundWS, foundMyRes, foundResRO, foundVPNRO, spec.Mounts)
+	}
+
+	// Verify VPN isolation capabilities & device & env.
+	if len(spec.Caps) != 1 || spec.Caps[0] != "NET_ADMIN" {
+		t.Errorf("expected NET_ADMIN cap, got %v", spec.Caps)
+	}
+	if len(spec.Devices) != 1 || spec.Devices[0] != "/dev/net/tun" {
+		t.Errorf("expected /dev/net/tun device, got %v", spec.Devices)
+	}
+	if spec.Env["AITS_VPN_CONFIG"] != "/etc/aits/vpn/client.ovpn" {
+		t.Errorf("AITS_VPN_CONFIG = %q", spec.Env["AITS_VPN_CONFIG"])
+	}
+
+	// Verify desktop localhost binding & password.
+	if len(spec.Ports) != 1 || spec.Ports[0].HostIP != "127.0.0.1" || spec.Ports[0].HostPort != 6085 {
+		t.Errorf("unexpected desktop port spec: %+v", spec.Ports)
+	}
+	if len(meta.DesktopPassword) != 16 || spec.Labels[LabelDesktopPass] != meta.DesktopPassword {
+		t.Errorf("expected 16-char desktop password in labels & meta")
+	}
+	if spec.Env["AITS_NOVNC_PORT"] != "6080" || spec.Env["AITS_CONTAINER_NAME"] != "acme-corp" {
+		t.Errorf("expected AITS_NOVNC_PORT=6080 and AITS_CONTAINER_NAME=acme-corp, got %+v", spec.Env)
+	}
+
+	// Verify logging env vars.
+	if spec.Env["AITS_LOG"] != "1" || spec.Env["AITS_LOG_METHOD"] != "asciinema" || spec.Env["AITS_LOG_COMPRESS"] != "1" {
+		t.Errorf("unexpected logging env: %+v", spec.Env)
+	}
+
+	// Verify managed labels.
+	if spec.Labels[LabelManaged] != "true" || spec.Labels[LabelName] != "acme-corp" {
+		t.Errorf("missing managed labels: %+v", spec.Labels)
+	}
+}
+
+func TestBuildRunSpec_RejectsVPNWithHostNetwork(t *testing.T) {
+	mgr, _, tmp := newTestManager(t, nil)
+	vpnFile := filepath.Join(tmp, "wg0.conf")
+	_ = os.WriteFile(vpnFile, []byte("[Interface]\n"), 0o600)
+
+	_, _, err := mgr.BuildRunSpec(StartOptions{
+		Name:    "bad-vpn",
+		VPNPath: vpnFile,
+		Network: "host",
+	})
+	if err == nil || !strings.Contains(err.Error(), "isolation error") {
+		t.Fatalf("expected isolation error for --vpn + --network host, got %v", err)
+	}
+}
+
+func TestBuildRunSpec_GUIWaylandAndX11(t *testing.T) {
+	bTrue := true
+
+	// Wayland case.
+	tmp := t.TempDir()
+	waylandSock := filepath.Join(tmp, "wayland-0")
+	_ = os.WriteFile(waylandSock, []byte{}, 0o600)
+
+	mgrW, _, _ := newTestManager(t, map[string]string{
+		"WAYLAND_DISPLAY": "wayland-0",
+		"XDG_RUNTIME_DIR": tmp,
+	})
+	specW, metaW, err := mgrW.BuildRunSpec(StartOptions{Name: "gui-w", GUI: &bTrue})
+	if err != nil {
+		t.Fatalf("Wayland BuildRunSpec failed: %v", err)
+	}
+	if metaW.GUIMode != "wayland" || specW.Env["WAYLAND_DISPLAY"] != "wayland-0" {
+		t.Errorf("expected wayland GUI mode, got mode=%q env=%+v", metaW.GUIMode, specW.Env)
+	}
+
+	// X11 case.
+	xauth := filepath.Join(tmp, ".Xauthority")
+	_ = os.WriteFile(xauth, []byte("cookie"), 0o600)
+	mgrX, _, _ := newTestManager(t, map[string]string{
+		"DISPLAY":    ":0",
+		"XAUTHORITY": xauth,
+	})
+	specX, metaX, err := mgrX.BuildRunSpec(StartOptions{Name: "gui-x", GUI: &bTrue})
+	if err != nil {
+		t.Fatalf("X11 BuildRunSpec failed: %v", err)
+	}
+	if metaX.GUIMode != "x11" || specX.Env["DISPLAY"] != ":0" || specX.Env["XAUTHORITY"] != "/tmp/.aits.Xauthority" {
+		t.Errorf("expected x11 GUI mode, got mode=%q env=%+v", metaX.GUIMode, specX.Env)
+	}
+}
+
+func TestBuildRunSpec_CWDAndProfilePrecedence(t *testing.T) {
+	mgr, _, tmp := newTestManager(t, nil)
+	profPath := filepath.Join(mgr.Config.Paths.Profiles, "local", "web.yml")
+	_ = os.MkdirAll(filepath.Dir(profPath), 0o750)
+	_ = os.WriteFile(profPath, []byte("image: aits/web:latest\nshell: /bin/bash\nenv:\n  FOO: from-profile\n"), 0o644)
+
+	spec, _, err := mgr.BuildRunSpec(StartOptions{
+		Name:       "bounty",
+		ProfileRef: "web",
+		CWD:        true,
+		Shell:      "/bin/zsh", // CLI overrides profile
+		Env:        []string{"FOO=from-cli"},
+	})
+	if err != nil {
+		t.Fatalf("BuildRunSpec failed: %v", err)
+	}
+	if spec.Image != "aits/web:latest" {
+		t.Errorf("expected image from profile, got %q", spec.Image)
+	}
+	if spec.Env["SHELL"] != "/bin/zsh" || spec.Env["FOO"] != "from-cli" {
+		t.Errorf("expected CLI to override profile, got env=%+v", spec.Env)
+	}
+	if spec.Mounts[0].Source != filepath.Join(tmp, "cwd-project") {
+		t.Errorf("expected --cwd workspace mount, got %q", spec.Mounts[0].Source)
+	}
+}
+
+func TestBuildRunSpec_HostNetworkOmitsHostname(t *testing.T) {
+	mgr, _, _ := newTestManager(t, nil)
+	spec, _, err := mgr.BuildRunSpec(StartOptions{
+		Name:    "host-eng",
+		Network: "host",
+	})
+	if err != nil {
+		t.Fatalf("BuildRunSpec failed: %v", err)
+	}
+	if spec.Hostname != "" {
+		t.Errorf("expected empty Hostname with --network host, got %q", spec.Hostname)
+	}
+	if spec.Env["AITS_CONTAINER_NAME"] != "host-eng" {
+		t.Errorf("expected AITS_CONTAINER_NAME=host-eng, got %q", spec.Env["AITS_CONTAINER_NAME"])
+	}
+}
+
+func TestValidateName_RejectsTraversal(t *testing.T) {
+	for _, bad := range []string{"", "../evil", "a/b", "-leading-dash"} {
+		if err := ValidateName(bad); err == nil {
+			t.Errorf("expected ValidateName(%q) to fail", bad)
+		}
+	}
+}
+
+func TestRemove_WipeWorkspace(t *testing.T) {
+	mgr, fr, _ := newTestManager(t, nil)
+	ws := filepath.Join(mgr.Config.Paths.Workspaces, "temp-eng")
+	_ = os.MkdirAll(ws, 0o750)
+	_ = os.WriteFile(filepath.Join(ws, "notes.txt"), []byte("hi"), 0o600)
+
+	if err := mgr.Remove(context.Background(), "temp-eng", true, true); err != nil {
+		t.Fatalf("Remove failed: %v", err)
+	}
+	if len(fr.removeCalls) != 1 || fr.removeCalls[0] != "aits-temp-eng" {
+		t.Errorf("unexpected remove calls: %v", fr.removeCalls)
+	}
+	if _, err := os.Stat(ws); !os.IsNotExist(err) {
+		t.Errorf("expected workspace %s to be wiped", ws)
+	}
+}

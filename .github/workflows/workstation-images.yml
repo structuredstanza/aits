@@ -1,0 +1,214 @@
+name: AITS Core Images (Podman)
+
+on:
+  schedule:
+    # Weekly rolling rebuild (Sunday 03:00 UTC)
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      install_desktop:
+        description: "Include XFCE + TigerVNC + noVNC desktop layer in base image"
+        type: boolean
+        default: false
+      push_images:
+        description: "Push built multi-arch OCI manifests to ghcr.io"
+        type: boolean
+        default: true
+      tag:
+        description: "Primary image tag to publish"
+        type: string
+        default: "latest"
+  push:
+    branches:
+      - main
+    paths:
+      - "workstation/images/**"
+      - "workstation/cmd/aits-hist/**"
+      - "workstation/internal/history/**"
+      - ".github/workflows/workstation-images.yml"
+
+concurrency:
+  group: workstation-images-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  REGISTRY: ghcr.io
+  PLATFORMS: linux/amd64,linux/arm64
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  # -------------------------------------------------------------------------
+  # Stage 1: Build, smoke-test, and publish aits-base via Podman
+  # -------------------------------------------------------------------------
+  build-base:
+    runs-on: ubuntu-latest
+    outputs:
+      image_prefix: ${{ steps.meta.outputs.image_prefix }}
+      tag: ${{ steps.meta.outputs.tag }}
+      sha_tag: ${{ steps.meta.outputs.sha_tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute image metadata
+        id: meta
+        run: |
+          OWNER_LOWER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          TAG="${{ github.event.inputs.tag || 'latest' }}"
+          if [[ "${GITHUB_EVENT_NAME}" == "schedule" ]]; then
+            TAG="nightly"
+          fi
+          echo "image_prefix=${REGISTRY}/${OWNER_LOWER}/aits" >> "${GITHUB_OUTPUT}"
+          echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
+          echo "sha_tag=sha-${GITHUB_SHA::7}" >> "${GITHUB_OUTPUT}"
+
+      - name: Install Podman and QEMU multi-arch emulation
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends podman qemu-user-static
+          podman --version
+
+      - name: Log in to GHCR via Podman
+        if: github.event.inputs.push_images != 'false'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "${GHCR_TOKEN}" | podman login "${REGISTRY}" -u "${{ github.actor }}" --password-stdin
+
+      - name: Build local amd64 base image for smoke testing
+        run: |
+          podman build \
+            --platform linux/amd64 \
+            --build-arg "INSTALL_DESKTOP=${{ github.event.inputs.install_desktop || 'false' }}" \
+            -t aits/base:smoke \
+            -f workstation/images/base/Dockerfile \
+            workstation
+
+      - name: Smoke-test base image with Podman
+        env:
+          CONTAINER_RUNTIME: podman
+        run: bash workstation/images/scripts/smoke-test.sh aits/base:smoke base
+
+      - name: Build and push multi-arch base OCI manifest via Podman
+        if: github.event.inputs.push_images != 'false'
+        run: |
+          MANIFEST="${{ steps.meta.outputs.image_prefix }}-base:${{ steps.meta.outputs.tag }}"
+          SHA_REF="${{ steps.meta.outputs.image_prefix }}-base:${{ steps.meta.outputs.sha_tag }}"
+          podman manifest create "${MANIFEST}"
+          podman build \
+            --platform "${PLATFORMS}" \
+            --manifest "${MANIFEST}" \
+            --build-arg "INSTALL_DESKTOP=${{ github.event.inputs.install_desktop || 'false' }}" \
+            -f workstation/images/base/Dockerfile \
+            workstation
+          podman manifest push --all "${MANIFEST}" "docker://${MANIFEST}"
+          podman manifest push --all "${MANIFEST}" "docker://${SHA_REF}"
+
+  # -------------------------------------------------------------------------
+  # Stage 2: Build, smoke-test, and publish layered profiles (web, ad, osint)
+  # -------------------------------------------------------------------------
+  build-profiles:
+    needs: build-base
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [web, ad, osint]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Podman and QEMU multi-arch emulation
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends podman qemu-user-static
+
+      - name: Log in to GHCR via Podman
+        if: github.event.inputs.push_images != 'false'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "${GHCR_TOKEN}" | podman login "${REGISTRY}" -u "${{ github.actor }}" --password-stdin
+
+      - name: Build local amd64 ${{ matrix.profile }} image for smoke testing
+        run: |
+          podman build \
+            --platform linux/amd64 \
+            --build-arg "BASE_IMAGE=${{ needs.build-base.outputs.image_prefix }}-base:${{ needs.build-base.outputs.tag }}" \
+            -t "aits/${{ matrix.profile }}:smoke" \
+            -f "workstation/images/${{ matrix.profile }}/Dockerfile" \
+            "workstation/images/${{ matrix.profile }}"
+
+      - name: Smoke-test ${{ matrix.profile }} image with Podman
+        env:
+          CONTAINER_RUNTIME: podman
+        run: bash workstation/images/scripts/smoke-test.sh "aits/${{ matrix.profile }}:smoke" "${{ matrix.profile }}"
+
+      - name: Build and push multi-arch ${{ matrix.profile }} OCI manifest via Podman
+        if: github.event.inputs.push_images != 'false'
+        run: |
+          MANIFEST="${{ needs.build-base.outputs.image_prefix }}-${{ matrix.profile }}:${{ needs.build-base.outputs.tag }}"
+          SHA_REF="${{ needs.build-base.outputs.image_prefix }}-${{ matrix.profile }}:${{ needs.build-base.outputs.sha_tag }}"
+          podman manifest create "${MANIFEST}"
+          podman build \
+            --platform "${PLATFORMS}" \
+            --manifest "${MANIFEST}" \
+            --build-arg "BASE_IMAGE=${{ needs.build-base.outputs.image_prefix }}-base:${{ needs.build-base.outputs.tag }}" \
+            -f "workstation/images/${{ matrix.profile }}/Dockerfile" \
+            "workstation/images/${{ matrix.profile }}"
+          podman manifest push --all "${MANIFEST}" "docker://${MANIFEST}"
+          podman manifest push --all "${MANIFEST}" "docker://${SHA_REF}"
+
+  # -------------------------------------------------------------------------
+  # Stage 3: Build, smoke-test, and publish full superset image
+  # -------------------------------------------------------------------------
+  build-full:
+    needs: [build-base, build-profiles]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Podman and QEMU multi-arch emulation
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends podman qemu-user-static
+
+      - name: Log in to GHCR via Podman
+        if: github.event.inputs.push_images != 'false'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          echo "${GHCR_TOKEN}" | podman login "${REGISTRY}" -u "${{ github.actor }}" --password-stdin
+
+      - name: Build local amd64 full image for smoke testing
+        run: |
+          podman build \
+            --platform linux/amd64 \
+            --build-arg "BASE_IMAGE=${{ needs.build-base.outputs.image_prefix }}-base:${{ needs.build-base.outputs.tag }}" \
+            -t aits/full:smoke \
+            -f workstation/images/full/Dockerfile \
+            workstation/images/full
+
+      - name: Smoke-test full image with Podman
+        env:
+          CONTAINER_RUNTIME: podman
+        run: bash workstation/images/scripts/smoke-test.sh aits/full:smoke full
+
+      - name: Build and push multi-arch full OCI manifest via Podman
+        if: github.event.inputs.push_images != 'false'
+        run: |
+          MANIFEST="${{ needs.build-base.outputs.image_prefix }}-full:${{ needs.build-base.outputs.tag }}"
+          SHA_REF="${{ needs.build-base.outputs.image_prefix }}-full:${{ needs.build-base.outputs.sha_tag }}"
+          podman manifest create "${MANIFEST}"
+          podman build \
+            --platform "${PLATFORMS}" \
+            --manifest "${MANIFEST}" \
+            --build-arg "BASE_IMAGE=${{ needs.build-base.outputs.image_prefix }}-base:${{ needs.build-base.outputs.tag }}" \
+            -f workstation/images/full/Dockerfile \
+            workstation/images/full
+          podman manifest push --all "${MANIFEST}" "docker://${MANIFEST}"
+          podman manifest push --all "${MANIFEST}" "docker://${SHA_REF}"

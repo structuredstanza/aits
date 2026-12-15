@@ -1,0 +1,43 @@
+# AITS OPSEC Oracle — Example Engagement Rules of Engagement (roe.yml)
+# Validate with: aits-opsec validate-roe --file opsec/kb/example-roe.yml
+# Fail-Closed: missing or invalid roe.yml causes aits-opsec to strictly DENY all actions.
+
+engagement_name: "acme-internal-2026"
+posture: stealth # stealth (<=40) | standard (<=75) | loud (<=100)
+
+in_scope:
+  - 10.10.20.0/24
+  - 10.10.30.15
+  - "*.acme.local"
+  - acme.local
+
+out_of_scope:
+  - 10.10.20.1
+  - 10.10.20.250/31
+  - prod-db.acme.local
+
+# Optional testing window (remove or comment out for 24/7 authorization)
+time_window:
+  days: [Mon, Tue, Wed, Thu, Fri]
+  start: "08:00"
+  end: "18:00"
+  timezone: "UTC"
+
+# VPN / Egress kill-switch
+require_vpn: true
+allowed_egress_ifaces:
+  - tun0
+  - wg0
+
+# Cloud LLM egress policy: pseudonymize | redact_only | local_only
+cloud_llm_policy: pseudonymize
+
+client_names:
+  - "Acme Corp"
+  - "Acme Holdings"
+
+internal_domains:
+  - acme.local
+  - corp.acme.local
+
+custom_regex: []

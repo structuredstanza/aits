@@ -1,0 +1,45 @@
+name: ad_bloodhound_collect
+description: Active Directory LDAP/DNS discovery and BloodHound graph collection for authorized internal architecture review.
+
+variables:
+  - name: domain
+    description: Active Directory domain FQDN (e.g. corp.example.local)
+    required: true
+  - name: dc_ip
+    description: Domain Controller IP address
+    required: true
+  - name: username
+    description: Authorized domain username
+    required: true
+  - name: password
+    description: Authorized domain password
+    required: true
+    allow_shell_meta: true
+  - name: out_dir
+    description: Artifact output directory inside /workspace
+    required: false
+    default: /workspace/recon/bloodhound
+
+steps:
+  - name: prepare_workspace
+    command: "mkdir -p {{out_dir}}"
+    timeout_sec: 15
+
+  - name: dc_service_check
+    command: "nmap -p 53,88,135,389,445,636,3268 -sV -oX {{out_dir}}/dc_nmap.xml {{dc_ip}} && cat {{out_dir}}/dc_nmap.xml"
+    timeout_sec: 180
+    parser: nmap
+    save_artifact: "{{out_dir}}/dc_nmap.xml"
+
+  - name: ldap_check
+    command: "nxc ldap {{dc_ip}} -u {{username}} -p '{{password}}' -d {{domain}} | tee {{out_dir}}/nxc_ldap.txt"
+    continue_on_error: true
+    timeout_sec: 120
+    parser: netexec
+    save_artifact: "{{out_dir}}/nxc_ldap.txt"
+
+  - name: bloodhound_collect
+    command: "cd {{out_dir}} && bloodhound-python -d {{domain}} -u {{username}} -p '{{password}}' -ns {{dc_ip}} -c All --zip"
+    timeout_sec: 300
+    parser: raw
+    save_artifact: "{{out_dir}}"

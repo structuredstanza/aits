@@ -1,0 +1,8 @@
+# Canonical host redirect for exploit.computer
+https://www.exploit.computer/* https://exploit.computer/:splat 301!
+
+# Convenience section shortcuts
+/isolation /#isolation 302
+/suite /#suite 302
+/workstation /#suite 302
+/profiles /#profiles 302

@@ -1,0 +1,664 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AITS — Attacker In The Shell | exploit.computer</title>
+  <meta name="description" content="AITS (Attacker In The Shell) is a modular, container-native offensive security suite built for Efficiency, Isolation, and Usability.">
+  <meta name="theme-color" content="#000000">
+  <link rel="canonical" href="https://exploit.computer/">
+  <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://exploit.computer/">
+  <meta property="og:title" content="AITS — Attacker In The Shell">
+  <meta property="og:description" content="Container-native offensive security suite. AITS Core, AITS MCP, AITS Trace auditing, AITS Bench IDE, and AITS Oracle.">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="AITS — Attacker In The Shell">
+  <meta name="twitter:description" content="Efficiency, Isolation, Usability. Static Go binaries, layered Kali images, and zero host pollution.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@300;400;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="assets/style.css">
+  <script src="assets/app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+
+  <!-- PRODUCT HEADER -->
+  <header class="topbar">
+    <div class="shell topbar-inner">
+      <a class="brand" href="#top" aria-label="AITS home">
+        <img class="brand-icon" src="assets/favicon.svg" alt="" width="22" height="22">
+        <span class="brand-name">AITS</span>
+        <span class="brand-sep" aria-hidden="true">/</span>
+        <span class="brand-host">exploit.computer</span>
+      </a>
+
+      <button
+        type="button"
+        class="nav-toggle"
+        id="nav-toggle"
+        aria-expanded="false"
+        aria-controls="primary-nav"
+        aria-label="Toggle navigation menu"
+      >
+        <span class="nav-toggle-bar"></span>
+        <span class="nav-toggle-bar"></span>
+        <span class="nav-toggle-bar"></span>
+      </button>
+
+      <nav class="topnav" id="primary-nav" aria-label="Primary">
+        <a href="#isolation">Isolation</a>
+        <a href="#suite">Suite</a>
+        <a href="#profiles">Profiles</a>
+        <a href="https://github.com/structuredstanza/aits" target="_blank" rel="noopener noreferrer">GitHub&#8599;</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main">
+    <!-- SPLIT ASYMMETRIC HERO -->
+    <section id="top" class="hero-band" aria-labelledby="hero-heading">
+      <div class="shell hero-split">
+        <div class="hero-primary">
+          <h1 id="hero-heading">Attacker In The Shell.</h1>
+
+          <p class="hero-copy">
+            Container-native offensive workstations, sandboxed MCP tooling, NDJSON auditing,
+            an IDE cockpit, and a fail-closed OPSEC oracle — built as zero-dependency static Go binaries
+            for <strong>Efficiency</strong>, <strong>Isolation</strong>, and <strong>Usability</strong>.
+          </p>
+
+          <div class="hero-cta-row">
+            <a class="btn" href="#suite">Inspect Product Suite</a>
+            <a class="btn btn-ghost" href="#isolation">Isolation Model</a>
+            <a class="btn btn-ghost" href="https://github.com/structuredstanza/aits" target="_blank" rel="noopener noreferrer">Source on GitHub&#8599;</a>
+          </div>
+
+          <div class="install-bar" aria-label="Quick install command">
+            <div class="install-bar-head">
+              <div class="install-tabs" role="tablist" aria-label="Install method">
+                <button type="button" class="tab-chip is-active" role="tab" aria-selected="true" data-install-mode="build">Build &amp; Install</button>
+                <button type="button" class="tab-chip" role="tab" aria-selected="false" data-install-mode="launch">First Engagement</button>
+              </div>
+              <button type="button" class="copy-btn" id="hero-copy-btn" data-copy-target="hero-install-cmd">Copy</button>
+            </div>
+            <pre class="install-code"><code id="hero-install-cmd">git clone https://github.com/structuredstanza/aits.git &amp;&amp; cd aits &amp;&amp; make build &amp;&amp; make install</code></pre>
+          </div>
+        </div>
+
+        <!-- Compact Above-the-Fold Isolation Schematic -->
+        <aside class="hero-schematic" aria-label="AITS isolation boundary overview">
+          <div class="schematic-head">
+            <span class="mono">RUNTIME BOUNDARY MAP</span>
+            <span class="mono schematic-state">ZERO HOST POLLUTION</span>
+          </div>
+
+          <div class="schematic-layer">
+            <div class="schematic-row">
+              <span class="schematic-key">HOST OS</span>
+              <span class="schematic-val">Untouched routes · <code>~/.aits/</code> only</span>
+            </div>
+            <div class="schematic-row">
+              <span class="schematic-key">BINARIES</span>
+              <span class="schematic-val"><code>aits</code> · <code>aits-hist</code> · <code>aits-mcp</code> · <code>aits-trace</code> · <code>aits-oracle</code></span>
+            </div>
+          </div>
+
+          <div class="schematic-divider" aria-hidden="true"><span>CONTAINER NAMESPACE BOUNDARY</span></div>
+
+          <div class="schematic-layer schematic-layer-ctr">
+            <div class="schematic-row">
+              <span class="schematic-key">VPN NETNS</span>
+              <span class="schematic-val"><code>tun0</code> / <code>wg0</code> scoped to container</span>
+            </div>
+            <div class="schematic-row">
+              <span class="schematic-key">MOUNTS</span>
+              <span class="schematic-val"><code>/workspace</code> (rw) · <code>/opt/resources</code> (ro)</span>
+            </div>
+            <div class="schematic-row">
+              <span class="schematic-key">CREDS</span>
+              <span class="schematic-val"><code>0600</code> flock JSON · live <code>aih</code> exports</span>
+            </div>
+            <div class="schematic-row">
+              <span class="schematic-key">MCP GUARD</span>
+              <span class="schematic-val">Allowlisted <code>aits.managed=true</code> · 0 host exec</span>
+            </div>
+            <div class="schematic-row">
+              <span class="schematic-key">OPSEC UDS</span>
+              <span class="schematic-val"><code>~/.aits/opsec.sock</code> (0600) · fail-closed</span>
+            </div>
+          </div>
+
+          <div class="schematic-foot">
+            <span class="mono">Podman (Rootless OCI)</span>
+            <span class="mono">amd64 / arm64</span>
+            <span class="mono">Strict CSP</span>
+          </div>
+        </aside>
+      </div>
+    </section>
+
+    <!-- 3-COLUMN CORE VALUES BENTO -->
+    <section class="band values-band" aria-label="Core AITS values">
+      <div class="shell values-grid">
+        <article class="value-box">
+          <div class="value-meta">
+            <span class="mono">01 / EFFICIENCY</span>
+            <span class="mono value-metric">0 Go deps</span>
+          </div>
+          <h2>Static binaries &amp; layered images</h2>
+          <p>
+            Stdlib-only static Go binaries paired with cached <code>kali-rolling</code> layers,
+            isolated <code>uv tool</code> venvs, and token-aware MCP output parsers.
+          </p>
+        </article>
+
+        <article class="value-box">
+          <div class="value-meta">
+            <span class="mono">02 / ISOLATION</span>
+            <span class="mono value-metric">NetNS + 0600</span>
+          </div>
+          <h2>Strict engagement boundaries</h2>
+          <p>
+            Per-client workspaces, container-namespace OpenVPN/WireGuard tunnels, read-only offline
+            resources, and fail-closed OPSEC &amp; MCP guardrails keep host systems completely clean.
+          </p>
+        </article>
+
+        <article class="value-box">
+          <div class="value-meta">
+            <span class="mono">03 / USABILITY</span>
+            <span class="mono value-metric">zsh + tmux + aih</span>
+          </div>
+          <h2>Built for live operator speed</h2>
+          <p>
+            High-signal prompts with live VPN IP and <code>[REC]</code> badges, interactive
+            <code>aih</code> shell exports (<code>$IP</code>, <code>$USER</code>, <code>$DC_IP</code>),
+            declarative YAML profiles, and native Wayland/X11 or noVNC desktop mode.
+          </p>
+        </article>
+      </div>
+    </section>
+
+    <!-- CONDENSED ISOLATION MODEL -->
+    <section id="isolation" class="band" aria-labelledby="isolation-heading">
+      <div class="shell">
+        <div class="band-head">
+          <div>
+            <div class="band-kicker">ISOLATION MODEL</div>
+            <h2 id="isolation-heading">Host OS vs. Container NetNS &amp; Mounts</h2>
+          </div>
+          <p class="band-lead">
+            Every engagement runs in an isolated network namespace with explicit bind mounts and zero host leakage outside <code>~/.aits</code>.
+          </p>
+        </div>
+
+        <div class="iso-compact-grid">
+          <article class="iso-card">
+            <div class="iso-card-head">
+              <span class="mono iso-tag">HOST OS</span>
+              <span class="iso-meta"><code>~/.aits/</code> only</span>
+            </div>
+            <ul class="iso-list">
+              <li><strong>CLI &amp; Config:</strong> <code>aits</code> over Podman (rootless OCI) · <code>~/.aits/config.yml</code></li>
+              <li><strong>Host Network:</strong> Routing table &amp; DNS remain completely untouched</li>
+              <li><strong>Display (Opt-In):</strong> Wayland/X11 socket or localhost noVNC <code>:6080</code></li>
+              <li><strong>OPSEC &amp; Profiles:</strong> <code>opsec.sock</code> (<code>0600</code>) · Git-safe YAML profiles</li>
+            </ul>
+          </article>
+
+          <article class="iso-card">
+            <div class="iso-card-head">
+              <span class="mono iso-tag">CONTAINER NETNS</span>
+              <span class="iso-meta"><code>aits.managed=true</code></span>
+            </div>
+            <ul class="iso-list">
+              <li><strong>Isolated VPN:</strong> <code>CAP_NET_ADMIN</code> + <code>/dev/net/tun</code> · OpenVPN / WireGuard</li>
+              <li><strong>Operator Shell:</strong> <code>zsh</code> + <code>tmux</code> + <code>aih</code> live exports + <code>[REC]</code></li>
+              <li><strong>Toolchains:</strong> Isolated <code>uv tool</code> venvs &amp; Go binaries in <code>/opt/tools/bin</code></li>
+              <li><strong>Desktop Mode:</strong> Optional XFCE + localhost <code>Xvnc</code> with PAM auth</li>
+            </ul>
+          </article>
+
+          <article class="iso-card">
+            <div class="iso-card-head">
+              <span class="mono iso-tag">MOUNT MATRIX</span>
+              <span class="iso-meta">Explicit binds</span>
+            </div>
+            <ul class="iso-list">
+              <li><code>/workspace</code> <span class="perm-pill">rw</span> — loot, <code>.aits-history.json</code> (<code>0600</code>), <code>logs/</code></li>
+              <li><code>/opt/my-resources</code> <span class="perm-pill">rw</span> — persistent dotfiles &amp; first-boot <code>setup.sh</code></li>
+              <li><code>/opt/resources</code> <span class="perm-pill perm-ro">ro</span> — offline PEASS-ng, SecLists &amp; SHA256 manifest</li>
+              <li><code>/run/aits/vpn.conf</code> <span class="perm-pill perm-ro">ro</span> — mounted read-only, never baked into images</li>
+            </ul>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <!-- TABBED MODULAR 5-PRODUCT OPEN-SOURCE SUITE -->
+    <section id="suite" class="band" aria-labelledby="suite-heading">
+      <div class="shell">
+        <div class="band-head">
+          <div>
+            <div class="band-kicker">FIVE-PRODUCT OPEN-SOURCE SUITE</div>
+            <h2 id="suite-heading">Complete local-first offensive suite. Zero cloud control plane.</h2>
+          </div>
+          <p class="band-lead">
+            All five products — <strong>Core</strong>, <strong>MCP</strong>, <strong>Trace</strong>,
+            <strong>Bench</strong>, and <strong>Oracle</strong> — ship open-source with zero licensing tiers
+            and zero external runtime bloat.
+          </p>
+        </div>
+
+        <!-- Active Product Switcher -->
+        <div class="product-switcher product-switcher-5" role="tablist" aria-label="Available AITS products">
+          <button type="button" class="product-tab is-active" role="tab" aria-selected="true" data-product-tab="workstation">
+            <span class="mono product-tab-num">01 · AVAILABLE NOW</span>
+            <span class="product-tab-name">AITS Core</span>
+            <span class="product-tab-desc">CLI, layered Kali images, VPN netns &amp; <code>aits-hist</code></span>
+          </button>
+          <button type="button" class="product-tab" role="tab" aria-selected="false" data-product-tab="mcp">
+            <span class="mono product-tab-num">02 · AVAILABLE NOW</span>
+            <span class="product-tab-name">AITS MCP</span>
+            <span class="product-tab-desc">Sandboxed MCP server, YAML workflows &amp; parsers</span>
+          </button>
+          <button type="button" class="product-tab" role="tab" aria-selected="false" data-product-tab="sentinel">
+            <span class="mono product-tab-num">03 · AVAILABLE NOW</span>
+            <span class="product-tab-name">AITS Trace</span>
+            <span class="product-tab-desc">Sub-10ms NDJSON auditing, triggers &amp; SIEM</span>
+          </button>
+          <button type="button" class="product-tab" role="tab" aria-selected="false" data-product-tab="studio">
+            <span class="mono product-tab-num">04 · AVAILABLE NOW</span>
+            <span class="product-tab-name">AITS Bench</span>
+            <span class="product-tab-desc">VS Code / Cursor cockpit, Rooms, Ollama &amp; Atlas</span>
+          </button>
+          <button type="button" class="product-tab" role="tab" aria-selected="false" data-product-tab="opsec">
+            <span class="mono product-tab-num">05 · AVAILABLE NOW</span>
+            <span class="product-tab-name">AITS Oracle</span>
+            <span class="product-tab-desc">Fail-closed RoE UDS daemon, MITRE/Sigma KB &amp; LLM scrub</span>
+          </button>
+        </div>
+
+        <!-- Panel 1: AITS Core -->
+        <article class="product-stage is-active" id="product-workstation" data-product-panel="workstation">
+          <div class="stage-grid">
+            <div class="stage-col">
+              <h3 class="stage-title">Layered Image Profiles</h3>
+              <p class="stage-sub">
+                Built on <code>kalilinux/kali-rolling</code> with multi-stage static <code>aits-hist</code>,
+                <code>uv tool</code> isolation, and multi-arch <code>amd64</code> / <code>arm64</code> CI builds.
+              </p>
+
+              <div class="spec-matrix">
+                <div class="spec-row">
+                  <code class="spec-key">aits/base</code>
+                  <span class="spec-val">Core operator shell (<code>zsh</code>, <code>tmux</code>, <code>aits-hist</code>, OpenVPN/WireGuard, optional XFCE/noVNC)</span>
+                </div>
+                <div class="spec-row">
+                  <code class="spec-key">aits/web</code>
+                  <span class="spec-val">Web app testing stack: <code>ffuf</code>, <code>nuclei</code>, <code>httpx</code>, <code>sqlmap</code>, proxy &amp; fuzzing tools</span>
+                </div>
+                <div class="spec-row">
+                  <code class="spec-key">aits/ad</code>
+                  <span class="spec-val">Active Directory &amp; pivoting: <code>netexec</code>, <code>impacket</code>, <code>bloodhound</code>, <code>certipy</code>, <code>ligolo-ng</code></span>
+                </div>
+                <div class="spec-row">
+                  <code class="spec-key">aits/osint</code>
+                  <span class="spec-val">Reconnaissance &amp; external discovery: <code>subfinder</code>, <code>amass</code>, <code>dnsx</code>, passive collectors</span>
+                </div>
+                <div class="spec-row">
+                  <code class="spec-key">aits/full</code>
+                  <span class="spec-val">Combined superset image uniting <code>web</code>, <code>ad</code>, and <code>osint</code> profiles for full-scope ops</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="stage-col">
+              <div class="stage-col-head">
+                <h3 class="stage-title">CLI Reference</h3>
+                <div class="cli-tabs" role="tablist" aria-label="CLI reference category">
+                  <button type="button" class="cli-tab is-active" role="tab" aria-selected="true" data-cli-tab="lifecycle">Lifecycle</button>
+                  <button type="button" class="cli-tab" role="tab" aria-selected="false" data-cli-tab="history">History (aih)</button>
+                  <button type="button" class="cli-tab" role="tab" aria-selected="false" data-cli-tab="profiles">Profiles</button>
+                </div>
+              </div>
+
+              <div class="cli-panel is-active" data-cli-panel="lifecycle">
+                <ul class="cmd-list">
+                  <li><code>aits start &lt;name&gt; --image ad --vpn lab.ovpn --log</code><span>Launch isolated container + VPN + recording</span></li>
+                  <li><code>aits exec &lt;name&gt;</code><span>Attach interactive zsh/tmux shell</span></li>
+                  <li><code>aits ls</code><span>List all AITS-managed engagement containers</span></li>
+                  <li><code>aits info &lt;name&gt;</code><span>Inspect workspace, VPN IP, and noVNC credentials</span></li>
+                  <li><code>aits stop &lt;name&gt;</code> / <code>aits rm &lt;name&gt; --wipe-workspace</code><span>Graceful stop or clean teardown</span></li>
+                </ul>
+              </div>
+
+              <div class="cli-panel" data-cli-panel="history">
+                <ul class="cmd-list">
+                  <li><code>aih add hosts --ip 10.10.10.10 -n dc01.acme.local -r dc</code><span>Record target host in 0600 workspace store</span></li>
+                  <li><code>aih add creds -u jdoe -p 'Winter2026!' -d acme.local</code><span>Store engagement credential (flock-safe)</span></li>
+                  <li><code>aih set creds</code> / <code>aih set hosts</code><span>Interactive TUI selector exporting live shell vars</span></li>
+                  <li><code>aih ls creds [--reveal] [--filter acme]</code><span>Masked table by default; reveal on demand</span></li>
+                  <li><code>aih export hosts --etc-hosts</code><span>Generate clean /etc/hosts entries</span></li>
+                </ul>
+              </div>
+
+              <div class="cli-panel" data-cli-panel="profiles">
+                <ul class="cmd-list">
+                  <li><code>aits profile init internal-ad --source team</code><span>Scaffold a declarative engagement profile</span></li>
+                  <li><code>aits profile validate team/internal-ad</code><span>Enforce schema &amp; reject inline secrets</span></li>
+                  <li><code>aits image ls</code> / <code>make image-ad</code><span>Manage local &amp; ghcr.io container images</span></li>
+                  <li><code>aits config init</code> / <code>aits config show</code><span>Initialize or inspect <code>~/.aits/config.yml</code></span></li>
+                  <li><code>aits version</code><span>Print static binary version and runtime info</span></li>
+                </ul>
+              </div>
+            </div>
+          </div>
+        </article>
+
+        <!-- Panel 2: AITS MCP -->
+        <article class="product-stage" id="product-mcp" data-product-panel="mcp">
+          <div class="stage-grid">
+            <div class="stage-col">
+              <h3 class="stage-title">Security Guardrails, Workflows &amp; Parsers</h3>
+              <p class="stage-sub">
+                Supports <code>stdio</code> and localhost-only <code>Streamable HTTP</code> (constant-time bearer auth),
+                with zero host execution — every command runs strictly inside allowlisted <code>aits.managed=true</code> containers.
+              </p>
+
+              <div class="spec-matrix">
+                <div class="spec-row">
+                  <code class="spec-key">Isolation</code>
+                  <span class="spec-val">Container allowlist (<code>--allow-containers</code>), hard escape denylist (<code>nsenter</code>, <code>docker.sock</code>, <code>--privileged</code>), optional <code>--redact</code> PII scrubber &amp; JSON <code>--audit-log</code></span>
+                </div>
+                <div class="spec-row">
+                  <code class="spec-key">Execution</code>
+                  <span class="spec-val">Concurrency pool (<code>--max-concurrency</code>), hard timeouts with <code>Setpgid</code> cleanup, async jobs (<code>start_job</code>/<code>poll_job_output</code>/<code>kill_job</code>) &amp; <code>/workspace</code> file ops</span>
+                </div>
+                <div class="spec-row">
+                  <code class="spec-key">Workflows</code>
+                  <span class="spec-val">Built-in YAML playbooks: <code>web_recon</code>, <code>subdomain_enum</code>, <code>smb_enum</code>, <code>ad_bloodhound_collect</code> with parallel steps &amp; safe <code>{{var}}</code> validation</span>
+                </div>
+                <div class="spec-row">
+                  <code class="spec-key">Parsers</code>
+                  <span class="spec-val">Token-aware summarizers for <code>nmap</code> (XML), <code>ffuf</code> (JSON), <code>nuclei</code> (JSONL), <code>netexec</code>, plus <code>auto</code>/<code>raw</code> truncation saving raw logs to <code>/workspace/mcp-logs/</code></span>
+                </div>
+              </div>
+            </div>
+
+            <div class="stage-col">
+              <div class="stage-col-head">
+                <h3 class="stage-title">Claude Desktop / Cursor Config</h3>
+                <button type="button" class="copy-btn" data-copy-target="mcp-config-snippet">Copy JSON</button>
+              </div>
+              <p class="stage-sub">
+                Drop into <code>claude_desktop_config.json</code> or <code>.cursor/mcp.json</code> to connect AI assistants
+                over <code>stdio</code> (or pass <code>--transport http --listen 127.0.0.1:8787</code>).
+              </p>
+              <pre class="code-box"><code id="mcp-config-snippet">{
+  "mcpServers": {
+    "aits-mcp": {
+      "command": "aits-mcp",
+      "args": [
+        "--transport", "stdio",
+        "--allow-containers", "client-acme",
+        "--workflows-dir", "~/.aits/workflows",
+        "--redact",
+        "--audit-log", "~/.aits/mcp-audit.jsonl"
+      ]
+    }
+  }
+}</code></pre>
+            </div>
+          </div>
+        </article>
+
+        <!-- Panel 3: AITS Trace -->
+        <article class="product-stage" id="product-sentinel" data-product-panel="sentinel">
+          <div class="stage-grid">
+            <div class="stage-col">
+              <h3 class="stage-title">Command Auditing, Triggers &amp; SIEM Streaming</h3>
+              <p class="stage-sub">
+                Sub-10ms <code>zsh</code> / <code>bash</code> hook instrumentation writing flock-safe NDJSON
+                events with zero TUI disruption (<code>vim</code>, <code>tmux</code>, <code>fzf</code>, <code>msfconsole</code>).
+              </p>
+
+              <div class="spec-matrix">
+                <div class="spec-row">
+                  <code class="spec-key">NDJSON Log</code>
+                  <span class="spec-val">Captures <code>event_id</code> (UUIDv4), <code>raw_command</code>, <code>resolved_command</code>, redacted <code>referenced_env_vars</code>, <code>exit_code</code>, <code>artifact_id</code>, and SHA-256 <code>event_hash</code> chain</span>
+                </div>
+                <div class="spec-row">
+                  <code class="spec-key">Triggers</code>
+                  <span class="spec-val">Disk-backed Trigger-Action rules: <code>kerberos-ticket-capture</code> (<code>$KRB5CCNAME</code> + <code>klist</code>), <code>vpn-network-change</code>, and <code>credential-access</code> (bounded 1500ms cap)</span>
+                </div>
+                <div class="spec-row">
+                  <code class="spec-key">SIEM Ready</code>
+                  <span class="spec-val">Host-mirrored group-readable (<code>0640</code>) logs with drop-in configs for <code>Vector</code>, <code>Filebeat</code>, <code>Splunk UF</code>, and <code>Wazuh</code> deduplicating on <code>event_id</code></span>
+                </div>
+                <div class="spec-row">
+                  <code class="spec-key">Integrity</code>
+                  <span class="spec-val"><code>aits-trace verify</code> validates NDJSON schema, unique IDs, and SHA-256 hash-chain continuity to detect tampering, deletion, or reordering</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="stage-col">
+              <div class="stage-col-head">
+                <h3 class="stage-title">Sample NDJSON Event &amp; Hash Chain</h3>
+                <button type="button" class="copy-btn" data-copy-target="sentinel-ndjson-snippet">Copy JSON</button>
+              </div>
+              <p class="stage-sub">
+                Secrets in <code>referenced_env_vars</code> are redacted automatically (<code>--redact</code>);
+                collected files stay on disk under <code>artifacts/&lt;artifact_id&gt;/</code>.
+              </p>
+              <pre class="code-box"><code id="sentinel-ndjson-snippet">{
+  "event_id": "9f8c3d2a-4e7b-41a0-9b62-3c1f0e8a4d11",
+  "container_name": "client-acme",
+  "shell_type": "zsh",
+  "raw_command": "impacket-getTGT $DOMAIN/$USER:$PASSWORD",
+  "referenced_env_vars": {
+    "DOMAIN": "acme.local",
+    "USER": "jdoe",
+    "PASSWORD": "[REDACTED]"
+  },
+  "exit_code": 0,
+  "artifact_id": "art_20261209_180412_a9c1",
+  "event_hash": "sha256:7d4e91c8b3a2...f09e"
+}</code></pre>
+            </div>
+          </div>
+        </article>
+
+        <!-- Panel 4: AITS Bench -->
+        <article class="product-stage" id="product-studio" data-product-panel="studio">
+          <div class="stage-grid">
+            <div class="stage-col">
+              <h3 class="stage-title">Integrated Hacking Environment (VS Code / Cursor / Windsurf)</h3>
+              <p class="stage-sub">
+                Zero-dependency Node.js extension (&lt;50ms activation, strict nonce CSP Webview) wired directly
+                to <code>aits-mcp</code> for isolated container execution.
+              </p>
+
+              <div class="spec-matrix">
+                <div class="spec-row">
+                  <code class="spec-key">Rooms</code>
+                  <span class="spec-val">Parallel split-pane <strong>Rooms &amp; Sessions</strong> running 2–4 independent models, modes (<code>Plan</code> / <code>Ask</code> / <code>Auto</code> / <code>Bypass</code>), and personas (<code>Operator</code> / <code>Mentor</code>)</span>
+                </div>
+                <div class="spec-row">
+                  <code class="spec-key">LLM OpSec</code>
+                  <span class="spec-val">Cloud providers + local <code>Ollama</code> &amp; <code>LM Studio</code> with OS keychain <code>SecretStorage</code>, automatic cloud redaction, and explicit <code>LOCAL</code> vs <code>CLOUD</code> badge</span>
+                </div>
+                <div class="spec-row">
+                  <code class="spec-key">Guardrails</code>
+                  <span class="spec-val">Non-bypassable host-escape safety floor (even in <code>Bypass</code> mode) plus CIDR/domain scope checks against engagement boundaries</span>
+                </div>
+                <div class="spec-row">
+                  <code class="spec-key">Atlas &amp; KC</code>
+                  <span class="spec-val">Automated <strong>Kill-Chain</strong> timeline tracker and zero-dep offline <strong>Atlas</strong> markdown BM25 search (AD, Web, Linux PrivEsc, Pivoting)</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="stage-col">
+              <div class="stage-col-head">
+                <h3 class="stage-title">VS Code / Cursor Bench Settings</h3>
+                <button type="button" class="copy-btn" data-copy-target="studio-config-snippet">Copy JSON</button>
+              </div>
+              <p class="stage-sub">
+                API keys live strictly in VS Code <code>SecretStorage</code> (never plaintext JSON); local
+                <code>Ollama</code> sessions keep 100% of engagement telemetry on-device.
+              </p>
+              <pre class="code-box"><code id="studio-config-snippet">{
+  "aitsStudio.mcpBinaryPath": "aits-mcp",
+  "aitsStudio.defaultProvider": "ollama",
+  "aitsStudio.defaultModel": "qwen2.5-coder:14b",
+  "aitsStudio.ollamaUrl": "http://127.0.0.1:11434",
+  "aitsStudio.redactCloudOutput": true,
+  "aitsStudio.atlasDir": "~/.aits/atlas"
+}</code></pre>
+            </div>
+          </div>
+        </article>
+
+        <!-- Panel 5: AITS Oracle -->
+        <article class="product-stage" id="product-opsec" data-product-panel="opsec">
+          <div class="stage-grid">
+            <div class="stage-col">
+              <h3 class="stage-title">Fail-Closed OPSEC &amp; Cloud LLM Safety Layer</h3>
+              <p class="stage-sub">
+                Shared stdlib-only Go daemon (<code>aits-oracle</code>) listening strictly on a local Unix Domain Socket
+                (<code>~/.aits/opsec.sock</code>, <code>0600</code> perms, zero TCP exposure) with signed SHA-256 decision receipts.
+              </p>
+
+              <div class="spec-matrix">
+                <div class="spec-row">
+                  <code class="spec-key">Fail-Closed</code>
+                  <span class="spec-val">Returns strict <code>DENY</code> if <code>opsec.sock</code> is unreachable, <code>roe.yml</code> is missing/invalid, VPN egress (<code>tun0</code>/<code>wg0</code>) is down, or safety floor triggers</span>
+                </div>
+                <div class="spec-row">
+                  <code class="spec-key">RoE Policy</code>
+                  <span class="spec-val">Authoritative <code>roe.yml</code> enforcing CIDR/domain <code>in_scope</code> &amp; <code>out_of_scope</code>, time windows, VPN kill-switch, and <code>stealth</code>/<code>standard</code>/<code>loud</code> posture</span>
+                </div>
+                <div class="spec-row">
+                  <code class="spec-key">Offline KB</code>
+                  <span class="spec-val">Compiled-in MITRE ATT&amp;CK + SigmaHQ + flag-level tool noise profiles (<code>nmap</code>, <code>impacket</code>, <code>bloodhound</code>, <code>certipy</code>, <code>netexec</code>) with safer tradecraft alternatives</span>
+                </div>
+                <div class="spec-row">
+                  <code class="spec-key">LLM Scrub</code>
+                  <span class="spec-val">Reversible <code>IP_01</code>/<code>HOST_01</code>/<code>DOMAIN_01</code>/<code>USER_01</code> pseudonymization (<code>0600</code> map) + Gitleaks/entropy secret redaction + raw dump hard-blocking (<code>ntds.dit</code>, PEM, LSASS)</span>
+                </div>
+              </div>
+            </div>
+
+            <div class="stage-col">
+              <div class="stage-col-head">
+                <h3 class="stage-title">Authoritative Engagement <code>roe.yml</code></h3>
+                <button type="button" class="copy-btn" data-copy-target="opsec-roe-snippet">Copy YAML</button>
+              </div>
+              <p class="stage-sub">
+                Every <code>evaluate</code>, <code>scrub</code>, and <code>rehydrate</code> decision is bound to
+                <code>roe.yml</code>'s SHA-256 <code>roe_hash</code> — missing or malformed RoE files fail closed.
+              </p>
+              <pre class="code-box"><code id="opsec-roe-snippet">engagement_name: client-acme-internal
+posture: stealth
+require_vpn: true
+allowed_egress_ifaces:
+  - tun0
+  - wg0
+cloud_llm_policy: pseudonymize
+in_scope:
+  - 10.10.10.0/24
+  - 10.10.20.0/24
+  - acme.local
+out_of_scope:
+  - 10.10.10.254
+client_names:
+  - Acme Corp</code></pre>
+            </div>
+          </div>
+        </article>
+      </div>
+    </section>
+
+    <!-- DECLARATIVE SECRET-FREE PROFILES -->
+    <section id="profiles" class="band" aria-labelledby="profiles-heading">
+      <div class="shell profiles-split">
+        <div class="profiles-info">
+          <div class="band-kicker">DECLARATIVE &amp; GIT-SAFE</div>
+          <h2 id="profiles-heading">Secret-free YAML profiles, enforced at validation and boot</h2>
+          <p class="band-lead">
+            Version-control engagement templates across your team without risking leaked credentials or VPN keys.
+            Both <code>aits profile validate</code> and <code>aits start</code> reject inline secrets automatically.
+          </p>
+
+          <div class="rule-cards">
+            <div class="rule-card">
+              <span class="mono rule-status rule-ok">PASS</span>
+              <div>
+                <strong>Path references allowed:</strong> <code>vpn_path: ~/vpns/lab-internal.ovpn</code> is bind-mounted read-only at runtime.
+              </div>
+            </div>
+            <div class="rule-card">
+              <span class="mono rule-status rule-err">BLOCK</span>
+              <div>
+                <strong>Inline secrets rejected:</strong> Passwords, API tokens, PEM private keys, and embedded <code>&lt;key&gt;</code> blocks fail validation.
+              </div>
+            </div>
+            <div class="rule-card">
+              <span class="mono rule-status rule-ok">MERGE</span>
+              <div>
+                <strong>Composable defaults:</strong> Every key is optional and merges cleanly with <code>~/.aits/config.yml</code> and CLI flags.
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="yaml-card">
+          <div class="yaml-card-head">
+            <span class="mono">~/.aits/profiles/team/internal-ad.yml</span>
+            <button type="button" class="copy-btn" data-copy-target="profile-yaml-code">Copy</button>
+          </div>
+          <pre class="code-box yaml-code"><code id="profile-yaml-code">image: aits/ad:latest
+network: bridge
+vpn_path: ~/vpns/lab-internal.ovpn
+gui: false
+desktop: false
+shell: /usr/bin/zsh
+log: true
+log_method: asciinema
+timezone: UTC
+caps:
+  - NET_RAW
+env:
+  TARGET_SCOPE: internal
+mounts:
+  - ~/shared-tools:/opt/shared:ro
+devices: []</code></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- MINIMAL PRODUCT FOOTER -->
+  <footer class="product-footer">
+    <div class="shell footer-inner">
+      <div class="footer-brand">
+        <img src="assets/favicon.svg" alt="" width="18" height="18">
+        <span class="mono">AITS — Attacker In The Shell</span>
+      </div>
+
+      <nav class="footer-nav" aria-label="Footer">
+        <a href="#isolation">Isolation Architecture</a>
+        <a href="#suite">5-Product Suite</a>
+        <a href="#profiles">YAML Profiles</a>
+        <a href="https://github.com/structuredstanza/aits" target="_blank" rel="noopener noreferrer">GitHub&#8599;</a>
+      </nav>
+    </div>
+  </footer>
+
+  <div class="sr-only" id="a11y-announce" aria-live="polite"></div>
+</body>
+</html>

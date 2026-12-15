@@ -1,0 +1,15 @@
+# Compiled binaries
+/bin/
+*.exe
+*.vsix
+
+# Runtime & engagement state
+*.log
+*.sock
+.aits-history.json
+.aits-opsec-map.json
+
+# OS / Editor / Node
+.DS_Store
+node_modules/
+.vscode-test/

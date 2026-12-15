@@ -1,0 +1,290 @@
+package exec
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"sync"
+	"time"
+)
+
+// JobState represents the lifecycle state of a background job.
+type JobState string
+
+const (
+	JobRunning   JobState = "running"
+	JobCompleted JobState = "completed"
+	JobFailed    JobState = "failed"
+	JobKilled    JobState = "killed"
+	JobTimedOut  JobState = "timed_out"
+)
+
+// RingBuffer is a concurrency-safe capped byte buffer with monotonic offset tracking.
+type RingBuffer struct {
+	mu      sync.Mutex
+	buf     []byte
+	maxSize int
+	baseOff int64 // total bytes discarded from the front
+	total   int64 // total bytes ever written
+}
+
+// NewRingBuffer creates a RingBuffer capped at maxSize bytes.
+func NewRingBuffer(maxSize int) *RingBuffer {
+	if maxSize <= 0 {
+		maxSize = 256 * 1024 // 256 KiB
+	}
+	return &RingBuffer{maxSize: maxSize}
+}
+
+// Write appends p to the ring buffer, discarding oldest bytes if exceeding maxSize.
+func (rb *RingBuffer) Write(p []byte) (int, error) {
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+	n := len(p)
+	rb.total += int64(n)
+	if n >= rb.maxSize {
+		rb.buf = append(rb.buf[:0], p[n-rb.maxSize:]...)
+		rb.baseOff = rb.total - int64(len(rb.buf))
+		return n, nil
+	}
+	rb.buf = append(rb.buf, p...)
+	if len(rb.buf) > rb.maxSize {
+		drop := len(rb.buf) - rb.maxSize
+		rb.buf = append([]byte(nil), rb.buf[drop:]...)
+		rb.baseOff += int64(drop)
+	}
+	return n, nil
+}
+
+// ReadFrom returns bytes starting at monotonic offset along with the new nextOffset and whether earlier bytes were dropped.
+func (rb *RingBuffer) ReadFrom(offset int64) (data string, nextOffset int64, truncated bool) {
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+	if offset < rb.baseOff {
+		truncated = true
+		offset = rb.baseOff
+	}
+	if offset >= rb.total {
+		return "", rb.total, truncated
+	}
+	start := int(offset - rb.baseOff)
+	return string(rb.buf[start:]), rb.total, truncated
+}
+
+// JobPollResult is returned by PollJob.
+type JobPollResult struct {
+	JobID      string   `json:"job_id"`
+	Container  string   `json:"container"`
+	Command    string   `json:"command"`
+	State      JobState `json:"state"`
+	ExitCode   int      `json:"exit_code"`
+	Stdout     string   `json:"stdout"`
+	Stderr     string   `json:"stderr"`
+	NextOffset int64    `json:"next_offset"`
+	StderrOff  int64    `json:"stderr_offset"`
+	Truncated  bool     `json:"truncated,omitempty"`
+	StartedAt  string   `json:"started_at"`
+	EndedAt    string   `json:"ended_at,omitempty"`
+}
+
+type backgroundJob struct {
+	id        string
+	container string
+	command   string
+	stdout    *RingBuffer
+	stderr    *RingBuffer
+	startedAt time.Time
+
+	mu       sync.RWMutex
+	state    JobState
+	exitCode int
+	endedAt  time.Time
+	proc     Process
+	cancel   context.CancelFunc
+	killed   bool
+}
+
+// JobManager manages async background in-container jobs with capped buffers and clean shutdown.
+type JobManager struct {
+	runtime    *Runtime
+	pool       *Pool
+	bufferSize int
+
+	mu     sync.RWMutex
+	jobs   map[string]*backgroundJob
+	closed bool
+}
+
+// NewJobManager creates a JobManager backed by Runtime and Pool.
+func NewJobManager(rt *Runtime, pool *Pool, bufferSize int) *JobManager {
+	if bufferSize <= 0 {
+		bufferSize = 256 * 1024
+	}
+	return &JobManager{
+		runtime:    rt,
+		pool:       pool,
+		bufferSize: bufferSize,
+		jobs:       make(map[string]*backgroundJob),
+	}
+}
+
+// StartJob launches a command asynchronously inside the target container.
+func (jm *JobManager) StartJob(ctx context.Context, req ExecRequest) (string, error) {
+	jm.mu.RLock()
+	closed := jm.closed
+	jm.mu.RUnlock()
+	if closed {
+		return "", errors.New("job manager is shutting down")
+	}
+
+	release, err := jm.pool.Acquire(ctx)
+	if err != nil {
+		return "", fmt.Errorf("acquire execution slot: %w", err)
+	}
+
+	timeout := jm.pool.ClampTimeout(req.Timeout)
+	jobCtx, cancel := context.WithTimeout(context.Background(), timeout)
+
+	args := []string{"exec"}
+	if req.WorkingDir != "" {
+		args = append(args, "-w", req.WorkingDir)
+	}
+	args = append(args, req.Container, "sh", "-c", req.Command)
+
+	stdoutBuf := NewRingBuffer(jm.bufferSize)
+	stderrBuf := NewRingBuffer(jm.bufferSize)
+
+	proc, err := jm.runtime.Runner.Start(jobCtx, stdoutBuf, stderrBuf, jm.runtime.Binary, args...)
+	if err != nil {
+		cancel()
+		release()
+		return "", fmt.Errorf("start background job: %w", err)
+	}
+
+	id := newJobID()
+	job := &backgroundJob{
+		id:        id,
+		container: req.Container,
+		command:   req.Command,
+		stdout:    stdoutBuf,
+		stderr:    stderrBuf,
+		startedAt: time.Now().UTC(),
+		state:     JobRunning,
+		proc:      proc,
+		cancel:    cancel,
+	}
+
+	jm.mu.Lock()
+	jm.jobs[id] = job
+	jm.mu.Unlock()
+
+	go func() {
+		defer release()
+		defer cancel()
+		exitCode, waitErr := proc.Wait()
+		job.mu.Lock()
+		defer job.mu.Unlock()
+		job.exitCode = exitCode
+		job.endedAt = time.Now().UTC()
+		if job.killed {
+			job.state = JobKilled
+		} else if errors.Is(jobCtx.Err(), context.DeadlineExceeded) {
+			job.state = JobTimedOut
+		} else if waitErr != nil || exitCode != 0 {
+			job.state = JobFailed
+		} else {
+			job.state = JobCompleted
+		}
+	}()
+
+	return id, nil
+}
+
+// PollJob reads incremental stdout/stderr from a job starting at stdoutOffset/stderrOffset.
+func (jm *JobManager) PollJob(jobID string, stdoutOffset, stderrOffset int64) (*JobPollResult, error) {
+	jm.mu.RLock()
+	job, ok := jm.jobs[jobID]
+	jm.mu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("unknown job_id %q", jobID)
+	}
+
+	outStr, nextOut, outTrunc := job.stdout.ReadFrom(stdoutOffset)
+	errStr, nextErr, errTrunc := job.stderr.ReadFrom(stderrOffset)
+
+	job.mu.RLock()
+	defer job.mu.RUnlock()
+	res := &JobPollResult{
+		JobID:      job.id,
+		Container:  job.container,
+		Command:    job.command,
+		State:      job.state,
+		ExitCode:   job.exitCode,
+		Stdout:     outStr,
+		Stderr:     errStr,
+		NextOffset: nextOut,
+		StderrOff:  nextErr,
+		Truncated:  outTrunc || errTrunc,
+		StartedAt:  job.startedAt.Format(time.RFC3339),
+	}
+	if !job.endedAt.IsZero() {
+		res.EndedAt = job.endedAt.Format(time.RFC3339)
+	}
+	return res, nil
+}
+
+// KillJob terminates a running background job and its process group.
+func (jm *JobManager) KillJob(jobID string) error {
+	jm.mu.RLock()
+	job, ok := jm.jobs[jobID]
+	jm.mu.RUnlock()
+	if !ok {
+		return fmt.Errorf("unknown job_id %q", jobID)
+	}
+	job.mu.Lock()
+	job.killed = true
+	cancel := job.cancel
+	proc := job.proc
+	job.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if proc != nil {
+		_ = proc.Kill()
+	}
+	return nil
+}
+
+// Close kills all active background jobs cleanly on server exit.
+func (jm *JobManager) Close() {
+	jm.mu.Lock()
+	jm.closed = true
+	jobs := make([]*backgroundJob, 0, len(jm.jobs))
+	for _, j := range jm.jobs {
+		jobs = append(jobs, j)
+	}
+	jm.mu.Unlock()
+
+	for _, j := range jobs {
+		j.mu.Lock()
+		if j.state == JobRunning {
+			j.killed = true
+			if j.cancel != nil {
+				j.cancel()
+			}
+			if j.proc != nil {
+				_ = j.proc.Kill()
+			}
+		}
+		j.mu.Unlock()
+	}
+}
+
+func newJobID() string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return "job-" + hex.EncodeToString(b[:])
+}

@@ -1,0 +1,203 @@
+# AITS Workstation — Operator Zsh Configuration
+# Core values: Efficiency, Isolation, Usability
+
+# ---------------------------------------------------------------------------
+# Environment & PATH (deduplicated, /opt/tools/bin takes priority)
+# ---------------------------------------------------------------------------
+typeset -U path PATH
+path=(
+  /opt/tools/bin
+  /usr/local/sbin
+  /usr/local/bin
+  /usr/sbin
+  /usr/bin
+  /sbin
+  /bin
+  $path
+)
+export PATH
+export EDITOR="${EDITOR:-nvim}"
+export VISUAL="${VISUAL:-nvim}"
+export PAGER="${PAGER:-less -R}"
+
+# ---------------------------------------------------------------------------
+# Session Recording Hook (--log: AITS_LOG=1)
+# ---------------------------------------------------------------------------
+if [[ -o interactive && "${AITS_LOG:-0}" == "1" && -z "${AITS_LOG_ACTIVE:-}" ]]; then
+  _aits_log_dir="/workspace/logs"
+  if ! mkdir -p "${_aits_log_dir}" 2>/dev/null; then
+    _aits_log_dir="/tmp/aits-logs"
+    mkdir -p "${_aits_log_dir}"
+  fi
+
+  _aits_ts="$(date -u '+%Y%m%dT%H%M%SZ')"
+  _aits_host="${AITS_CONTAINER_NAME:-$(hostname -s)}"
+  _aits_method="${AITS_LOG_METHOD:-script}"
+  export AITS_LOG_ACTIVE=1
+
+  case "${_aits_method}" in
+    asciinema)
+      if command -v asciinema >/dev/null 2>&1; then
+        _aits_log_file="${_aits_log_dir}/${_aits_ts}_${_aits_host}.cast"
+        asciinema rec -q --title "aits:${_aits_host}" "${_aits_log_file}" -c "zsh -i"
+        _aits_rc=$?
+      else
+        print -u2 "[aits] asciinema not found; falling back to script"
+        _aits_log_file="${_aits_log_dir}/${_aits_ts}_${_aits_host}.log"
+        script -q -f -c "zsh -i" "${_aits_log_file}"
+        _aits_rc=$?
+      fi
+      ;;
+    script|*)
+      _aits_log_file="${_aits_log_dir}/${_aits_ts}_${_aits_host}.log"
+      script -q -f -c "zsh -i" "${_aits_log_file}"
+      _aits_rc=$?
+      ;;
+  esac
+
+  if [[ "${AITS_LOG_COMPRESS:-0}" == "1" && -f "${_aits_log_file}" ]]; then
+    gzip -f "${_aits_log_file}"
+  fi
+  exit "${_aits_rc}"
+fi
+
+# ---------------------------------------------------------------------------
+# History & Shell Ergonomics
+# ---------------------------------------------------------------------------
+if [[ -d /workspace && -w /workspace ]]; then
+  export HISTFILE="/workspace/.zsh_history"
+else
+  export HISTFILE="${HOME}/.zsh_history"
+fi
+export HISTSIZE=50000
+export SAVEHIST=50000
+
+setopt APPEND_HISTORY
+setopt SHARE_HISTORY
+setopt HIST_IGNORE_DUPS
+setopt HIST_IGNORE_ALL_DUPS
+setopt HIST_IGNORE_SPACE
+setopt HIST_REDUCE_BLANKS
+setopt EXTENDED_HISTORY
+setopt AUTO_CD
+setopt INTERACTIVE_COMMENTS
+setopt PROMPT_SUBST
+
+autoload -Uz compinit && compinit -d /tmp/.zcompdump
+
+bindkey -e
+bindkey '^[[A' history-beginning-search-backward
+bindkey '^[[B' history-beginning-search-forward
+bindkey '^[[H' beginning-of-line
+bindkey '^[[F' end-of-line
+bindkey '^[[3~' delete-char
+
+# fzf keybindings if installed
+for _fzf_kb in /usr/share/doc/fzf/examples/key-bindings.zsh /usr/share/fzf/key-bindings.zsh; do
+  if [[ -r "${_fzf_kb}" ]]; then
+    source "${_fzf_kb}"
+    break
+  fi
+done
+unset _fzf_kb
+
+# ---------------------------------------------------------------------------
+# aih (aits-hist) Live Shell Wrapper
+# Automatically evals `aih set` / `aih unset` exports into the current shell.
+# ---------------------------------------------------------------------------
+aih() {
+  case "${1:-}" in
+    set|unset)
+      local _out _rc
+      _out="$(command aits-hist "$@")"
+      _rc=$?
+      if (( _rc == 0 )) && [[ -n "${_out}" ]]; then
+        eval "${_out}"
+        if [[ "${1}" == "set" ]]; then
+          command aits-hist env
+        else
+          print "[aih] cleared target environment variables"
+        fi
+      fi
+      return "${_rc}"
+      ;;
+    *)
+      command aits-hist "$@"
+      ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# Dynamic Operator Prompt (Container + VPN IP + Active $IP/$USER + REC badge)
+# ---------------------------------------------------------------------------
+_aits_vpn_ip() {
+  ip -4 -o addr show 2>/dev/null | awk '$2 ~ /^(tun|tap|wg)[0-9]+/ {split($4, a, "/"); print a[1]; exit}'
+}
+
+_aits_precmd() {
+  _AITS_PROMPT_CONTAINER="${AITS_CONTAINER_NAME:-$(hostname -s)}"
+  _AITS_PROMPT_VPN="$(_aits_vpn_ip)"
+  _AITS_PROMPT_META=""
+
+  if [[ -n "${_AITS_PROMPT_VPN}" ]]; then
+    _AITS_PROMPT_META+=" %F{cyan}[vpn:${_AITS_PROMPT_VPN}]%f"
+  fi
+
+  local _target_parts=""
+  if [[ -n "${IP:-}" ]]; then
+    _target_parts+="IP=${IP}"
+  fi
+  if [[ -n "${USER:-}" && "${USER}" != "root" ]]; then
+    [[ -n "${_target_parts}" ]] && _target_parts+=" "
+    if [[ -n "${DOMAIN:-}" ]]; then
+      _target_parts+="${DOMAIN}\\${USER}"
+    else
+      _target_parts+="USER=${USER}"
+    fi
+  elif [[ -n "${AITS_CRED_ID:-}" && -n "${USER:-}" ]]; then
+    [[ -n "${_target_parts}" ]] && _target_parts+=" "
+    _target_parts+="USER=${USER}"
+  fi
+
+  if [[ -n "${_target_parts}" ]]; then
+    _AITS_PROMPT_META+=" %F{yellow}[${_target_parts}]%f"
+  fi
+
+  if [[ "${AITS_LOG_ACTIVE:-0}" == "1" ]]; then
+    _AITS_PROMPT_META+=" %F{red}[REC]%f"
+  fi
+}
+
+autoload -Uz add-zsh-hook
+add-zsh-hook precmd _aits_precmd
+
+PROMPT='%F{magenta}[aits:${_AITS_PROMPT_CONTAINER}]%f${_AITS_PROMPT_META} %F{blue}%~%f
+%(?.%F{green}.%F{red})❯%f '
+
+# ---------------------------------------------------------------------------
+# Quality-of-Life Aliases
+# ---------------------------------------------------------------------------
+alias ll='ls -lah --color=auto'
+alias la='ls -A --color=auto'
+alias l='ls -CF --color=auto'
+alias grep='grep --color=auto'
+alias ws='cd /workspace'
+alias res='cd /opt/resources'
+alias myres='cd /opt/my-resources'
+alias vpnlog='tail -f /var/log/aits/vpn.log'
+
+# ---------------------------------------------------------------------------
+# User Customizations (/opt/my-resources/zshrc)
+# ---------------------------------------------------------------------------
+if [[ -r /opt/my-resources/zshrc ]]; then
+  source /opt/my-resources/zshrc
+elif [[ -r /opt/my-resources/.zshrc ]]; then
+  source /opt/my-resources/.zshrc
+fi
+
+# ---------------------------------------------------------------------------
+# AITS Sentinel Interactive Audit Hook (AITS_SENTINEL=1)
+# ---------------------------------------------------------------------------
+if [[ "${AITS_SENTINEL:-0}" == "1" && -r /etc/aits/sentinel.zsh ]]; then
+  source /etc/aits/sentinel.zsh
+fi

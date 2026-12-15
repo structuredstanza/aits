@@ -1,0 +1,218 @@
+# AITS OPSEC Oracle — Curated Tool Compliance Profiles
+# Descriptive metadata only: tool/flag patterns, high-level MITRE ATT&CK IDs,
+# blue-team telemetry summaries, and lower-noise authorized testing options.
+
+rules:
+  - id: profile-nmap-stealth
+    name: Nmap Low-Rate Port Discovery
+    tool: nmap
+    severity: low
+    noise_score: 25
+    patterns:
+      - "-sS"
+      - "-T1"
+      - "-T2"
+      - "--scan-delay"
+    exclude_patterns:
+      - "-A"
+      - "-T4"
+      - "-T5"
+      - "-sC"
+      - "--script"
+    mitre_ids:
+      - T1046
+    detections:
+      - "Network IDS: Low-volume TCP SYN probe telemetry"
+    safer_alternatives:
+      - "Scope to specific authorized ports with -p and retain -T2 timing"
+    tags: [recon, network, scanner]
+
+  - id: profile-nmap-aggressive
+    name: Nmap Aggressive Service Scan
+    tool: nmap
+    severity: high
+    noise_score: 80
+    patterns:
+      - "-A"
+      - "-T4"
+      - "-T5"
+      - "-sC"
+      - "--script"
+      - "-p-"
+    mitre_ids:
+      - T1046
+    detections:
+      - "Network IDS: High-rate port sweep and script probe alerts"
+    safer_alternatives:
+      - "Use targeted port lists (-p) and conservative timing (-T2)"
+    tags: [recon, network, scanner]
+
+  - id: profile-masscan
+    name: Masscan High-Rate Sweep
+    tool: masscan
+    severity: critical
+    noise_score: 92
+    mitre_ids:
+      - T1046
+    detections:
+      - "Network IDS: High packet-rate SYN flood telemetry"
+    safer_alternatives:
+      - "Throttle --rate below 100 packets/sec or use scoped nmap -T2"
+    tags: [recon, network, scanner]
+
+  - id: profile-impacket-psexec
+    name: Impacket Remote Service Execution
+    tool: impacket-psexec
+    aliases: [psexec.py, psexec, psexec.exe]
+    severity: critical
+    noise_score: 92
+    mitre_ids:
+      - T1021
+      - T1569
+    detections:
+      - "Sigma [CRITICAL]: Remote service installation over SMB admin share"
+    safer_alternatives:
+      - "Use authorized WinRM or SSH management sessions when permitted by RoE"
+    tags: [lateral-movement, smb, windows]
+
+  - id: profile-impacket-secretsdump
+    name: Impacket Credential Store Audit
+    tool: impacket-secretsdump
+    aliases: [secretsdump.py, secretsdump]
+    severity: critical
+    noise_score: 95
+    mitre_ids:
+      - T1003
+    detections:
+      - "Sigma [CRITICAL]: Remote directory replication or registry hive access"
+    safer_alternatives:
+      - "Confirm explicit RoE scope approval before credential store review"
+    tags: [credential-access, ad, windows]
+
+  - id: profile-impacket-getuserspns
+    name: Impacket Kerberos SPN Query
+    tool: impacket-getuserspns
+    aliases: [getuserspns.py, getuserspns]
+    severity: high
+    noise_score: 70
+    mitre_ids:
+      - T1558
+    detections:
+      - "Sigma [HIGH]: Bulk Kerberos service ticket requests"
+    safer_alternatives:
+      - "Perform read-only LDAP SPN inventory without requesting service tickets"
+    tags: [credential-access, kerberos, ad]
+
+  - id: profile-netexec
+    name: NetExec Multi-Host Protocol Audit
+    tool: netexec
+    aliases: [nxc, crackmapexec, cme]
+    severity: high
+    noise_score: 75
+    mitre_ids:
+      - T1021
+      - T1110
+    detections:
+      - "Sigma [HIGH]: Multi-host SMB/WinRM/LDAP authentication telemetry"
+    safer_alternatives:
+      - "Target a single authorized host and avoid broad credential spraying"
+    tags: [discovery, ad, smb]
+
+  - id: profile-certipy
+    name: Certipy AD CS Configuration Audit
+    tool: certipy
+    aliases: [certipy-ad]
+    severity: medium
+    noise_score: 60
+    mitre_ids:
+      - T1649
+    detections:
+      - "Sigma [MEDIUM]: Active Directory Certificate Services template query"
+    safer_alternatives:
+      - "Start with read-only template auditing (certipy find)"
+    tags: [ad, adcs, certificates]
+
+  - id: profile-bloodhound-python
+    name: BloodHound AD Graph Collection
+    tool: bloodhound-python
+    aliases: [bloodhound, sharphound]
+    severity: high
+    noise_score: 82
+    mitre_ids:
+      - T1087
+      - T1069
+    detections:
+      - "Sigma [HIGH]: High-volume LDAP and session enumeration"
+    safer_alternatives:
+      - "Limit collection with -c DCOnly to avoid querying member workstations"
+    tags: [discovery, ad, ldap]
+
+  - id: profile-ffuf
+    name: FFUF Web Path Discovery
+    tool: ffuf
+    severity: high
+    noise_score: 72
+    mitre_ids:
+      - T1595
+    detections:
+      - "WAF / Web Proxy: High-frequency 404 directory probing"
+    safer_alternatives:
+      - "Lower concurrency (-t 5) and apply request rate limits (-rate 10)"
+    tags: [web, recon, fuzzing]
+
+  - id: profile-nuclei
+    name: Nuclei Template Vulnerability Scan
+    tool: nuclei
+    severity: high
+    noise_score: 78
+    mitre_ids:
+      - T1595
+    detections:
+      - "WAF / IDS: Automated multi-template HTTP probe signatures"
+    safer_alternatives:
+      - "Select targeted templates (-t) with a low rate limit (-rl 10)"
+    tags: [web, scanner, templates]
+
+  - id: profile-sqlmap
+    name: SQLMap Automated Database Testing
+    tool: sqlmap
+    severity: critical
+    noise_score: 90
+    mitre_ids:
+      - T1190
+    detections:
+      - "WAF / DB Audit: Automated SQL test payloads and default scanner headers"
+    safer_alternatives:
+      - "Use manual parameter checks or conservative --level=1 --risk=1 settings"
+    tags: [web, database, scanner]
+
+  - id: profile-ligolo-ng
+    name: Ligolo-ng Authorized Network Tunnel
+    tool: ligolo-ng
+    aliases: [ligolo]
+    severity: medium
+    noise_score: 55
+    patterns:
+      - "-connect"
+      - "-laddr"
+      - "ligolo"
+    mitre_ids:
+      - T1572
+    detections:
+      - "Network Monitoring: Persistent TLS tunnel telemetry"
+    safer_alternatives:
+      - "Document authorized tunnel endpoints and close immediately after testing"
+    tags: [tunneling, network, proxy]
+
+  - id: profile-chisel
+    name: Chisel HTTP/SOCKS Tunnel
+    tool: chisel
+    severity: medium
+    noise_score: 58
+    mitre_ids:
+      - T1572
+    detections:
+      - "Network Proxy / NDR: Long-lived HTTP/WebSocket tunnel session"
+    safer_alternatives:
+      - "Use authorized jump-host SSH port forwarding when permitted by RoE"
+    tags: [tunneling, network, proxy]
