@@ -138,6 +138,7 @@ COPY workstation/images/base/aits-topbar /usr/local/bin/aits-topbar
 COPY workstation/images/base/aits-net /usr/local/bin/aits-net
 COPY workstation/images/base/zshrc /etc/aits/zshrc
 COPY workstation/images/base/config.fish /etc/aits/config.fish
+COPY workstation/images/base/fish_history.seed /etc/aits/fish_history.seed
 COPY workstation/images/base/tmux.conf /etc/aits/tmux.conf
 COPY workstation/images/base/fish/completions /etc/fish/completions
 

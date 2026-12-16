@@ -63,11 +63,14 @@ if test "$AITS_LOG" = "1" -a -z "$AITS_LOG_ACTIVE"
 end
 
 # ---------------------------------------------------------------------------
-# Workspace-Backed Persistent Fish History
+# Workspace-Backed Persistent Fish History (pre-seeded for instant autosuggestions)
 # ---------------------------------------------------------------------------
 if test -d /workspace -a -w /workspace
     set -l _fish_data_dir "$HOME/.local/share/fish"
     mkdir -p "$_fish_data_dir" 2>/dev/null
+    if test ! -s /workspace/.fish_history -a -r /etc/aits/fish_history.seed
+        cp /etc/aits/fish_history.seed /workspace/.fish_history 2>/dev/null
+    end
     if test ! -e "$_fish_data_dir/fish_history"
         touch /workspace/.fish_history 2>/dev/null
         ln -sf /workspace/.fish_history "$_fish_data_dir/fish_history" 2>/dev/null

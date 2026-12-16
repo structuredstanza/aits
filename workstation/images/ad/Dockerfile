@@ -5,20 +5,45 @@ ARG BASE_IMAGE=aits/base:latest
 FROM ${BASE_IMAGE}
 
 LABEL org.opencontainers.image.title="AITS Core AD" \
-      org.opencontainers.image.description="Active Directory & internal network profile (impacket, netexec, certipy-ad, bloodyad, ligolo-ng, chisel)" \
+      org.opencontainers.image.description="Active Directory & internal network profile (impacket, netexec, certipy-ad, bloodyad, coercer, krbrelayx, responder, mitm6, ligolo-ng, chisel)" \
       aits.image.profile="ad"
 
 ENV AITS_IMAGE=ad
 
-# Core AD / internal network system tools & libraries
+# Core AD, internal network, coercion, relay, credential, pivoting & discovery packages
 RUN apt-get update && apt-get install -y --no-install-recommends \
       nmap \
+      masscan \
+      arp-scan \
+      fping \
+      nbtscan \
+      onesixtyone \
+      snmpcheck \
       smbclient \
+      smbmap \
+      enum4linux-ng \
       ldap-utils \
       krb5-user \
       evil-winrm \
       responder \
+      mitm6 \
       netexec \
+      coercer \
+      krbrelayx \
+      python3-lsassy \
+      python3-dploot \
+      python3-ldapdomaindump \
+      sprayhound \
+      freerdp3-x11 \
+      rdesktop \
+      hydra \
+      john \
+      hashcat \
+      sshuttle \
+      goshs \
+      bettercap \
+      ettercap-text-only \
+      seclists \
       libkrb5-dev \
       gcc \
       python3-dev \
@@ -29,6 +54,8 @@ RUN uv tool install impacket \
     && uv tool install certipy-ad \
     && uv tool install bloodyad \
     && uv tool install bloodhound \
+    && uv tool install donpapi \
+    && uv tool install adidnsdump \
     && uv cache clean
 
 # Tunneling & pivoting Go binaries in /opt/tools/bin

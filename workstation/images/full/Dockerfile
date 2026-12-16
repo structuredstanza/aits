@@ -1,37 +1,85 @@
-# AITS Core — Full Profile (Web + AD + OSINT Superset, Podman / OCI Containerfile)
+# AITS Core — Full Profile (Web + AD + Network + Exploitation + OSINT Superset)
 # Layered cleanly on aits/base:latest with isolated apt, uv tool, and Go binaries.
 
 ARG BASE_IMAGE=aits/base:latest
 FROM ${BASE_IMAGE}
 
 LABEL org.opencontainers.image.title="AITS Core Full" \
-      org.opencontainers.image.description="Full offensive security superset (web + ad + osint)" \
+      org.opencontainers.image.description="Full offensive security superset (web + ad + network + exploitation + osint)" \
       aits.image.profile="full"
 
 ENV AITS_IMAGE=full
 
-# Combined system packages (Web + AD + OSINT)
+# Comprehensive Kali Rolling offensive toolset (Web + AD + Network + Brute-force + MITM + DB + OSINT)
 RUN apt-get update && apt-get install -y --no-install-recommends \
       nmap \
+      masscan \
+      rustscan \
+      naabu \
+      arp-scan \
+      fping \
+      hping3 \
+      nbtscan \
+      ike-scan \
+      onesixtyone \
+      snmpcheck \
       sqlmap \
       nikto \
       whatweb \
+      wafw00f \
       feroxbuster \
+      gobuster \
+      wfuzz \
+      commix \
+      wpscan \
+      xsser \
       mitmproxy \
       httpie \
-      gobuster \
+      testssl.sh \
+      sslscan \
+      sslyze \
+      cadaver \
+      davtest \
+      gowitness \
       smbclient \
+      smbmap \
+      enum4linux-ng \
       ldap-utils \
       krb5-user \
       evil-winrm \
       responder \
+      mitm6 \
       netexec \
-      libkrb5-dev \
-      gcc \
-      python3-dev \
+      coercer \
+      krbrelayx \
+      python3-lsassy \
+      python3-dploot \
+      python3-ldapdomaindump \
+      sprayhound \
+      freerdp3-x11 \
+      rdesktop \
+      hydra \
+      medusa \
+      ncrack \
+      patator \
+      john \
+      hashcat \
+      metasploit-framework \
+      bettercap \
+      ettercap-text-only \
+      dsniff \
+      yersinia \
+      dnschef \
+      odat \
+      sshuttle \
+      goshs \
+      seclists \
       whois \
       dnsrecon \
       libimage-exiftool-perl \
+      libkrb5-dev \
+      gcc \
+      python3-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Combined isolated Go binaries into /opt/tools/bin
@@ -58,6 +106,8 @@ RUN uv tool install arjun \
     && uv tool install certipy-ad \
     && uv tool install bloodyad \
     && uv tool install bloodhound \
+    && uv tool install donpapi \
+    && uv tool install adidnsdump \
     && uv tool install sherlock-project \
     && uv tool install holehe \
     && uv tool install shodan \

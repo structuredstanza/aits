@@ -123,9 +123,15 @@ func TestBuildRunSpec_MountsVPNDesktopLogging(t *testing.T) {
 			foundWS, foundMyRes, foundResRO, foundVPNRO, spec.Mounts)
 	}
 
-	// Verify VPN isolation capabilities & device & env.
-	if len(spec.Caps) != 1 || spec.Caps[0] != "NET_ADMIN" {
-		t.Errorf("expected NET_ADMIN cap, got %v", spec.Caps)
+	// Verify baseline + VPN network capabilities & device & env.
+	capSet := make(map[string]bool, len(spec.Caps))
+	for _, c := range spec.Caps {
+		capSet[c] = true
+	}
+	for _, wantCap := range []string{"NET_RAW", "NET_ADMIN", "NET_BIND_SERVICE", "SYS_PTRACE"} {
+		if !capSet[wantCap] {
+			t.Errorf("expected %s cap, got %v", wantCap, spec.Caps)
+		}
 	}
 	if len(spec.Devices) != 1 || spec.Devices[0] != "/dev/net/tun" {
 		t.Errorf("expected /dev/net/tun device, got %v", spec.Devices)

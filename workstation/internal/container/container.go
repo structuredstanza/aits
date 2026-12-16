@@ -145,6 +145,7 @@ type StartOptions struct {
 	Timezone    string
 	Detach      bool
 	Ephemeral   bool
+	NoTmux      bool
 	AutoPull    *bool
 	OnPull      func(image string)
 }
@@ -333,6 +334,10 @@ func (m *Manager) BuildRunSpec(opts StartOptions) (*runtime.RunSpec, *Engagement
 	rawMounts = append(rawMounts, opts.Mounts...)
 	devices = append(devices, opts.Devices...)
 	caps = append(caps, opts.Caps...)
+	// System-wide container network & inspection capabilities inside the isolated namespace
+	// so Kali binaries (nmap, masscan, tcpdump, arp-scan, responder, ligolo-ng, bettercap,
+	// strace/gdb) work out of the box in rootless Podman without needing --privileged.
+	caps = appendUniqueCaps(caps, "NET_RAW", "NET_ADMIN", "NET_BIND_SERVICE", "SYS_PTRACE")
 
 	if image == "" {
 		image = "aits/base:latest"
@@ -690,7 +695,7 @@ func normalizeImageRepo(repo string) string {
 // Start creates and/or starts an engagement container, and attaches an interactive
 // shell unless opts.Detach is true. When opts.Ephemeral is true, the container (and
 // its managed workspace unless opts.CWD is set) is automatically removed on shell exit.
-func (m *Manager) Start(ctx context.Context, opts StartOptions) (*EngagementMeta, error) {
+func (m *Manager) Start(ctx context.Context, opts StartOptions) (meta *EngagementMeta, err error) {
 	if opts.Ephemeral && opts.Detach {
 		return nil, errors.New("--rm cannot be combined with --detach (ephemeral containers clean up on shell exit)")
 	}
@@ -701,8 +706,8 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (*EngagementMeta
 	ctrName := ContainerName(engName)
 
 	// Check if container already exists.
-	existing, err := m.Runtime.Inspect(ctx, ctrName)
-	if err == nil && existing != nil {
+	existing, inspectErr := m.Runtime.Inspect(ctx, ctrName)
+	if inspectErr == nil && existing != nil {
 		if opts.Ephemeral {
 			return nil, fmt.Errorf("cannot use --rm on existing container %s", engName)
 		}
@@ -718,9 +723,9 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (*EngagementMeta
 		if shell == "" {
 			shell = m.Config.Shell
 		}
-		meta := metaFromContainerInfo(existing)
+		meta = metaFromContainerInfo(existing)
 		if !opts.Detach {
-			if err := m.Exec(ctx, engName, interactiveShellCommand(shell)); err != nil {
+			if err := m.Exec(ctx, engName, interactiveShellCommand(shell, !opts.NoTmux)); err != nil {
 				return meta, err
 			}
 		}
@@ -728,15 +733,16 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (*EngagementMeta
 	}
 
 	// Container does not exist yet: build spec, ensure image locally, and launch detached.
-	spec, meta, err := m.BuildRunSpec(opts)
+	var spec *runtime.RunSpec
+	spec, meta, err = m.BuildRunSpec(opts)
 	if err != nil {
 		return nil, err
 	}
 	autoPull := opts.AutoPull == nil || *opts.AutoPull
 	if autoPull {
-		resolvedImg, err := m.EnsureImage(ctx, spec.Image, opts.OnPull)
-		if err != nil {
-			return nil, err
+		resolvedImg, pullErr := m.EnsureImage(ctx, spec.Image, opts.OnPull)
+		if pullErr != nil {
+			return nil, pullErr
 		}
 		if resolvedImg != "" {
 			spec.Image = resolvedImg
@@ -747,32 +753,62 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (*EngagementMeta
 		return nil, fmt.Errorf("create container %s: %w", ctrName, err)
 	}
 	if !opts.Detach {
-		execErr := m.Exec(ctx, engName, interactiveShellCommand(meta.Shell))
 		if opts.Ephemeral {
-			wipeWorkspace := !opts.CWD
-			if rmErr := m.Remove(ctx, engName, true, wipeWorkspace); rmErr != nil && execErr == nil {
-				return meta, fmt.Errorf("remove ephemeral container %s: %w", engName, rmErr)
-			}
-			meta.EphemeralRemoved = true
+			defer func() {
+				// Use a fresh uncancelled context so Ctrl-C / SIGINT during the session
+				// never aborts ephemeral container removal.
+				cleanupCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+				defer cancel()
+				wipeWorkspace := !opts.CWD
+				if rmErr := m.Remove(cleanupCtx, engName, true, wipeWorkspace); rmErr != nil {
+					if err == nil {
+						err = fmt.Errorf("remove ephemeral container %s: %w", engName, rmErr)
+					}
+					return
+				}
+				meta.EphemeralRemoved = true
+			}()
 		}
-		if execErr != nil {
+		if execErr := m.Exec(ctx, engName, interactiveShellCommand(meta.Shell, !opts.NoTmux)); execErr != nil {
 			return meta, execErr
 		}
 	}
 	return meta, nil
 }
 
-// interactiveShellCommand resolves the preferred interactive shell inside the
-// container, falling back cleanly (fish -> zsh -> bash -> sh) so older or custom
-// images without Fish never fail with OCI exit 127.
-func interactiveShellCommand(preferred string) []string {
+func appendUniqueCaps(dst []string, add ...string) []string {
+	seen := make(map[string]bool, len(dst)+len(add))
+	for _, c := range dst {
+		seen[strings.ToUpper(strings.TrimSpace(c))] = true
+	}
+	for _, c := range add {
+		u := strings.ToUpper(strings.TrimSpace(c))
+		if u != "" && !seen[u] {
+			seen[u] = true
+			dst = append(dst, u)
+		}
+	}
+	return dst
+}
+
+// interactiveShellCommand launches an interactive tmux session with the persistent
+// AITS graphical topbar (aits-topbar + Fish) when tmux is available and useTmux is true,
+// falling back cleanly (fish -> zsh -> bash -> sh) on minimal/older images.
+func interactiveShellCommand(preferred string, useTmux bool) []string {
 	pref := strings.TrimSpace(preferred)
 	if pref == "" {
 		pref = "/usr/bin/fish"
 	}
-	script := fmt.Sprintf(
+	fallback := fmt.Sprintf(
 		`for s in %q /usr/bin/fish /bin/fish /usr/bin/zsh /bin/zsh /bin/bash /bin/sh; do [ -x "$s" ] && exec "$s"; done; exec /bin/sh`,
 		pref,
+	)
+	if !useTmux {
+		return []string{"/bin/sh", "-c", fallback}
+	}
+	script := fmt.Sprintf(
+		`if command -v tmux >/dev/null 2>&1 && [ -z "$TMUX" ]; then exec tmux new-session -A -s aits; fi; %s`,
+		fallback,
 	)
 	return []string{"/bin/sh", "-c", script}
 }

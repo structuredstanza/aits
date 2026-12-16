@@ -169,6 +169,7 @@ func (a *App) cmdStart(ctx context.Context, st Styler, args []string) error {
 		tz          string
 		detach      bool
 		ephemeral   bool
+		noTmux      bool
 		mounts      stringSliceFlag
 		devices     stringSliceFlag
 		caps        stringSliceFlag
@@ -194,6 +195,7 @@ func (a *App) cmdStart(ctx context.Context, st Styler, args []string) error {
 	fs.StringVar(&tz, "tz", "", "Container timezone (e.g. UTC, America/New_York)")
 	fs.BoolVar(&detach, "detach", false, "Start container in background without attaching shell")
 	fs.BoolVar(&ephemeral, "rm", false, "Ephemeral box (<base>-temp): auto-remove container and workspace on exit")
+	fs.BoolVar(&noTmux, "no-tmux", false, "Attach raw shell without tmux graphical topbar")
 
 	fs.Usage = func() {
 		fmt.Fprintf(a.Stderr, "%s\n  aits start [name] [image-alias] [flags]\n\n%s\n  aits start ad --rm          # disposable ad-temp box, auto-removed on exit\n  aits start web              # pull if needed, prompt for name, attach shell\n  aits start acme ad          # persistent box named acme from aits/ad:latest\n\n%s\n", st.Bold("Usage:"), st.Bold("Examples:"), st.Bold("Flags:"))
@@ -202,7 +204,7 @@ func (a *App) cmdStart(ctx context.Context, st Styler, args []string) error {
 
 	reordered := reorderFlags(args, map[string]bool{
 		"gui": true, "desktop": true, "log": true, "log-compress": true,
-		"cwd": true, "detach": true, "rm": true, "h": true, "help": true,
+		"cwd": true, "detach": true, "rm": true, "no-tmux": true, "h": true, "help": true,
 	})
 	if err := fs.Parse(reordered); err != nil {
 		return err
@@ -297,6 +299,7 @@ func (a *App) cmdStart(ctx context.Context, st Styler, args []string) error {
 		Timezone:    tz,
 		Detach:      detach,
 		Ephemeral:   ephemeral,
+		NoTmux:      noTmux,
 		AutoPull:    &autoPull,
 		OnPull: func(img string) {
 			fmt.Fprintf(a.Stderr, "%s Pulling %s...\n", st.Dim("▸"), img)
