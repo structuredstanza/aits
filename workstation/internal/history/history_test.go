@@ -425,3 +425,30 @@ func TestExports(t *testing.T) {
 		t.Fatalf("unexpected line 1: %q", lines[1])
 	}
 }
+
+func TestFishExportAndQuoting(t *testing.T) {
+	c := Credential{
+		ID:       "c9",
+		Username: `CORP\admin`,
+		Password: `p@ss'$(id)\end`,
+		NTHash:   "aad3b435",
+		Domain:   "CORP.LOCAL",
+	}
+	out := FormatCredEnvFish(c)
+	if !strings.Contains(out, `set -gx USER 'CORP\\admin'`) {
+		t.Errorf("expected escaped backslash in Fish USER, got:\n%s", out)
+	}
+	if !strings.Contains(out, `set -gx PASSWORD 'p@ss\'$(id)\\end'`) {
+		t.Errorf("expected Fish-safe PASSWORD quote, got:\n%s", out)
+	}
+
+	hout := FormatHostEnvFish(Host{ID: "h3", IP: "10.10.10.5", Hostname: "dc01", Role: "dc"})
+	if !strings.Contains(hout, "set -gx DC_IP '10.10.10.5'") {
+		t.Errorf("expected DC_IP in Fish host export, got:\n%s", hout)
+	}
+
+	uout, err := FormatUnsetFish("creds")
+	if err != nil || strings.TrimSpace(uout) != "set -e USER PASSWORD NT_HASH DOMAIN AITS_CRED_ID" {
+		t.Errorf("unexpected FormatUnsetFish: %q, err=%v", uout, err)
+	}
+}

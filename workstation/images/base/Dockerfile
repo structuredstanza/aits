@@ -59,6 +59,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       git \
       gnupg \
       zsh \
+      fish \
       tmux \
       fzf \
       ripgrep \
@@ -133,13 +134,20 @@ RUN mkdir -p \
 
 # Install entrypoint and operator shell configs
 COPY workstation/images/base/entrypoint.sh /usr/local/bin/aits-entrypoint.sh
+COPY workstation/images/base/aits-topbar /usr/local/bin/aits-topbar
+COPY workstation/images/base/aits-net /usr/local/bin/aits-net
 COPY workstation/images/base/zshrc /etc/aits/zshrc
+COPY workstation/images/base/config.fish /etc/aits/config.fish
 COPY workstation/images/base/tmux.conf /etc/aits/tmux.conf
+COPY workstation/images/base/fish/completions /etc/fish/completions
 
-RUN chmod 0755 /usr/local/bin/aits-entrypoint.sh \
+RUN chmod 0755 /usr/local/bin/aits-entrypoint.sh /usr/local/bin/aits-topbar /usr/local/bin/aits-net \
+    && chmod 0644 /etc/fish/completions/*.fish \
+    && mkdir -p /root/.config/fish \
     && cp /etc/aits/zshrc /root/.zshrc \
+    && cp /etc/aits/config.fish /root/.config/fish/config.fish \
     && cp /etc/aits/tmux.conf /root/.tmux.conf \
-    && chsh -s /usr/bin/zsh root
+    && chsh -s /usr/bin/fish root
 
 WORKDIR /workspace
 

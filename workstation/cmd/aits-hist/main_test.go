@@ -213,3 +213,33 @@ func TestPickerAndActiveIndicators(t *testing.T) {
 		t.Errorf("expected P2 NOTES column to drop at 45 cols:\n%s", tblOut.String())
 	}
 }
+
+func TestCLI_FishSetAndUnset(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), ".aits-history.json")
+	env := map[string]string{history.EnvHistoryFile: storePath}
+	getenv := func(k string) string { return env[k] }
+	noSelect := func(tui.PickerConfig) (tui.PickerItem, error) {
+		return tui.PickerItem{}, nil
+	}
+
+	var out, errBuf bytes.Buffer
+	if code := run([]string{"add", "creds", "-u", `CORP\svc`, "-p", `p@'\s`}, &out, &errBuf, getenv, noSelect); code != 0 {
+		t.Fatalf("add creds failed: %d %s", code, errBuf.String())
+	}
+
+	out.Reset()
+	if code := run([]string{"set", "creds", "--fish", "c1"}, &out, &errBuf, getenv, noSelect); code != 0 {
+		t.Fatalf("set --fish failed: %d %s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `set -gx USER 'CORP\\svc'`) || !strings.Contains(out.String(), `set -gx PASSWORD 'p@\'\\s'`) {
+		t.Errorf("unexpected fish set output:\n%s", out.String())
+	}
+
+	out.Reset()
+	if code := run([]string{"unset", "creds", "--fish"}, &out, &errBuf, getenv, noSelect); code != 0 {
+		t.Fatalf("unset --fish failed: %d %s", code, errBuf.String())
+	}
+	if strings.TrimSpace(out.String()) != "set -e USER PASSWORD NT_HASH DOMAIN AITS_CRED_ID" {
+		t.Errorf("unexpected fish unset output: %q", out.String())
+	}
+}

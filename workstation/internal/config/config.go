@@ -70,7 +70,7 @@ func DefaultConfig() (*Config, error) {
 	return &Config{
 		Runtime:      "auto",
 		DefaultImage: "aits/base:latest",
-		Shell:        "/bin/zsh",
+		Shell:        "/usr/bin/fish",
 		Network:      "bridge",
 		Timezone:     tz,
 		Log:          false,

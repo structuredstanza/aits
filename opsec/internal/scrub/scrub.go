@@ -1,6 +1,7 @@
 package scrub
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/aits/opsec/internal/roe"
 )
@@ -176,6 +178,8 @@ var (
 	reNTDSMarker    = regexp.MustCompile(`(?i)(?:dumping domain credentials.*lmhash:nthash|ntds\.dit\b.*(?:hash|drsuapi|bootkey|pek|aes256|secretsdump)|drsuapi.*dumping)`)
 	reCCacheBase64  = regexp.MustCompile(`(?is)(?:\.ccache|krb5cc|krbtgt)[\s\S]{0,240}?(?:BQQ[A-Za-z0-9+/=]{24,}|doI[A-Za-z0-9+/=]{40,})`)
 	reLSASSDump     = regexp.MustCompile(`(?i)(?:TURNUJOn|lsass\.dmp.*(?:base64|raw|minidump|sekurlsa::minidump))`)
+	rePypykatzBlock = regexp.MustCompile(`(?im)(?:==\s*LogonSession\s*==|^\s*sekurlsa::|\bmsv\s*:[\s\S]{0,400}?\b(?:NT|LM|SHA1)\s*:\s*[a-f0-9]{32})`)
+	reLabeledNTLine = regexp.MustCompile(`(?im)^\s*NT\s*:\s*[a-f0-9]{32}\b`)
 )
 
 func checkHardBlocks(text string) (string, string, bool) {
@@ -187,6 +191,9 @@ func checkHardBlocks(text string) (string, string, bool) {
 	}
 	if matches := reKerbDumpLn.FindAllString(text, 2); len(matches) >= 2 {
 		return "kerberos_key_dump", "hard-blocked: multi-line Kerberos key dump block detected", true
+	}
+	if rePypykatzBlock.MatchString(text) || len(reLabeledNTLine.FindAllString(text, 2)) >= 2 || hasCredentialCluster(text) {
+		return "lsass_credential_dump", "hard-blocked: structured LSASS/credential dump cluster detected", true
 	}
 	if reNTDSMarker.MatchString(text) || strings.Contains(text, "\xef\xcd\xab\x89") {
 		return "ntds_dit_dump", "hard-blocked: raw NTDS.dit credential dump artifact detected", true
@@ -221,8 +228,12 @@ var secretRules = []secretRule{
 	{name: "jwt_token", kind: "secret", re: regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b`)},
 	{name: "net_ntlmv2_hash", kind: "secret", re: regexp.MustCompile(`\b[^\s:]{1,64}::[^\s:]{1,64}:[a-fA-F0-9]{16}:[a-fA-F0-9]{32}:[a-fA-F0-9]{32,}\b`)},
 	{name: "ntlm_hash_pair", kind: "secret", re: regexp.MustCompile(`\b[a-fA-F0-9]{32}:[a-fA-F0-9]{32}\b`)},
-	{name: "labeled_nt_hash", kind: "secret", re: regexp.MustCompile(`(?i)(?:ntlm|nt_hash|nthash|lmhash|hash)\s*[:=]\s*([a-fA-F0-9]{32})\b`), groupIdx: 1},
+	{name: "labeled_nt_hash", kind: "secret", re: regexp.MustCompile(`(?i)(?:ntlm|nt_hash|nthash|lmhash|hash|\bnt|\blm)\s*[:=]\s*([a-fA-F0-9]{32})\b`), groupIdx: 1},
+	{name: "kerberos_roast_hash", kind: "secret", re: regexp.MustCompile(`\$krb5(?:tgs|asrep)\$\d+\$[^\s'"]+`)},
 	{name: "db_connection_uri", kind: "secret", re: regexp.MustCompile(`(?i)\b(?:postgres|postgresql|mysql|mongodb|mongodb\+srv|redis|amqp|mssql)://[^\s'"<>]+`)},
+	{name: "url_inline_cred", kind: "secret", re: regexp.MustCompile(`(?i)\b(?:https?|ftp|sftp|ldaps?|smb|ssh|rdp|winrm)://[^\s:/@'"]+:([^\s/@'"]+)@[^\s'"<>]+`), groupIdx: 1},
+	{name: "cli_basic_auth_flag", kind: "secret", re: regexp.MustCompile(`(?:^|\s)(?:-u|--user|--proxy-user)(?:\s+|=)['"]?[^\s:'"]+:([^\s'"]+)['"]?`), groupIdx: 1},
+	{name: "cli_percent_auth_flag", kind: "secret", re: regexp.MustCompile(`(?:^|\s)(?:-U|--user)(?:\s+|=)['"]?[^\s%'"]+%([^\s'"]+)['"]?`), groupIdx: 1},
 	{name: "bearer_token", kind: "secret", re: regexp.MustCompile(`(?i)\b(?:Bearer|Basic)\s+([A-Za-z0-9\-._~+/=]{12,})`), groupIdx: 1},
 	{name: "generic_secret_kv", kind: "secret", re: regexp.MustCompile(`(?i)\b(?:[A-Za-z0-9_-]*_)?(?:password|passwd|pwd|secret|api_key|apikey|access_token|auth_token|client_secret|aws_secret_access_key|secret_key|private_key|signing_key)\b['"]?\s*[:=]\s*['"]?([^\s'",;]{6,})['"]?`), groupIdx: 1},
 }
@@ -252,7 +263,7 @@ var skipPresidioEntities = map[string]bool{
 }
 
 var (
-	reCandidateToken       = regexp.MustCompile(`[A-Za-z0-9+/=_\-]{20,}`)
+	reCandidateToken       = regexp.MustCompile(`[A-Za-z0-9+/_\-]{20,}={0,2}`)
 	reIPv4                 = regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b`)
 	reDomainBackslashUser  = regexp.MustCompile(`\b([A-Za-z0-9._\-]{2,32})\\([A-Za-z0-9._\-]{2,64})\b`)
 	rePlaceholder          = regexp.MustCompile(`^(?:\[REDACTED_SECRET_\d+\]|(?:IP|HOST|DOMAIN|USER|CLIENT)_\d+)$`)
@@ -261,35 +272,52 @@ var (
 	reUUIDInText           = regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)
 	rePresidioBenignPrefix = regexp.MustCompile(`(?i)(?:max-age|uptime_sec|content-length|cache-control|age|port|pid|uid|gid|ttl|timeout|expires|timestamp|epoch|x-amz-cf-pop|x-request-id|x-correlation-id|cf-ray|etag)["']?\s*[:=]\s*["']?$`)
 	reDNSSECLine           = regexp.MustCompile(`(?i)(?:\bIN\s+(?:RRSIG|DS|DNSKEY|NSEC3|TLSA)\b|\bRRSIG\s|\bDS\s+\d+\s+\d+\s+\d+\s)`)
-	reChecksumLine         = regexp.MustCompile(`^[a-f0-9]{32}(?:[a-f0-9]{8}|[a-f0-9]{32}|[a-f0-9]{96})?\s+\*?\S+`)
+	reChecksumLine         = regexp.MustCompile(`^[a-f0-9]{32}(?:[a-f0-9]{8}|[a-f0-9]{32}|[a-f0-9]{64}|[a-f0-9]{96})?\s+\*?\S+`)
 	reGitCommitRef         = regexp.MustCompile(`(?i)(?:^|\s)(?:commit|tree|parent|merge)\s+[a-f0-9]{40}\b`)
 	reSecretLineLabel      = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:secret|password|passwd|pwd|token|api[_-]?key|apikey|auth|bearer|ntlm|nt_hash|nthash|lmhash|private[_-]?key|signing[_-]?key|access[_-]?key)(?:$|[^a-z0-9])`)
-	reHashPrefixBefore     = regexp.MustCompile(`(?i)(?:sha256|sha384|sha512|sha1|md5)\s*[:=-]\s*['"]?$`)
+	reHashPrefixBefore     = regexp.MustCompile(`(?i)(?:sha256|sha384|sha512|sha1|md5|blake2b|blake3|h1)\s*[:=-]\s*['"]?$`)
 )
 
 var nonSecretCDNHeaderPrefixes = []string{
 	"x-amz-cf-id:",
+	"x-amzn-trace-id:",
+	"x-cloud-trace-context:",
+	"x-trace-id:",
+	"x-b3-traceid:",
+	"x-b3-spanid:",
+	"x-b3-parentspanid:",
+	"traceparent:",
+	"tracestate:",
 	"cf-ray:",
 	"via:",
 	"etag:",
 	"x-request-id:",
 	"x-correlation-id:",
+	"x-fastly-request-id:",
+	"x-served-by:",
+	"x-timer:",
 }
 
 var integrityLineKeywords = []string{
 	"sha256sum",
+	"sha384sum",
 	"md5sum",
 	"sha1sum",
 	"sha512sum",
 	"shasum",
 	"sha256:",
 	"sha256-",
+	"sha384:",
+	"sha384-",
 	"sha1:",
 	"md5:",
 	"sha512:",
+	"sha512-",
+	"h1:",
 	"checksum",
 	"digest",
 	"fingerprint",
+	"integrity",
 	"commit ",
 }
 
@@ -400,10 +428,10 @@ func (s *Scrubber) Scrub(text string) Result {
 					if start < last {
 						continue
 					}
-					if start > 0 && (out[start-1] == '-' || (out[start-1] >= '0' && out[start-1] <= '9')) {
+					if start > 0 && (out[start-1] == '-' || out[start-1] == '.' || (out[start-1] >= '0' && out[start-1] <= '9')) {
 						continue
 					}
-					if end < len(out) && (out[end] == '-' || (out[end] >= '0' && out[end] <= '9')) {
+					if end < len(out) && (out[end] == '-' || out[end] == '.' || (out[end] >= '0' && out[end] <= '9')) {
 						continue
 					}
 					m := out[start:end]
@@ -664,7 +692,7 @@ func (s *Scrubber) Scrub(text string) Result {
 			})
 		}
 
-		// 5e. IPv4 and IPv6 addresses (excluding loopback and unspecified)
+		// 5e. IPv4 and IPv6 addresses (excluding loopback, unspecified, and colon-hex cert fingerprints)
 		out = reIPv4.ReplaceAllStringFunc(out, func(ipStr string) string {
 			if !ValidateIPv4(ipStr) {
 				return ipStr
@@ -675,16 +703,37 @@ func (s *Scrubber) Scrub(text string) Result {
 			findings = append(findings, Finding{Type: "pseudonym", Rule: "ip", Replacement: alias})
 			return alias
 		})
-		out = reIPv6.ReplaceAllStringFunc(out, func(ipStr string) string {
-			if !ValidateIPv6(ipStr) {
-				return ipStr
+		if idxs := reIPv6.FindAllStringIndex(out, -1); len(idxs) > 0 {
+			var b strings.Builder
+			last := 0
+			for _, loc := range idxs {
+				start, end := loc[0], loc[1]
+				if start < last {
+					continue
+				}
+				if start > 0 && (out[start-1] == ':' || isHexByte(out[start-1])) {
+					continue
+				}
+				if end < len(out) && (out[end] == ':' || isHexByte(out[end])) {
+					continue
+				}
+				ipStr := out[start:end]
+				if isColonHexFingerprint(ipStr) || !ValidateIPv6(ipStr) {
+					continue
+				}
+				alias := s.aliasUnlocked("IP", strings.ToLower(ipStr), ipStr)
+				mapDirty = true
+				pseudonyms++
+				findings = append(findings, Finding{Type: "pseudonym", Rule: "ip", Replacement: alias})
+				b.WriteString(out[last:start])
+				b.WriteString(alias)
+				last = end
 			}
-			alias := s.aliasUnlocked("IP", strings.ToLower(ipStr), ipStr)
-			mapDirty = true
-			pseudonyms++
-			findings = append(findings, Finding{Type: "pseudonym", Rule: "ip", Replacement: alias})
-			return alias
-		})
+			if last > 0 {
+				b.WriteString(out[last:])
+				out = b.String()
+			}
+		}
 
 		// 5f. Known usernames from aits-hist
 		users := append([]string(nil), s.knownUsers...)
@@ -927,7 +976,19 @@ func shouldSkipEntropyContext(text string, start, end int, tok string) bool {
 	trimLine := strings.TrimSpace(line)
 	lowerTrimLine := strings.ToLower(trimLine)
 
-	// Non-secret HTTP/CDN trace & caching headers (e.g. x-amz-cf-id, cf-ray, via, etag).
+	// Envelope-first HTTP header grammar (Avenue 3A): classify header names structurally
+	// rather than maintaining an endless per-vendor allowlist.
+	if m := reHTTPHeaderLine.FindStringSubmatch(trimLine); len(m) >= 2 {
+		hdrName := strings.ToLower(m[1])
+		if isAuthHTTPHeader(hdrName) {
+			return false
+		}
+		if isTelemetryHTTPHeader(hdrName) {
+			return true
+		}
+	}
+
+	// Non-secret HTTP/CDN trace & caching headers fallback.
 	hdrLine := strings.TrimLeft(lowerTrimLine, "<> \t")
 	for _, hdr := range nonSecretCDNHeaderPrefixes {
 		if strings.HasPrefix(hdrLine, hdr) {
@@ -942,26 +1003,185 @@ func shouldSkipEntropyContext(text string, start, end int, tok string) bool {
 
 	hasSecretLabel := reSecretLineLabel.MatchString(line)
 
-	// Public SSH hostkey & digest prefixes (e.g. SHA256:<b64>, sha256:<hex>, MD5:<hex>).
+	// Public SSH hostkey & digest prefixes (e.g. SHA256:<b64>, sha256:<hex>, MD5:<hex>, h1:<b64>).
 	if !hasSecretLabel && reHashPrefixBefore.MatchString(prefix) {
 		return true
 	}
 
-	// Exact MD5 (32), SHA-1 (40), SHA-256 (64), or SHA-512 (128) hex digests in
-	// integrity, git commit, or checksum contexts — never skip labeled secrets/keys/tokens.
-	if !hasSecretLabel && reHexOnly.MatchString(tok) &&
-		(len(tok) == 32 || len(tok) == 40 || len(tok) == 64 || len(tok) == 128) {
-		if strings.HasPrefix(trimLine, tok) && reChecksumLine.MatchString(trimLine) {
+	// Exact MD5 (32), SHA-1 (40), SHA-256 (64), SHA-384 (96), or SHA-512 (128) hex digests.
+	// Unlabeled 64/96/128-char pure hex digests (SHA-256/384/512) are skipped unless on a
+	// secret-labeled line; 32/40-char digests are skipped in checksum/commit/integrity contexts.
+	if !hasSecretLabel && reHexOnly.MatchString(tok) {
+		if len(tok) == 64 || len(tok) == 96 || len(tok) == 128 {
 			return true
 		}
-		if reGitCommitRef.MatchString(line) {
-			return true
-		}
-		if containsAnyKeyword(lowerTrimLine, integrityLineKeywords) {
-			return true
+		if len(tok) == 32 || len(tok) == 40 {
+			if strings.HasPrefix(trimLine, tok) && reChecksumLine.MatchString(trimLine) {
+				return true
+			}
+			if reGitCommitRef.MatchString(line) {
+				return true
+			}
+			if containsAnyKeyword(lowerTrimLine, integrityLineKeywords) {
+				return true
+			}
 		}
 	}
 
+	// Unlabeled Base64 tokens that decode cleanly to structured JSON or plain UTF-8 text
+	// with no secret keywords (e.g. benign Kubernetes/API base64 payloads; JWTs & ccache are
+	// already intercepted in earlier stages).
+	if !hasSecretLabel && isBenignEncodedJSON(tok) {
+		return true
+	}
+
+	return false
+}
+
+func isColonHexFingerprint(s string) bool {
+	if strings.Contains(s, "::") {
+		return false
+	}
+	parts := strings.Split(s, ":")
+	if len(parts) < 6 {
+		return false
+	}
+	for _, p := range parts {
+		if len(p) != 2 {
+			return false
+		}
+	}
+	return true
+}
+
+func isBenignEncodedJSON(tok string) bool {
+	if len(tok) < 20 || reHexOnly.MatchString(tok) {
+		return false
+	}
+	var decoded []byte
+	var err error
+	for _, enc := range []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	} {
+		decoded, err = enc.DecodeString(tok)
+		if err == nil && len(decoded) > 0 {
+			break
+		}
+	}
+	if err != nil || len(decoded) == 0 || !utf8.Valid(decoded) {
+		return false
+	}
+	trimmed := strings.TrimSpace(string(decoded))
+	if !(strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}")) &&
+		!(strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")) {
+		return false
+	}
+	if !json.Valid([]byte(trimmed)) {
+		return false
+	}
+	return !reSecretLineLabel.MatchString(trimmed)
+}
+
+var (
+	reHTTPHeaderLine = regexp.MustCompile(`^(?:[<>]\s*)?([A-Za-z][A-Za-z0-9-]{1,64}):\s+\S`)
+	reHex32Plus      = regexp.MustCompile(`\b[a-fA-F0-9]{32,}\b`)
+	reCredFieldUser  = regexp.MustCompile(`(?i)^\s*(?:username|user|samaccountname)\s*[:=]\s*\S`)
+	reCredFieldDom   = regexp.MustCompile(`(?i)^\s*(?:domain|domainname|logon\s*domain)\s*[:=]\s*\S`)
+	reCredFieldNT    = regexp.MustCompile(`(?i)^\s*(?:nt|ntlm|nt_hash|nthash)\s*[:=]\s*[a-f0-9]{32}\b`)
+	reCredFieldLM    = regexp.MustCompile(`(?i)^\s*(?:lm|lmhash)\s*[:=]\s*[a-f0-9]{32}\b`)
+	reCredFieldSHA1  = regexp.MustCompile(`(?i)^\s*sha1\s*[:=]\s*[a-f0-9]{40}\b`)
+	reCredFieldAES   = regexp.MustCompile(`(?i)^\s*aes(?:128|256)[a-z0-9_-]*\s*[:=]\s*[a-f0-9]{32,}\b`)
+	reCredFieldPass  = regexp.MustCompile(`(?i)^\s*(?:password|cleartext|wdigest\s+password)\s*[:=]\s*\S`)
+	reCredFieldDPAPI = regexp.MustCompile(`(?i)^\s*(?:masterkey|dpapi|keyguid)\s*[:=]\s*[a-f0-9-]{32,}\b`)
+)
+
+func isAuthHTTPHeader(hdrLower string) bool {
+	if hdrLower == "authorization" || hdrLower == "proxy-authorization" ||
+		hdrLower == "cookie" || hdrLower == "set-cookie" || hdrLower == "www-authenticate" {
+		return true
+	}
+	for _, kw := range []string{"secret", "token", "api-key", "apikey", "auth", "pass", "cred", "key", "signature", "bearer"} {
+		if strings.Contains(hdrLower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func isTelemetryHTTPHeader(hdrLower string) bool {
+	switch hdrLower {
+	case "etag", "via", "cache-control", "content-security-policy", "strict-transport-security",
+		"server-timing", "nel", "report-to", "cf-ray", "traceparent", "tracestate", "baggage",
+		"x-powered-by", "x-runtime", "x-version":
+		return true
+	}
+	for _, kw := range []string{
+		"trace", "span", "request-id", "correlation", "cf-", "amz-id", "amz-request",
+		"fastly", "akamai", "envoy", "served-by", "cache", "timer",
+	} {
+		if strings.Contains(hdrLower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+// hasCredentialCluster implements Avenue 3B: a 10-line sliding-window credential-field
+// density detector that catches structured LSASS/DPAPI/SAM dumps (pypykatz, mimikatz,
+// lsassy, donpapi, dploot) uniformly regardless of tool banner wording.
+func hasCredentialCluster(text string) bool {
+	lines := strings.Split(text, "\n")
+	if len(lines) < 3 {
+		return false
+	}
+	type lineTag struct {
+		field    string
+		hasCrypt bool
+	}
+	tags := make([]lineTag, len(lines))
+	for i, ln := range lines {
+		switch {
+		case reCredFieldNT.MatchString(ln):
+			tags[i] = lineTag{"nt", true}
+		case reCredFieldLM.MatchString(ln):
+			tags[i] = lineTag{"lm", true}
+		case reCredFieldSHA1.MatchString(ln):
+			tags[i] = lineTag{"sha1", true}
+		case reCredFieldAES.MatchString(ln):
+			tags[i] = lineTag{"aes", true}
+		case reCredFieldDPAPI.MatchString(ln):
+			tags[i] = lineTag{"dpapi", true}
+		case reCredFieldUser.MatchString(ln):
+			tags[i] = lineTag{"user", false}
+		case reCredFieldDom.MatchString(ln):
+			tags[i] = lineTag{"domain", false}
+		case reCredFieldPass.MatchString(ln):
+			tags[i] = lineTag{"pass", reHex32Plus.MatchString(ln)}
+		}
+	}
+	const win = 10
+	for i := 0; i < len(tags); i++ {
+		end := i + win
+		if end > len(tags) {
+			end = len(tags)
+		}
+		fields := make(map[string]bool, 4)
+		hasCrypt := false
+		for j := i; j < end; j++ {
+			if tags[j].field != "" {
+				fields[tags[j].field] = true
+				if tags[j].hasCrypt {
+					hasCrypt = true
+				}
+			}
+		}
+		if hasCrypt && len(fields) >= 3 {
+			return true
+		}
+	}
 	return false
 }
 

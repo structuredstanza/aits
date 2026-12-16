@@ -72,7 +72,7 @@ run_checks_inside() {
   esac
 
   echo "-- Checking core base binaries --"
-  for bin in zsh tmux fzf rg jq nvim curl git openvpn wg ip iptables asciinema script python3 uv go aits-hist aih; do
+  for bin in fish zsh tmux fzf rg jq nvim curl git openvpn wg ip iptables asciinema script python3 uv go aits-hist aih aits-topbar aits-net; do
     check_cmd "${bin}"
   done
 
@@ -88,6 +88,13 @@ run_checks_inside() {
     printf '  [OK]   zshrc syntax valid\n'
   else
     printf '  [FAIL] zshrc syntax error\n' >&2
+    failures=$((failures + 1))
+  fi
+
+  if fish -n /etc/aits/config.fish; then
+    printf '  [OK]   config.fish syntax valid\n'
+  else
+    printf '  [FAIL] config.fish syntax error\n' >&2
     failures=$((failures + 1))
   fi
 

@@ -1,0 +1,426 @@
+#!/usr/bin/env bash
+# AITS Persistent Topbar Status Helper (`/usr/local/bin/aits-topbar`)
+# Renders fast monochrome + #a9b8c6 tmux topbar segments:
+#   - Left:  container name + profile badge, active target ($IP/$TARGET/$USER) & aits-hist counts
+#   - Right: OPSEC Oracle (status/posture/noise meter/burst/cloud policy/T2 latency),
+#            RoE time-window countdown & VPN kill-switch alert, AITS Trace REC + chain/artifacts,
+#            AITS MCP active status, noVNC desktop badge, live egress/VPN RX/TX, and UTC clock.
+
+set -u
+
+MODE="right"
+PLAIN=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --left)  MODE="left"; shift ;;
+    --right) MODE="right"; shift ;;
+    --plain) PLAIN=1; shift ;;
+    -h|--help)
+      echo "Usage: aits-topbar [--left | --right] [--plain]"
+      exit 0
+      ;;
+    *) shift ;;
+  esac
+done
+
+emit_output() {
+  local out="$1"
+  if (( PLAIN )); then
+    # Strip tmux #[...] style directives for plain CLI verification
+    printf '%s\n' "$out" | sed -E 's/#\[[^]]*\]//g'
+  else
+    printf '%s' "$out"
+  fi
+}
+
+detect_target_hist_segment() {
+  local tgt="${IP:-${TARGET:-}}"
+  local usr="${USER_NAME:-${AITS_USER:-}}"
+  local dom="${DOMAIN:-}"
+  local hist_file="${AITS_HISTORY_FILE:-/workspace/.aits-history.json}"
+  local out=""
+
+  if [[ -n "$tgt" ]]; then
+    local who=""
+    if [[ -n "$dom" && -n "$usr" ]]; then
+      who=" (${dom}\\${usr})"
+    elif [[ -n "$usr" ]]; then
+      who=" (${usr})"
+    fi
+    out+="#[fg=#a9b8c6]TGT:${tgt}${who}#[default]"
+  fi
+
+  if [[ -r "$hist_file" && -s "$hist_file" ]] && command -v jq >/dev/null 2>&1; then
+    local counts creds hosts
+    counts="$(jq -r '"\(.creds // [] | length) \(.hosts // [] | length)"' "$hist_file" 2>/dev/null || true)"
+    read -r creds hosts <<< "$counts"
+    if [[ "${creds:-0}" =~ ^[0-9]+$ && "${hosts:-0}" =~ ^[0-9]+$ ]] && (( creds > 0 || hosts > 0 )); then
+      [[ -n "$out" ]] && out+=" #[fg=#303030]· "
+      out+="#[fg=#a8a8a8]hist:${creds}c/${hosts}h#[default]"
+    fi
+  fi
+
+  printf '%s' "$out"
+}
+
+render_left() {
+  local ctr="${AITS_CONTAINER_NAME:-$(hostname -s 2>/dev/null || echo aits)}"
+  local prof="${AITS_IMAGE:-base}"
+  local sep=" #[fg=#303030,bg=#000000]│ #[default]"
+  local out="#[fg=#000000,bg=#a9b8c6,bold] ▸ ${ctr} #[fg=#f2f2f2,bg=#181818,nobold] ${prof} #[default]"
+  local tgt_seg
+  tgt_seg="$(detect_target_hist_segment)"
+  if [[ -n "$tgt_seg" ]]; then
+    out+="${sep}${tgt_seg}"
+  fi
+  out+="${sep}"
+  emit_output "$out"
+}
+
+format_rate() {
+  local bps="${1:-0}"
+  if (( bps >= 1048576 )); then
+    awk -v b="$bps" 'BEGIN { printf "%.1fM", b/1048576 }'
+  elif (( bps >= 1024 )); then
+    awk -v b="$bps" 'BEGIN { printf "%dK", (b+512)/1024 }'
+  else
+    printf '%dB' "$bps"
+  fi
+}
+
+has_active_vpn_iface() {
+  for d in /sys/class/net/tun* /sys/class/net/tap* /sys/class/net/wg*; do
+    [[ -d "$d" ]] || continue
+    local state
+    state="$(cat "$d/operstate" 2>/dev/null || echo unknown)"
+    if [[ "$state" == "up" || "$state" == "unknown" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+detect_net_segment() {
+  local iface="" is_vpn=0
+  for d in /sys/class/net/tun* /sys/class/net/tap* /sys/class/net/wg*; do
+    [[ -d "$d" ]] || continue
+    local name state
+    name="$(basename "$d")"
+    state="$(cat "$d/operstate" 2>/dev/null || echo unknown)"
+    if [[ "$state" == "up" || "$state" == "unknown" ]]; then
+      iface="$name"
+      is_vpn=1
+      break
+    fi
+  done
+
+  if [[ -z "$iface" && -r /proc/net/route ]]; then
+    iface="$(awk '$2 == "00000000" {print $1; exit}' /proc/net/route 2>/dev/null || true)"
+  fi
+  if [[ -z "$iface" ]]; then
+    for d in /sys/class/net/*; do
+      [[ -d "$d" ]] || continue
+      local name
+      name="$(basename "$d")"
+      [[ "$name" == "lo" ]] && continue
+      iface="$name"
+      break
+    done
+  fi
+
+  if [[ -z "$iface" || ! -r "/sys/class/net/${iface}/statistics/rx_bytes" ]]; then
+    printf '#[fg=#787878]net:none#[default]'
+    return
+  fi
+
+  local rx tx now_ms state_file tx_rate=0 rx_rate=0
+  rx="$(cat "/sys/class/net/${iface}/statistics/rx_bytes" 2>/dev/null || echo 0)"
+  tx="$(cat "/sys/class/net/${iface}/statistics/tx_bytes" 2>/dev/null || echo 0)"
+  now_ms="$(date +%s%3N 2>/dev/null || echo $(( $(date +%s) * 1000 )))"
+  state_file="/tmp/aits-topbar-net-$(id -u).state"
+
+  if [[ -r "$state_file" ]]; then
+    local prev_iface prev_ms prev_rx prev_tx
+    read -r prev_iface prev_ms prev_rx prev_tx < "$state_file" 2>/dev/null || true
+    if [[ "${prev_iface:-}" == "$iface" && -n "${prev_ms:-}" ]]; then
+      local dt_ms=$(( now_ms - prev_ms ))
+      if (( dt_ms > 100 && dt_ms < 60000 )); then
+        local drx=$(( rx >= prev_rx ? rx - prev_rx : 0 ))
+        local dtx=$(( tx >= prev_tx ? tx - prev_tx : 0 ))
+        rx_rate=$(( drx * 1000 / dt_ms ))
+        tx_rate=$(( dtx * 1000 / dt_ms ))
+      fi
+    fi
+  fi
+  printf '%s %s %s %s\n' "$iface" "$now_ms" "$rx" "$tx" > "$state_file" 2>/dev/null || true
+
+  local color="#a9b8c6"
+  if (( is_vpn )); then
+    color="#9ec5a8"
+  fi
+  printf '#[fg=%s]%s #[fg=#a8a8a8]▲%s ▼%s#[default]' \
+    "$color" "$iface" "$(format_rate "$tx_rate")" "$(format_rate "$rx_rate")"
+}
+
+posture_threshold() {
+  case "${1:-}" in
+    stealth)  echo 40 ;;
+    standard) echo 75 ;;
+    loud)     echo 100 ;;
+    *)        echo 0 ;;
+  esac
+}
+
+short_cloud_policy() {
+  case "${1:-}" in
+    pseudonymize) echo "pseudo" ;;
+    redact_only)  echo "redact" ;;
+    local_only)   echo "local" ;;
+    *)            echo "" ;;
+  esac
+}
+
+render_noise_meter() {
+  local score="$1" thresh="$2"
+  if (( thresh <= 0 )); then
+    return
+  fi
+  local pct=$(( score * 100 / thresh ))
+  (( pct < 0 )) && pct=0
+  (( pct > 100 )) && pct=100
+
+  local glyphs=(▁ ▂ ▃ ▄ ▅)
+  local filled=$(( (pct + 15) / 20 ))
+  (( score > 0 && filled == 0 )) && filled=1
+  (( filled > 5 )) && filled=5
+
+  local bar="" i
+  for (( i = 0; i < 5; i++ )); do
+    if (( i < filled )); then
+      bar+="${glyphs[$i]}"
+    else
+      bar+="·"
+    fi
+  done
+
+  local color="#9ec5a8"
+  if (( score >= thresh )); then
+    color="#d48a8a"
+  elif (( score * 100 >= thresh * 60 )); then
+    color="#d4b982"
+  fi
+  printf '#[fg=%s]%s %d/%d#[default]' "$color" "$bar" "$score" "$thresh"
+}
+
+detect_roe_window_segment() {
+  local roe_file="${AITS_ROE_FILE:-/workspace/roe.yml}"
+  local vpn_ok_status="${1:-}"
+  local seg=""
+
+  if [[ -r "$roe_file" ]]; then
+    local req_vpn start_hhmm end_hhmm tz
+    req_vpn="$(awk '{sub(/#.*/,"")} /^[[:space:]]*require_vpn:[[:space:]]*/ {gsub(/[\"\047]/,"",$2); print tolower($2); exit}' "$roe_file" 2>/dev/null || true)"
+    start_hhmm="$(awk '{sub(/#.*/,"")} /^[[:space:]]*start:[[:space:]]*/ {gsub(/[\"\047]/,"",$2); print $2; exit}' "$roe_file" 2>/dev/null || true)"
+    end_hhmm="$(awk '{sub(/#.*/,"")} /^[[:space:]]*end:[[:space:]]*/ {gsub(/[\"\047]/,"",$2); print $2; exit}' "$roe_file" 2>/dev/null || true)"
+    tz="$(awk '{sub(/#.*/,"")} /^[[:space:]]*timezone:[[:space:]]*/ {gsub(/[\"\047]/,"",$2); print $2; exit}' "$roe_file" 2>/dev/null || true)"
+
+    if [[ -n "$start_hhmm" && -n "$end_hhmm" && "$start_hhmm" =~ ^[0-9]{2}:[0-9]{2}$ && "$end_hhmm" =~ ^[0-9]{2}:[0-9]{2}$ ]]; then
+      local now_hm now_min s_min e_min
+      now_hm="$(TZ="${tz:-UTC}" date '+%H:%M' 2>/dev/null || date -u '+%H:%M')"
+      now_min=$(( 10#${now_hm%:*} * 60 + 10#${now_hm#*:} ))
+      s_min=$(( 10#${start_hhmm%:*} * 60 + 10#${start_hhmm#*:} ))
+      e_min=$(( 10#${end_hhmm%:*} * 60 + 10#${end_hhmm#*:} ))
+      if (( now_min >= s_min && now_min < e_min )); then
+        local rem=$(( e_min - now_min ))
+        local rh=$(( rem / 60 ))
+        local rm=$(( rem % 60 ))
+        seg+="#[fg=#9ec5a8]RoE:${rh}h$(printf '%02d' "$rm")m#[default]"
+      else
+        seg+="#[fg=#d48a8a,bold]RoE:CLOSED#[nobold]#[default]"
+      fi
+    fi
+
+    if [[ "$req_vpn" == "true" ]]; then
+      if [[ "$vpn_ok_status" == "false" ]] || { [[ -z "$vpn_ok_status" ]] && ! has_active_vpn_iface; }; then
+        [[ -n "$seg" ]] && seg+=" "
+        seg+="#[fg=#d48a8a,bold]VPN:MISSING!#[nobold]#[default]"
+      fi
+    fi
+  fi
+
+  printf '%s' "$seg"
+}
+
+ORACLE_VPN_OK=""
+
+detect_oracle_segment() {
+  local sock=""
+  for cand in "${AITS_OPSEC_SOCKET:-}" "/run/aits/opsec.sock" "/var/run/aits/opsec.sock" "${HOME}/.aits/opsec.sock"; do
+    [[ -n "$cand" && -S "$cand" ]] && { sock="$cand"; break; }
+  done
+
+  local enabled="" posture="" judge="" judge_ms="" burst=0 cloud_pol="" roe_file=""
+  roe_file="${AITS_ROE_FILE:-/workspace/roe.yml}"
+
+  if [[ -n "$sock" ]] && command -v curl >/dev/null 2>&1; then
+    local raw
+    raw="$(curl --unix-socket "$sock" -s -m 0.15 http://unix/v1/status 2>/dev/null || true)"
+    if [[ -n "$raw" ]] && command -v jq >/dev/null 2>&1; then
+      enabled="$(printf '%s' "$raw" | jq -r '.oracle_enabled // empty' 2>/dev/null || true)"
+      posture="$(printf '%s' "$raw" | jq -r '.posture // empty' 2>/dev/null || true)"
+      judge="$(printf '%s' "$raw" | jq -r '.judge_enabled // empty' 2>/dev/null || true)"
+      judge_ms="$(printf '%s' "$raw" | jq -r '.judge_latency_ms // empty' 2>/dev/null || true)"
+      burst="$(printf '%s' "$raw" | jq -r '.burst_rate_1m // 0' 2>/dev/null || echo 0)"
+      cloud_pol="$(printf '%s' "$raw" | jq -r '.cloud_llm_policy // empty' 2>/dev/null || true)"
+      ORACLE_VPN_OK="$(printf '%s' "$raw" | jq -r 'if has("vpn_ok") then (.vpn_ok | tostring) else "" end' 2>/dev/null || true)"
+    fi
+  fi
+
+  if [[ -z "$posture" && -r "$roe_file" ]]; then
+    posture="$(awk '{sub(/#.*/,"")} /^[[:space:]]*posture:[[:space:]]*/ {gsub(/[\"\047]/, "", $2); print $2; exit}' "$roe_file" 2>/dev/null || true)"
+  fi
+  if [[ -z "$cloud_pol" && -r "$roe_file" ]]; then
+    cloud_pol="$(awk '{sub(/#.*/,"")} /^[[:space:]]*cloud_llm_policy:[[:space:]]*/ {gsub(/[\"\047]/, "", $2); print $2; exit}' "$roe_file" 2>/dev/null || true)"
+  fi
+
+  local score=0 has_score=0
+  for alog in "${AITS_OPSEC_AUDIT_LOG:-}" "/workspace/.aits/opsec-audit.ndjson" "/var/log/aits/opsec-audit.jsonl" "${HOME}/.aits/opsec-audit.jsonl"; do
+    if [[ -n "$alog" && -r "$alog" && -s "$alog" ]]; then
+      local last_line
+      last_line="$(tail -n 1 "$alog" 2>/dev/null || true)"
+      if [[ -n "$last_line" ]] && command -v jq >/dev/null 2>&1; then
+        score="$(printf '%s' "$last_line" | jq -r '.noise_score // .receipt.noise_score // 0' 2>/dev/null || echo 0)"
+        has_score=1
+        break
+      fi
+    fi
+  done
+
+  local pol_short
+  pol_short="$(short_cloud_policy "$cloud_pol")"
+
+  if [[ "$enabled" == "true" ]]; then
+    local thresh
+    thresh="$(posture_threshold "$posture")"
+    if (( ! has_score && burst > 0 )); then
+      score=$(( burst * 5 ))
+    fi
+    local seg="#[fg=#9ec5a8,bold]ORACLE:ON#[nobold]"
+    [[ -n "$posture" ]] && seg+=" #[fg=#a9b8c6][${posture}]"
+    if (( thresh > 0 )); then
+      seg+=" $(render_noise_meter "$score" "$thresh")"
+    fi
+    if [[ "$burst" =~ ^[0-9]+$ ]] && (( burst > 0 )); then
+      local bcol="#a8a8a8"
+      (( burst > 12 )) && bcol="#d48a8a"
+      seg+=" #[fg=${bcol}]b:${burst}/12m"
+    fi
+    [[ -n "$pol_short" ]] && seg+=" #[fg=#787878]${pol_short}"
+    if [[ "$judge" == "true" ]]; then
+      if [[ -n "$judge_ms" && "$judge_ms" != "0" ]]; then
+        seg+=" #[fg=#a9b8c6]T2:${judge_ms}ms"
+      else
+        seg+=" #[fg=#a9b8c6]T2"
+      fi
+    fi
+    printf '%s#[default]' "$seg"
+  elif [[ "$enabled" == "false" ]]; then
+    local seg="#[fg=#d4b982,bold]ORACLE:OFF#[nobold]"
+    [[ -n "$posture" ]] && seg+=" #[fg=#787878][${posture}]"
+    [[ -n "$pol_short" ]] && seg+=" #[fg=#787878]${pol_short}"
+    printf '%s#[default]' "$seg"
+  elif [[ -n "$posture" ]]; then
+    local seg="#[fg=#787878]ORACLE:OFFLINE #[fg=#a9b8c6][roe:${posture}]"
+    [[ -n "$pol_short" ]] && seg+=" #[fg=#787878]${pol_short}"
+    printf '%s#[default]' "$seg"
+  else
+    printf '#[fg=#787878]ORACLE:OFF#[default]'
+  fi
+}
+
+detect_trace_segment() {
+  local rec=0 events=0 artifacts=0 log_file=""
+  for lf in "${AITS_SENTINEL_LOG:-}" "/var/log/aits/sentinel/logs.json" "${HOME}/.aits/sentinel/logs.json"; do
+    [[ -n "$lf" && -r "$lf" && -s "$lf" ]] && { log_file="$lf"; break; }
+  done
+
+  if [[ "${AITS_SENTINEL:-0}" == "1" || "${AITS_LOG:-0}" == "1" || "${AITS_LOG_ACTIVE:-0}" == "1" || -f /tmp/aits-trace.active ]]; then
+    rec=1
+  elif [[ -n "$log_file" ]]; then
+    if find "$log_file" -mmin -5 >/dev/null 2>&1; then
+      rec=1
+    fi
+  fi
+
+  if [[ -n "$log_file" ]]; then
+    events="$(wc -l < "$log_file" 2>/dev/null | tr -d ' ' || echo 0)"
+  fi
+  if [[ -d /var/log/aits/sentinel/artifacts ]]; then
+    artifacts="$(find /var/log/aits/sentinel/artifacts -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ' || echo 0)"
+  fi
+
+  local seg=""
+  if (( rec )); then
+    seg="#[fg=#d4b982,bold]● REC#[nobold]"
+  else
+    seg="#[fg=#787878]○ IDLE"
+  fi
+  if [[ "$events" =~ ^[0-9]+$ ]] && (( events > 0 )); then
+    seg+=" #[fg=#a8a8a8]${events}e"
+    if [[ "$artifacts" =~ ^[0-9]+$ ]] && (( artifacts > 0 )); then
+      seg+="/${artifacts}a"
+    fi
+    seg+=" #[fg=#9ec5a8]CHAIN:OK"
+  fi
+  printf '%s#[default]' "$seg"
+}
+
+detect_mcp_segment() {
+  local mcp_on=0 jobs=0
+  if pgrep -x aits-mcp >/dev/null 2>&1; then
+    mcp_on=1
+  elif [[ -S /run/aits/mcp.sock || -S "${HOME}/.aits/mcp.sock" ]]; then
+    mcp_on=1
+  fi
+  if (( mcp_on )); then
+    local seg="#[fg=#a9b8c6]MCP:ON"
+    if [[ -r /tmp/aits-mcp-jobs.count ]]; then
+      jobs="$(cat /tmp/aits-mcp-jobs.count 2>/dev/null || echo 0)"
+      [[ "$jobs" =~ ^[0-9]+$ ]] && (( jobs > 0 )) && seg+=" #[fg=#d4b982]jobs:${jobs}"
+    fi
+    printf '%s#[default]' "$seg"
+  fi
+}
+
+detect_desktop_segment() {
+  if [[ "${AITS_DESKTOP:-0}" == "1" ]] || pgrep -f websockify >/dev/null 2>&1; then
+    printf '#[fg=#a9b8c6]DESK:6080#[default]'
+  fi
+}
+
+render_right() {
+  local oracle_seg roe_seg trace_seg mcp_seg desk_seg net_seg clk_seg sep
+  oracle_seg="$(detect_oracle_segment)"
+  roe_seg="$(detect_roe_window_segment "$ORACLE_VPN_OK")"
+  trace_seg="$(detect_trace_segment)"
+  mcp_seg="$(detect_mcp_segment)"
+  desk_seg="$(detect_desktop_segment)"
+  net_seg="$(detect_net_segment)"
+  clk_seg="#[fg=#a8a8a8]$(date -u '+%H:%M:%S UTC')#[default]"
+  sep=" #[fg=#303030]│ #[default]"
+
+  local out="${oracle_seg}"
+  [[ -n "$roe_seg" ]]  && out+="${sep}${roe_seg}"
+  out+="${sep}${trace_seg}"
+  [[ -n "$mcp_seg" ]]  && out+="${sep}${mcp_seg}"
+  [[ -n "$desk_seg" ]] && out+="${sep}${desk_seg}"
+  out+="${sep}${net_seg}${sep}${clk_seg} "
+
+  emit_output "$out"
+}
+
+case "$MODE" in
+  left)  render_left ;;
+  right) render_right ;;
+esac

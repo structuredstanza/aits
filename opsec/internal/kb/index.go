@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -16,6 +17,7 @@ func NewIndex(rules []Rule) *Index {
 	idx := &Index{
 		byID:       make(map[string]int, len(rules)),
 		byTool:     make(map[string][]int, len(rules)),
+		byPrefix:   make(map[string][]int, 8),
 		techniques: make(map[string]MitreTechnique),
 	}
 	for _, r := range rules {
@@ -29,6 +31,7 @@ func (idx *Index) clone() *Index {
 		rules:      make([]compiledRule, len(idx.rules)),
 		byID:       make(map[string]int, len(idx.byID)),
 		byTool:     make(map[string][]int, len(idx.byTool)),
+		byPrefix:   make(map[string][]int, len(idx.byPrefix)),
 		dotTools:   cloneStrings(idx.dotTools),
 		unscoped:   make([]int, len(idx.unscoped)),
 		techniques: make(map[string]MitreTechnique, len(idx.techniques)),
@@ -42,6 +45,11 @@ func (idx *Index) clone() *Index {
 		cp := make([]int, len(v))
 		copy(cp, v)
 		c.byTool[k] = cp
+	}
+	for k, v := range idx.byPrefix {
+		cp := make([]int, len(v))
+		copy(cp, v)
+		c.byPrefix[k] = cp
 	}
 	for k, v := range idx.techniques {
 		c.techniques[k] = v
@@ -71,12 +79,15 @@ func (idx *Index) upsertRule(r Rule) {
 		idx.byID[r.ID] = pos
 		idx.rules = append(idx.rules, cr)
 	}
-	if len(cr.toolTokens) == 0 {
+	if len(cr.toolTokens) == 0 && len(cr.toolPrefixes) == 0 {
 		idx.unscoped = append(idx.unscoped, pos)
 		return
 	}
 	if idx.byTool == nil {
 		idx.byTool = make(map[string][]int)
+	}
+	if idx.byPrefix == nil {
+		idx.byPrefix = make(map[string][]int)
 	}
 	for _, tok := range cr.toolTokens {
 		if _, seen := idx.byTool[tok]; !seen && strings.Contains(tok, ".") {
@@ -84,6 +95,18 @@ func (idx *Index) upsertRule(r Rule) {
 		}
 		idx.byTool[tok] = append(idx.byTool[tok], pos)
 	}
+	for _, pref := range cr.toolPrefixes {
+		idx.byPrefix[pref] = append(idx.byPrefix[pref], pos)
+	}
+}
+
+func stripBinaryExt(tok string) string {
+	for _, ext := range []string{".exe", ".py", ".sh", ".rb", ".pl", ".jar", ".ps1"} {
+		if stem := strings.TrimSuffix(tok, ext); stem != tok && stem != "" {
+			return stem
+		}
+	}
+	return tok
 }
 
 func compileRule(r Rule) compiledRule {
@@ -94,18 +117,26 @@ func compileRule(r Rule) compiledRule {
 			return
 		}
 		toolTokens = append(toolTokens, tok)
-		if stem := strings.TrimSuffix(tok, ".exe"); stem != tok && stem != "" {
-			toolTokens = append(toolTokens, stem)
-		}
-		if stem := strings.TrimSuffix(tok, ".py"); stem != tok && stem != "" {
+		if stem := stripBinaryExt(tok); stem != tok && stem != "" {
 			toolTokens = append(toolTokens, stem)
 		}
 	}
-	addToolToken(r.Tool)
+	if len(r.ToolPrefixes) == 0 {
+		addToolToken(r.Tool)
+	}
 	for _, a := range r.Aliases {
 		addToolToken(a)
 	}
 	toolTokens = dedupeStrings(toolTokens)
+
+	var toolPrefixes []string
+	for _, p := range r.ToolPrefixes {
+		lp := strings.ToLower(strings.TrimSpace(p))
+		if lp != "" {
+			toolPrefixes = append(toolPrefixes, lp)
+		}
+	}
+	toolPrefixes = dedupeStrings(toolPrefixes)
 
 	var blob strings.Builder
 	blob.WriteString(strings.ToLower(r.ID))
@@ -115,7 +146,7 @@ func compileRule(r Rule) compiledRule {
 	blob.WriteString(strings.ToLower(r.Tool))
 	blob.WriteByte(' ')
 	blob.WriteString(strings.ToLower(r.Severity))
-	for _, list := range [][]string{r.Aliases, r.MitreIDs, r.Detections, r.SaferAlternatives, r.Tags, r.Patterns} {
+	for _, list := range [][]string{r.Aliases, r.ToolPrefixes, r.MitreIDs, r.Detections, r.SaferAlternatives, r.Tags, r.Patterns} {
 		for _, s := range list {
 			blob.WriteByte(' ')
 			blob.WriteString(strings.ToLower(s))
@@ -125,6 +156,8 @@ func compileRule(r Rule) compiledRule {
 	return compiledRule{
 		rule:            r,
 		toolTokens:      toolTokens,
+		toolPrefixes:    toolPrefixes,
+		cmdPosOnly:      r.CommandPositionOnly,
 		patterns:        compilePatterns(r.Patterns),
 		matchAll:        compilePatterns(r.MatchAll),
 		excludePatterns: compilePatterns(r.ExcludePatterns),
@@ -336,7 +369,7 @@ func (idx *Index) AnalyzeCommand(command string) []Match {
 
 	lowerCmd := strings.ToLower(cmd)
 	cmdMask := trigramMask(lowerCmd)
-	tokens, lowerTokens, basenames := tokenizeCommand(cmd)
+	tokens, lowerTokens, basenames, cmdPositions := tokenizeCommand(cmd)
 
 	var matches []Match
 	var checked map[int]struct{}
@@ -349,24 +382,36 @@ func (idx *Index) AnalyzeCommand(command string) []Match {
 		}
 		checked[pos] = struct{}{}
 		cr := &idx.rules[pos]
-		if cr.matches(cmd, lowerCmd, cmdMask, tokens, lowerTokens, basenames) {
+		if cr.matches(cmd, lowerCmd, cmdMask, tokens, lowerTokens, basenames, cmdPositions) {
 			matches = append(matches, cr.rule.toMatch())
 		}
 	}
 
-	if len(idx.byTool) > 0 || len(idx.unscoped) > 0 {
+	if len(idx.byTool) > 0 || len(idx.byPrefix) > 0 || len(idx.unscoped) > 0 {
 		for _, b := range basenames {
 			for _, pos := range idx.byTool[b] {
 				checkRule(pos)
 			}
-			if trimmed := strings.TrimSuffix(b, ".exe"); trimmed != b {
-				for _, pos := range idx.byTool[trimmed] {
+			if stem := stripBinaryExt(b); stem != b {
+				for _, pos := range idx.byTool[stem] {
 					checkRule(pos)
 				}
 			}
-			if trimmed := strings.TrimSuffix(b, ".py"); trimmed != b {
-				for _, pos := range idx.byTool[trimmed] {
+		}
+		for _, cp := range cmdPositions {
+			for _, pos := range idx.byTool[cp] {
+				checkRule(pos)
+			}
+			if stem := stripBinaryExt(cp); stem != cp {
+				for _, pos := range idx.byTool[stem] {
 					checkRule(pos)
+				}
+			}
+			for pref, positions := range idx.byPrefix {
+				if strings.HasPrefix(cp, pref) && len(cp) > len(pref) {
+					for _, pos := range positions {
+						checkRule(pos)
+					}
 				}
 			}
 		}
@@ -386,17 +431,24 @@ func (idx *Index) AnalyzeCommand(command string) []Match {
 		}
 		for _, pos := range idx.unscoped {
 			cr := &idx.rules[pos]
-			if cr.matches(cmd, lowerCmd, cmdMask, tokens, lowerTokens, basenames) {
+			if cr.matches(cmd, lowerCmd, cmdMask, tokens, lowerTokens, basenames, cmdPositions) {
 				matches = append(matches, cr.rule.toMatch())
 			}
 		}
 	} else {
 		for i := range idx.rules {
 			cr := &idx.rules[i]
-			if cr.matches(cmd, lowerCmd, cmdMask, tokens, lowerTokens, basenames) {
+			if cr.matches(cmd, lowerCmd, cmdMask, tokens, lowerTokens, basenames, cmdPositions) {
 				matches = append(matches, cr.rule.toMatch())
 			}
 		}
+	}
+
+	if len(matches) > 0 {
+		applyBehavioralModifiers(tokens, lowerTokens, cmdPositions, matches)
+	} else {
+		// Avenue 2A: tool-agnostic argv intent heuristics for unknown/renamed binaries.
+		matches = evaluateBehavioralIntent(cmd, lowerCmd, tokens, lowerTokens, cmdPositions)
 	}
 
 	sort.Slice(matches, func(i, j int) bool {
@@ -408,14 +460,51 @@ func (idx *Index) AnalyzeCommand(command string) []Match {
 	return matches
 }
 
-func (cr *compiledRule) matches(cmd, lowerCmd string, cmdMask uint64, tokens, lowerTokens, basenames []string) bool {
-	// 1. Check tool/alias requirement if specified.
-	if len(cr.toolTokens) > 0 {
+func (cr *compiledRule) matches(cmd, lowerCmd string, cmdMask uint64, tokens, lowerTokens, basenames, cmdPositions []string) bool {
+	// 1. Check tool/alias/prefix requirement if specified.
+	if len(cr.toolTokens) > 0 || len(cr.toolPrefixes) > 0 {
 		toolHit := false
-		for _, t := range cr.toolTokens {
-			if matchToolToken(t, lowerCmd, lowerTokens, basenames) {
-				toolHit = true
-				break
+		if cr.cmdPosOnly {
+			for _, cp := range cmdPositions {
+				stem := stripBinaryExt(cp)
+				for _, t := range cr.toolTokens {
+					if cp == t || stem == t {
+						toolHit = true
+						break
+					}
+				}
+				if toolHit {
+					break
+				}
+				for _, pref := range cr.toolPrefixes {
+					if strings.HasPrefix(cp, pref) && len(cp) > len(pref) {
+						toolHit = true
+						break
+					}
+				}
+				if toolHit {
+					break
+				}
+			}
+		} else {
+			for _, t := range cr.toolTokens {
+				if matchToolToken(t, lowerCmd, lowerTokens, basenames) {
+					toolHit = true
+					break
+				}
+			}
+			if !toolHit && len(cr.toolPrefixes) > 0 {
+				for _, cp := range cmdPositions {
+					for _, pref := range cr.toolPrefixes {
+						if strings.HasPrefix(cp, pref) && len(cp) > len(pref) {
+							toolHit = true
+							break
+						}
+					}
+					if toolHit {
+						break
+					}
+				}
 			}
 		}
 		if !toolHit {
@@ -449,7 +538,7 @@ func (cr *compiledRule) matches(cmd, lowerCmd string, cmdMask uint64, tokens, lo
 		if !anyHit {
 			return false
 		}
-	} else if len(cr.toolTokens) == 0 && len(cr.matchAll) == 0 {
+	} else if len(cr.toolTokens) == 0 && len(cr.toolPrefixes) == 0 && len(cr.matchAll) == 0 {
 		return false
 	}
 
@@ -465,11 +554,7 @@ func (cr *compiledRule) matches(cmd, lowerCmd string, cmdMask uint64, tokens, lo
 
 func matchToolToken(tool, lowerCmd string, lowerTokens, basenames []string) bool {
 	for _, b := range basenames {
-		if b == tool {
-			return true
-		}
-		// Handle `.exe` or `.py` suffix variants cleanly.
-		if strings.TrimSuffix(b, ".exe") == tool || strings.TrimSuffix(b, ".py") == tool {
+		if b == tool || stripBinaryExt(b) == tool {
 			return true
 		}
 	}
@@ -483,6 +568,125 @@ func matchToolToken(tool, lowerCmd string, lowerTokens, basenames []string) bool
 		return true
 	}
 	return false
+}
+
+// applyBehavioralModifiers adjusts matched rule scores based on protocol-aware
+// passive/dry-run dampeners and aggressive/high-rate/cred-extraction escalators.
+func applyBehavioralModifiers(tokens, lowerTokens, cmdPositions []string, matches []Match) {
+	hasExact := func(target string) bool {
+		for _, tok := range tokens {
+			if tok == target || strings.HasPrefix(tok, target+"=") {
+				return true
+			}
+		}
+		return false
+	}
+	hasLower := func(target string) bool {
+		for _, tok := range lowerTokens {
+			if tok == target || strings.HasPrefix(tok, target+"=") {
+				return true
+			}
+		}
+		return false
+	}
+	flagIntVal := func(flags ...string) (int, bool) {
+		for i, tok := range lowerTokens {
+			for _, f := range flags {
+				if tok == f && i+1 < len(lowerTokens) {
+					if v, err := strconv.Atoi(lowerTokens[i+1]); err == nil {
+						return v, true
+					}
+				}
+				if strings.HasPrefix(tok, f+"=") {
+					if v, err := strconv.Atoi(strings.TrimPrefix(tok, f+"=")); err == nil {
+						return v, true
+					}
+				}
+			}
+		}
+		return 0, false
+	}
+	hasCmd := func(names ...string) bool {
+		for _, cp := range cmdPositions {
+			stem := stripBinaryExt(cp)
+			for _, n := range names {
+				if cp == n || stem == n {
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	// 1. Passive / read-only mode dampeners
+	responderPassive := hasCmd("responder") && (hasExact("-A") || hasLower("--analyze"))
+	bloodhoundDCOnly := hasCmd("bloodhound-python", "bloodhound.py", "bloodhound-ce-python", "sharphound", "rusthound", "rusthound-ce") &&
+		(hasLower("dconly") || hasLower("--dconly"))
+	certipyReadOnly := hasCmd("certipy", "certipy-ad") && hasLower("find") &&
+		!hasLower("req") && !hasLower("auth") && !hasLower("shadow") && !hasLower("forge") && !hasLower("relay") && !hasLower("account")
+
+	// 2. High-rate / aggressive / credential-dump escalators (applied only to matched offensive rules)
+	aggressiveScan := hasExact("-T4") || hasExact("-T5") || hasExact("-A") || hasLower("-p-") ||
+		hasLower("--aggressive") || hasLower("--all-ports") || hasLower("--exploit") || hasLower("--pwn")
+	highRate := false
+	if v, ok := flagIntVal("--rate", "-rate"); ok && v >= 500 {
+		highRate = true
+	}
+	if v, ok := flagIntVal("-t", "--threads", "-threads"); ok && v >= 50 {
+		highRate = true
+	}
+	credDumpFlag := hasLower("--ntds") || hasLower("--lsa") || hasLower("--sam") ||
+		hasLower("dcsync") || hasLower("sekurlsa") || hasLower("lsadump")
+
+	for i := range matches {
+		m := &matches[i]
+		tool := stripBinaryExt(strings.ToLower(m.Tool))
+
+		if responderPassive && tool == "responder" {
+			if m.NoiseScore > 25 {
+				m.NoiseScore = 25
+				m.Severity = noiseScoreToSeverity(m.NoiseScore)
+				m.Detections = append(m.Detections, "Behavioral modifier: passive analyze mode (-A/--analyze) suppresses active poisoning")
+			}
+			continue
+		}
+		if bloodhoundDCOnly && (strings.Contains(tool, "bloodhound") || strings.Contains(tool, "sharphound") || strings.Contains(tool, "rusthound")) {
+			if m.NoiseScore > 60 {
+				m.NoiseScore = 60
+				m.Severity = noiseScoreToSeverity(m.NoiseScore)
+				m.Detections = append(m.Detections, "Behavioral modifier: DCOnly collection reduces workstation touch footprint")
+			}
+			continue
+		}
+		if certipyReadOnly && strings.HasPrefix(tool, "certipy") {
+			if m.NoiseScore > 50 {
+				m.NoiseScore = 50
+				m.Severity = noiseScoreToSeverity(m.NoiseScore)
+			}
+			continue
+		}
+
+		// Escalators: skip low-noise passive capture or explicit low-rate nmap rule
+		if m.ID == "aits-nmap-low-rate" || strings.HasPrefix(m.ID, "aits-tax-passive-capture-") {
+			continue
+		}
+		if credDumpFlag && m.NoiseScore >= 50 && m.NoiseScore < 92 {
+			m.NoiseScore = 92
+			m.Severity = noiseScoreToSeverity(m.NoiseScore)
+			m.Detections = append(m.Detections, "Behavioral modifier: credential-extraction flag detected")
+		} else if (aggressiveScan || highRate) && m.NoiseScore >= 45 && m.NoiseScore < 90 {
+			boosted := m.NoiseScore + 10
+			if boosted < 82 {
+				boosted = 82
+			}
+			if boosted > 95 {
+				boosted = 95
+			}
+			m.NoiseScore = boosted
+			m.Severity = noiseScoreToSeverity(m.NoiseScore)
+			m.Detections = append(m.Detections, "Behavioral modifier: high-concurrency or aggressive scan flag detected")
+		}
+	}
 }
 
 func (cp *compiledPattern) match(cmd, lowerCmd string, cmdMask uint64, tokens, lowerTokens []string) bool {
@@ -511,12 +715,90 @@ func (cp *compiledPattern) match(cmd, lowerCmd string, cmdMask uint64, tokens, l
 	return strings.Contains(lowerCmd, cp.lower)
 }
 
-func tokenizeCommand(cmd string) (tokens, lowerTokens, basenames []string) {
-	// Split respecting simple single/double quotes and shell separators.
+var (
+	// Execution wrappers whose following non-flag argument is also in command position.
+	execWrappers = map[string]bool{
+		"sudo": true, "doas": true, "env": true, "timeout": true, "time": true,
+		"nice": true, "nohup": true, "watch": true, "proxychains": true, "proxychains4": true,
+		"torsocks": true, "rlwrap": true, "strace": true, "ltrace": true,
+		"exec": true, "setsid": true, "stdbuf": true, "unbuffer": true,
+		"taskset": true, "chrt": true, "ionice": true, "script": true,
+		"wine": true, "mono": true, "dotnet": true,
+		"python": true, "python2": true, "python3": true, "ruby": true, "perl": true, "php": true,
+		"bash": true, "sh": true, "zsh": true, "pwsh": true, "powershell": true,
+		"java": true, "uv": true, "pipx": true, "poetry": true, "npx": true,
+	}
+	// Wrapper flags that consume one following value argument before the wrapped command.
+	wrapperFlagsWithArg = map[string]map[string]bool{
+		"sudo":         {"-u": true, "-g": true, "-c": true, "-h": true, "-p": true, "-r": true, "-t": true, "-U": true},
+		"doas":         {"-u": true, "-C": true},
+		"env":          {"-u": true, "-C": true, "-S": true},
+		"timeout":      {"-k": true, "-s": true, "--kill-after": true, "--signal": true},
+		"nice":         {"-n": true},
+		"watch":        {"-n": true, "--interval": true},
+		"proxychains":  {"-f": true},
+		"proxychains4": {"-f": true},
+		"stdbuf":       {"-i": true, "-o": true, "-e": true},
+		"taskset":      {"-c": true},
+		"python":       {"-W": true, "-X": true},
+		"python2":      {"-W": true},
+		"python3":      {"-W": true, "-X": true},
+		"java":         {"-cp": true, "-classpath": true, "-p": true, "--module-path": true},
+	}
+	wrapperSubcmdRun = map[string]bool{
+		"uv": true, "pipx": true, "poetry": true,
+	}
+)
+
+func isEnvAssign(tok string) bool {
+	eq := strings.IndexByte(tok, '=')
+	if eq <= 0 {
+		return false
+	}
+	for i := 0; i < eq; i++ {
+		c := tok[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_') {
+			return false
+		}
+	}
+	return true
+}
+
+func isNumericDuration(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	trimmed := strings.TrimRight(strings.ToLower(tok), "smhd")
+	if trimmed == "" {
+		return false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if !((c >= '0' && c <= '9') || c == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+func tokenBasename(lt string) string {
+	base := lt
+	if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {
+		base = base[idx+1:]
+	}
+	return base
+}
+
+func tokenizeCommand(cmd string) (tokens, lowerTokens, basenames, cmdPositions []string) {
+	// Split respecting simple single/double quotes and shell segment separators,
+	// tracking command-position tokens per segment (including through execution wrappers).
+	var segments [][]string
+	var curSeg []string
 	var cur strings.Builder
 	inSingle := false
 	inDouble := false
-	flush := func() {
+
+	flushToken := func() {
 		if cur.Len() == 0 {
 			return
 		}
@@ -525,12 +807,16 @@ func tokenizeCommand(cmd string) (tokens, lowerTokens, basenames []string) {
 		tokens = append(tokens, tok)
 		lt := strings.ToLower(tok)
 		lowerTokens = append(lowerTokens, lt)
-		base := lt
-		if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {
-			base = base[idx+1:]
-		}
-		if base != "" {
+		if base := tokenBasename(lt); base != "" {
 			basenames = append(basenames, base)
+		}
+		curSeg = append(curSeg, lt)
+	}
+	flushSeg := func() {
+		flushToken()
+		if len(curSeg) > 0 {
+			segments = append(segments, curSeg)
+			curSeg = nil
 		}
 	}
 
@@ -545,15 +831,103 @@ func tokenizeCommand(cmd string) (tokens, lowerTokens, basenames []string) {
 			continue
 		}
 		if !inSingle && !inDouble {
-			if c == ' ' || c == '\t' || c == '\n' || c == ';' || c == '|' || c == '&' {
-				flush()
+			if c == '$' && i+1 < len(cmd) && cmd[i+1] == '(' {
+				flushSeg()
+				i++
+				continue
+			}
+			if c == ';' || c == '|' || c == '&' || c == '\n' || c == '`' || c == ')' {
+				flushSeg()
+				continue
+			}
+			if c == ' ' || c == '\t' {
+				flushToken()
 				continue
 			}
 		}
 		cur.WriteByte(c)
 	}
-	flush()
-	return tokens, lowerTokens, basenames
+	flushSeg()
+
+	// Extract command-position basenames for every pipeline/command segment.
+	seenCmd := make(map[string]bool, len(segments)*2)
+	addCmdPos := func(raw string) {
+		base := tokenBasename(strings.TrimSpace(raw))
+		if base == "" {
+			return
+		}
+		if !seenCmd[base] {
+			seenCmd[base] = true
+			cmdPositions = append(cmdPositions, base)
+		}
+		if stem := stripBinaryExt(base); stem != base && stem != "" && !seenCmd[stem] {
+			seenCmd[stem] = true
+			cmdPositions = append(cmdPositions, stem)
+		}
+	}
+
+	for _, seg := range segments {
+		i := 0
+		for i < len(seg) {
+			tok := seg[i]
+			// Skip leading KEY=VAL environment assignments.
+			if isEnvAssign(tok) {
+				i++
+				continue
+			}
+			base := tokenBasename(tok)
+			stem := stripBinaryExt(base)
+			addCmdPos(base)
+
+			if !execWrappers[stem] {
+				break
+			}
+			// Advance past wrapper flags/arguments to capture the wrapped command too.
+			i++
+			flagArgs := wrapperFlagsWithArg[stem]
+			if wrapperSubcmdRun[stem] && i < len(seg) && (seg[i] == "run" || seg[i] == "tool") {
+				i++
+				if i < len(seg) && seg[i] == "run" {
+					i++
+				}
+			}
+			for i < len(seg) {
+				t := seg[i]
+				if stem == "env" && isEnvAssign(t) {
+					i++
+					continue
+				}
+				if stem == "timeout" && isNumericDuration(t) {
+					i++
+					continue
+				}
+				if stem == "java" && t == "-jar" && i+1 < len(seg) {
+					addCmdPos(seg[i+1])
+					i = len(seg)
+					break
+				}
+				if (stem == "python" || stem == "python2" || stem == "python3") && t == "-m" && i+1 < len(seg) {
+					mod := seg[i+1]
+					addCmdPos(mod)
+					if dot := strings.LastIndexByte(mod, '.'); dot >= 0 && dot+1 < len(mod) {
+						addCmdPos(mod[dot+1:])
+					}
+					i = len(seg)
+					break
+				}
+				if strings.HasPrefix(t, "-") {
+					i++
+					if flagArgs != nil && flagArgs[t] && i < len(seg) {
+						i++
+					}
+					continue
+				}
+				break
+			}
+		}
+	}
+
+	return tokens, lowerTokens, basenames, cmdPositions
 }
 
 // Search performs keyword and MITRE ATT&CK ID search across all rules in the index.

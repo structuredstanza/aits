@@ -187,7 +187,7 @@ func (a *App) cmdStart(ctx context.Context, st Styler, args []string) error {
 	fs.Var(&devices, "device", "Host device passthrough e.g. /dev/bus/usb (repeatable)")
 	fs.Var(&caps, "cap", "Extra Linux capability e.g. NET_RAW (repeatable)")
 	fs.Var(&envs, "env", "Environment variable KEY=VALUE (repeatable)")
-	fs.StringVar(&shell, "shell", "", "Interactive shell inside container (default: /bin/zsh)")
+	fs.StringVar(&shell, "shell", "", "Interactive shell inside container (default: /usr/bin/fish)")
 	fs.StringVar(&tz, "tz", "", "Container timezone (e.g. UTC, America/New_York)")
 	fs.BoolVar(&detach, "detach", false, "Start container in background without attaching shell")
 

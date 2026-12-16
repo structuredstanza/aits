@@ -36,33 +36,74 @@ func ShellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+// FishQuote wraps s in Fish-safe single quotes, escaping backslashes and single
+// quotes (in Fish, \ escapes \ and ' inside single-quoted strings).
+func FishQuote(s string) string {
+	s = strings.ReplaceAll(s, "\x00", "")
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `'`, `\'`)
+	return "'" + s + "'"
+}
+
 // FormatCredEnv returns POSIX/zsh-safe export statements for a credential.
 func FormatCredEnv(c Credential) string {
+	return formatCredEnvWith(c, false)
+}
+
+// FormatCredEnvFish returns Fish-safe `set -gx` statements for a credential.
+func FormatCredEnvFish(c Credential) string {
+	return formatCredEnvWith(c, true)
+}
+
+func formatCredEnvWith(c Credential, fish bool) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "export USER=%s\n", ShellQuote(c.Username))
-	fmt.Fprintf(&b, "export PASSWORD=%s\n", ShellQuote(c.Password))
-	fmt.Fprintf(&b, "export NT_HASH=%s\n", ShellQuote(c.NTHash))
-	fmt.Fprintf(&b, "export DOMAIN=%s\n", ShellQuote(c.Domain))
-	fmt.Fprintf(&b, "export AITS_CRED_ID=%s\n", ShellQuote(c.ID))
+	writeVar := func(k, v string) {
+		if fish {
+			fmt.Fprintf(&b, "set -gx %s %s\n", k, FishQuote(v))
+		} else {
+			fmt.Fprintf(&b, "export %s=%s\n", k, ShellQuote(v))
+		}
+	}
+	writeVar("USER", c.Username)
+	writeVar("PASSWORD", c.Password)
+	writeVar("NT_HASH", c.NTHash)
+	writeVar("DOMAIN", c.Domain)
+	writeVar("AITS_CRED_ID", c.ID)
 	return b.String()
 }
 
 // FormatHostEnv returns POSIX/zsh-safe export statements for a host.
 // DC_IP is exported when the host role is "dc" (case-insensitive).
 func FormatHostEnv(h Host) string {
+	return formatHostEnvWith(h, false)
+}
+
+// FormatHostEnvFish returns Fish-safe `set -gx` statements for a host.
+func FormatHostEnvFish(h Host) string {
+	return formatHostEnvWith(h, true)
+}
+
+func formatHostEnvWith(h Host, fish bool) string {
 	target := h.IP
 	if target == "" {
 		target = h.Hostname
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "export IP=%s\n", ShellQuote(h.IP))
-	fmt.Fprintf(&b, "export TARGET=%s\n", ShellQuote(target))
-	fmt.Fprintf(&b, "export HOSTNAME=%s\n", ShellQuote(h.Hostname))
-	if isDCRole(h.Role) {
-		fmt.Fprintf(&b, "export DC_IP=%s\n", ShellQuote(h.IP))
+	writeVar := func(k, v string) {
+		if fish {
+			fmt.Fprintf(&b, "set -gx %s %s\n", k, FishQuote(v))
+		} else {
+			fmt.Fprintf(&b, "export %s=%s\n", k, ShellQuote(v))
+		}
 	}
-	fmt.Fprintf(&b, "export ROLE=%s\n", ShellQuote(h.Role))
-	fmt.Fprintf(&b, "export AITS_HOST_ID=%s\n", ShellQuote(h.ID))
+	writeVar("IP", h.IP)
+	writeVar("TARGET", target)
+	writeVar("HOSTNAME", h.Hostname)
+	if isDCRole(h.Role) {
+		writeVar("DC_IP", h.IP)
+	}
+	writeVar("ROLE", h.Role)
+	writeVar("AITS_HOST_ID", h.ID)
 	return b.String()
 }
 
@@ -78,16 +119,29 @@ func isDCRole(role string) bool {
 // FormatUnset returns POSIX/zsh-safe unset statements for the given scope
 // ("creds", "hosts", or "" / "all" for both).
 func FormatUnset(scope string) (string, error) {
+	return formatUnsetWith(scope, false)
+}
+
+// FormatUnsetFish returns Fish-safe `set -e` statements for the given scope.
+func FormatUnsetFish(scope string) (string, error) {
+	return formatUnsetWith(scope, true)
+}
+
+func formatUnsetWith(scope string, fish bool) (string, error) {
+	prefix := "unset "
+	if fish {
+		prefix = "set -e "
+	}
 	switch strings.ToLower(strings.TrimSpace(scope)) {
 	case "creds", "cred":
-		return "unset " + strings.Join(CredEnvVars, " ") + "\n", nil
+		return prefix + strings.Join(CredEnvVars, " ") + "\n", nil
 	case "hosts", "host":
-		return "unset " + strings.Join(HostEnvVars, " ") + "\n", nil
+		return prefix + strings.Join(HostEnvVars, " ") + "\n", nil
 	case "", "all":
 		all := make([]string, 0, len(CredEnvVars)+len(HostEnvVars))
 		all = append(all, CredEnvVars...)
 		all = append(all, HostEnvVars...)
-		return "unset " + strings.Join(all, " ") + "\n", nil
+		return prefix + strings.Join(all, " ") + "\n", nil
 	default:
 		return "", fmt.Errorf("unknown unset scope %q (expected creds, hosts, or all)", scope)
 	}

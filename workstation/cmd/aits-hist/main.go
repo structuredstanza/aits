@@ -89,9 +89,9 @@ dispatch:
 	case "update", "edit":
 		err = cmdUpdate(store, rest, stdout, stderr)
 	case "set":
-		err = cmdSet(store, rest, stdout, stderr, selector)
+		err = cmdSet(store, rest, stdout, stderr, selector, getenv)
 	case "unset":
-		err = cmdUnset(rest, stdout, stderr)
+		err = cmdUnset(rest, stdout, stderr, getenv)
 	case "export":
 		err = cmdExport(store, rest, stdout, stderr)
 	case "env":
@@ -124,8 +124,8 @@ Commands:
   ls         [creds|hosts] [--filter QUERY] [--json] [--reveal]
   rm         <creds|hosts> <id>
   update     <creds|hosts> <id> [flags]
-  set        <creds|hosts> [<id>]        Emit shell exports (interactive TTY selector if <id> omitted)
-  unset      [creds|hosts]               Emit shell unset statements
+  set        <creds|hosts> [<id>] [--fish]  Emit shell exports (interactive TTY selector if <id> omitted)
+  unset      [creds|hosts] [--fish]         Emit shell unset statements
   export     <creds|hosts> [--etc-hosts | --csv | --json]
   env        [--reveal]                  Show active AITS target environment variables
 
@@ -522,21 +522,50 @@ func cmdRemove(store *history.Store, args []string, stdout, _ io.Writer) error {
 	return nil
 }
 
-func cmdSet(store *history.Store, args []string, stdout, _ io.Writer, selector selectorFunc) error {
-	if len(args) < 1 || len(args) > 2 {
-		return errors.New("usage: aits-hist set <creds|hosts> [<id>]")
+func useFishShell(flagVal bool, getenv func(string) string) bool {
+	if flagVal {
+		return true
 	}
-	kind, ok := normalizeKind(args[0])
+	if getenv != nil {
+		return strings.EqualFold(strings.TrimSpace(getenv("AITS_HIST_SHELL")), "fish")
+	}
+	return false
+}
+
+func cmdSet(store *history.Store, args []string, stdout, stderr io.Writer, selector selectorFunc, getenv func(string) string) error {
+	var pos []string
+	fishFlag := false
+	for _, a := range args {
+		if a == "--fish" {
+			fishFlag = true
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			fs := flag.NewFlagSet("set", flag.ContinueOnError)
+			fs.SetOutput(stderr)
+			fs.BoolVar(&fishFlag, "fish", fishFlag, "emit Fish shell syntax")
+			if err := fs.Parse([]string{a}); err != nil {
+				return err
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	if len(pos) < 1 || len(pos) > 2 {
+		return errors.New("usage: aits-hist set <creds|hosts> [<id>] [--fish]")
+	}
+	kind, ok := normalizeKind(pos[0])
 	if !ok {
-		return fmt.Errorf("unknown resource %q (expected creds or hosts)", args[0])
+		return fmt.Errorf("unknown resource %q (expected creds or hosts)", pos[0])
 	}
+	fish := useFishShell(fishFlag, getenv)
 
 	switch kind {
 	case "creds":
 		var cred history.Credential
 		var err error
-		if len(args) == 2 {
-			cred, err = store.GetCred(args[1])
+		if len(pos) == 2 {
+			cred, err = store.GetCred(pos[1])
 			if err != nil {
 				return err
 			}
@@ -563,14 +592,18 @@ func cmdSet(store *history.Store, args []string, stdout, _ io.Writer, selector s
 				return fmt.Errorf("credential %q not found", chosen.ID)
 			}
 		}
-		_, err = io.WriteString(stdout, history.FormatCredEnv(cred))
+		out := history.FormatCredEnv(cred)
+		if fish {
+			out = history.FormatCredEnvFish(cred)
+		}
+		_, err = io.WriteString(stdout, out)
 		return err
 
 	case "hosts":
 		var host history.Host
 		var err error
-		if len(args) == 2 {
-			host, err = store.GetHost(args[1])
+		if len(pos) == 2 {
+			host, err = store.GetHost(pos[1])
 			if err != nil {
 				return err
 			}
@@ -597,21 +630,49 @@ func cmdSet(store *history.Store, args []string, stdout, _ io.Writer, selector s
 				return fmt.Errorf("host %q not found", chosen.ID)
 			}
 		}
-		_, err = io.WriteString(stdout, history.FormatHostEnv(host))
+		out := history.FormatHostEnv(host)
+		if fish {
+			out = history.FormatHostEnvFish(host)
+		}
+		_, err = io.WriteString(stdout, out)
 		return err
 	}
 	return nil
 }
 
-func cmdUnset(args []string, stdout, _ io.Writer) error {
-	if len(args) > 1 {
-		return errors.New("usage: aits-hist unset [creds|hosts]")
+func cmdUnset(args []string, stdout, stderr io.Writer, getenv func(string) string) error {
+	var pos []string
+	fishFlag := false
+	for _, a := range args {
+		if a == "--fish" {
+			fishFlag = true
+			continue
+		}
+		if strings.HasPrefix(a, "-") {
+			fs := flag.NewFlagSet("unset", flag.ContinueOnError)
+			fs.SetOutput(stderr)
+			fs.BoolVar(&fishFlag, "fish", fishFlag, "emit Fish shell syntax")
+			if err := fs.Parse([]string{a}); err != nil {
+				return err
+			}
+			continue
+		}
+		pos = append(pos, a)
+	}
+	if len(pos) > 1 {
+		return errors.New("usage: aits-hist unset [creds|hosts] [--fish]")
 	}
 	scope := ""
-	if len(args) == 1 {
-		scope = args[0]
+	if len(pos) == 1 {
+		scope = pos[0]
 	}
-	out, err := history.FormatUnset(scope)
+	var out string
+	var err error
+	if useFishShell(fishFlag, getenv) {
+		out, err = history.FormatUnsetFish(scope)
+	} else {
+		out, err = history.FormatUnset(scope)
+	}
 	if err != nil {
 		return err
 	}

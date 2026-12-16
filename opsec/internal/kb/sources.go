@@ -31,7 +31,7 @@ func extractFirstCommandToken(cmd string) string {
 		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "REM ") {
 			continue
 		}
-		_, lowerTokens, basenames := tokenizeCommand(line)
+		_, lowerTokens, basenames, _ := tokenizeCommand(line)
 		for i, b := range basenames {
 			if b == "" || strings.HasPrefix(b, "-") || strings.HasPrefix(b, "$") || strings.ContainsAny(b, "=<>|;") {
 				continue

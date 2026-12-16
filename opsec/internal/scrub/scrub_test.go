@@ -634,3 +634,70 @@ func TestScrub_Tier1Regression_Amex465CreditCard(t *testing.T) {
 		t.Fatalf("expected invalid Luhn 4-6-5 AmEx to be preserved, got: %s", res.Scrubbed)
 	}
 }
+
+func TestScrub_StructuralDLPFixes(t *testing.T) {
+	sc, err := New(Options{RoE: testRoE(t), Policy: roe.CloudPolicyPseudonymize})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Clean technical outputs must NOT be over-redacted or misclassified as IPv6/phone/secrets.
+	cleanInputs := []string{
+		"SHA256 Fingerprint=AB:CD:EF:01:23:45:67:89:9A:BC:DE:F0:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:12:34:56:78",
+		"x-trace-id: 4bf92f3577b34da6a3ce929d0e0e4736\nx-b3-traceid: 80f198ee56343ba864fe8b2a57d3eff7",
+		"golang.org/x/sys v0.21.0 h1:rF+pYz3DAGSQAxAu1CbC7catS4ebC4UIeIhKxBZvwsI=",
+		"sha512: cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e",
+		"payload=eyJzZXJ2aWNlIjoiYXBpLWdhdGV3YXkiLCJ2ZXJzaW9uIjoiMi40LjEiLCJzdGF0dXMiOiJoZWFsdGh5In0=",
+		"oid=1.202.555.0199",
+	}
+	for _, in := range cleanInputs {
+		res := sc.Scrub(in)
+		if res.Blocked || res.RedactionsCount > 0 || res.PseudonymsCount > 0 {
+			t.Errorf("unexpected over-redaction on clean input %q: blocked=%v redactions=%d pseudonyms=%d scrubbed=%q findings=%+v",
+				in, res.Blocked, res.RedactionsCount, res.PseudonymsCount, res.Scrubbed, res.Findings)
+		}
+	}
+
+	// 2. Real IPv6 still gets pseudonymized.
+	v6 := sc.Scrub("target host 2001:db8:85a3::8a2e:370:7334 responded")
+	if v6.PseudonymsCount == 0 || strings.Contains(v6.Scrubbed, "2001:db8") {
+		t.Errorf("expected real IPv6 to be pseudonymized, got: %+v", v6)
+	}
+
+	// 3. CLI inline credentials and Kerberoast hashes MUST be redacted.
+	credRes := sc.Scrub("curl -u deploy:Tr0ub4dor&3! https://admin:P@ssw0rd99@10.10.20.14/api")
+	if credRes.Blocked || strings.Contains(credRes.Scrubbed, "Tr0ub4dor&3!") || strings.Contains(credRes.Scrubbed, "P@ssw0rd99") {
+		t.Errorf("expected inline CLI/URL passwords to be redacted, got: %s", credRes.Scrubbed)
+	}
+
+	// 4. pypykatz text dump MUST be hard-blocked.
+	pypy := "== LogonSession ==\nauthentication_id 999\n\tmsv :\n\t\tUsername: Administrator\n\t\tNT: 8846f7eaee8fb117ad06bdd830b7586c\n"
+	if res := sc.Scrub(pypy); !res.Blocked {
+		t.Errorf("expected pypykatz LSASS block to be hard-blocked, got: %+v", res)
+	}
+
+	// 5. Avenue 3A envelope-first HTTP header grammar: novel APM/CDN telemetry headers preserved, auth headers redacted.
+	novelTelemetry := strings.Join([]string{
+		"X-Datadog-Trace-Id: 9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d",
+		"X-NewRelic-Span-Id: AbCdEf1234567890GhIjKlMnOpQrStUv",
+		"X-Akamai-Request-Id: R9kP3mQ8xR2vL7nB4wT6yC1jH5fD0sA9",
+		"image_digest: e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+	}, "\n")
+	if res := sc.Scrub(novelTelemetry); res.Blocked || res.RedactionsCount > 0 {
+		t.Errorf("expected 0 redactions on novel telemetry headers & bare SHA-256, got: %+v", res)
+	}
+	authHdr := "X-Custom-Api-Key: Z9kP3mQ8xR2vL7nB4wT6yC1jH5fD0sA9"
+	if res := sc.Scrub(authHdr); res.Blocked || strings.Contains(res.Scrubbed, "Z9kP3mQ8xR2vL7nB4wT6yC1jH5fD0sA9") {
+		t.Errorf("expected auth HTTP header value to be redacted, got: %+v", res)
+	}
+
+	// 6. Avenue 3B: smbclient -U dom/user%pass & generic tool-agnostic credential cluster hard-block.
+	smbCmd := "smbclient //10.10.20.14/C$ -U acme/backup_svc%Winter2026!#"
+	if res := sc.Scrub(smbCmd); res.Blocked || strings.Contains(res.Scrubbed, "Winter2026!#") {
+		t.Errorf("expected -U dom/user%%pass password to be redacted, got: %+v", res)
+	}
+	genericCluster := "User: svc_deploy\nDomain: ACME\nNTLM: 8846f7eaee8fb117ad06bdd830b7586c\nSHA1: a94a8fe5ccb19ba61c4c0873d391e987982fbbd3\n"
+	if res := sc.Scrub(genericCluster); !res.Blocked {
+		t.Errorf("expected generic 10-line credential cluster to be hard-blocked, got: %+v", res)
+	}
+}

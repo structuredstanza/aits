@@ -55,7 +55,9 @@ func (a *App) cmdUI(ctx context.Context, args []string) error {
 		return func() {}, nil
 	}
 
-	return runUIWithIO(ctx, mgr, a.Stdin, a.Stdout, th, true, cols, rows, time.Second, outFile, resizeCh, restore, makeRaw)
+	return runUIWithDeps(ctx, mgr, a.Stdin, a.Stdout, th, true, cols, rows, time.Second, outFile, resizeCh, restore, makeRaw, func(c context.Context, list []runtime.ContainerInfo) UIStatus {
+		return FetchUIStatus(c, mgr.Config, list)
+	})
 }
 
 type uiKeyEvent struct {
@@ -77,6 +79,26 @@ func runUIWithIO(
 	restore func(),
 	makeRaw func() (func(), error),
 ) error {
+	return runUIWithDeps(ctx, mgr, in, out, th, isTTY, cols, rows, refreshInterval, sizeFile, resizeCh, restore, makeRaw, func(c context.Context, list []runtime.ContainerInfo) UIStatus {
+		return FetchUIStatus(c, mgr.Config, list)
+	})
+}
+
+func runUIWithDeps(
+	ctx context.Context,
+	mgr *container.Manager,
+	in io.Reader,
+	out io.Writer,
+	th tui.Theme,
+	isTTY bool,
+	cols, rows int,
+	refreshInterval time.Duration,
+	sizeFile *os.File,
+	resizeCh <-chan struct{},
+	restore func(),
+	makeRaw func() (func(), error),
+	statusFn StatusProvider,
+) error {
 	if cols <= 0 {
 		cols = 80
 	}
@@ -94,6 +116,10 @@ func runUIWithIO(
 	if err != nil {
 		return err
 	}
+	var uiStatus UIStatus
+	if statusFn != nil {
+		uiStatus = statusFn(ctx, list)
+	}
 
 	cursor := 0
 	offset := 0
@@ -110,7 +136,7 @@ func runUIWithIO(
 				rows = r
 			}
 		}
-		lines := buildUILines(list, cursor, &offset, showInfo, statusMsg, cols, rows, th)
+		lines := buildUILinesWithStatus(list, uiStatus, cursor, &offset, showInfo, statusMsg, cols, rows, th)
 		region.Render(lines, cols)
 	}
 
@@ -156,6 +182,9 @@ func runUIWithIO(
 					cursor = 0
 				}
 			}
+			if statusFn != nil {
+				uiStatus = statusFn(ctx, list)
+			}
 			render()
 
 		case ev := <-keyCh:
@@ -194,6 +223,9 @@ func runUIWithIO(
 					statusMsg = fmt.Sprintf("refresh error: %v", err)
 				} else {
 					list = updated
+					if statusFn != nil {
+						uiStatus = statusFn(ctx, list)
+					}
 					statusMsg = "refreshed"
 				}
 				render()
@@ -268,9 +300,22 @@ func buildUILines(
 	cols, rows int,
 	th tui.Theme,
 ) []string {
-	maxRows := rows - 6
+	return buildUILinesWithStatus(list, UIStatus{}, cursor, offset, showInfo, statusMsg, cols, rows, th)
+}
+
+func buildUILinesWithStatus(
+	list []runtime.ContainerInfo,
+	uiStatus UIStatus,
+	cursor int,
+	offset *int,
+	showInfo bool,
+	statusMsg string,
+	cols, rows int,
+	th tui.Theme,
+) []string {
+	maxRows := rows - 7
 	if showInfo {
-		maxRows -= 5
+		maxRows -= 6
 	}
 	if maxRows > 12 {
 		maxRows = 12
@@ -297,7 +342,7 @@ func buildUILines(
 
 	lines := make([]string, 0, maxRows+10)
 
-	// 1. Header line.
+	// 1. Header line + OPSEC/Trace status strip.
 	title := "aits ui"
 	meta := "[1s]"
 	hints := "[s:start/stop  x:exec  i:info  r:refresh  q:quit]"
@@ -306,6 +351,7 @@ func buildUILines(
 		header = th.Primary(title) + "  " + th.Accent(meta) + "  " + th.Dim(hints)
 	}
 	lines = append(lines, tui.Truncate(header, cols))
+	lines = append(lines, formatStatusStrip(uiStatus, list, cols, th))
 
 	// 2. Top hairline rule.
 	lines = append(lines, tui.Rule(cols, th))
@@ -397,7 +443,7 @@ func buildUILines(
 		}
 		shell := sel.Labels["aits.shell"]
 		if shell == "" {
-			shell = "/bin/zsh"
+			shell = "/usr/bin/fish"
 		}
 		logMethod := "-"
 		if sel.Labels[container.LabelLog] == "true" {
@@ -430,6 +476,21 @@ func buildUILines(
 		}
 		if feat := containerFeatures(sel); feat != "-" {
 			lines = append(lines, tui.KVLine("Features", feat, keyW, cols, th))
+		}
+		if uiStatus.Oracle.SocketPath != "" {
+			oracleDesc := "offline"
+			if uiStatus.Oracle.Reachable {
+				state := "off"
+				if uiStatus.Oracle.OracleEnabled {
+					state = "on"
+				}
+				eng := uiStatus.Oracle.Engagement
+				if eng == "" {
+					eng = "-"
+				}
+				oracleDesc = fmt.Sprintf("%s (eng:%s, posture:%s, burst:%d/m)", state, eng, uiStatus.Oracle.Posture, uiStatus.Oracle.BurstRate1m)
+			}
+			lines = append(lines, tui.KVLine("Oracle", oracleDesc, keyW, cols, th))
 		}
 	}
 

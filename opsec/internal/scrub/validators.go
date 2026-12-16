@@ -217,9 +217,13 @@ func ValidateEmail(s string) bool {
 	return dot > 0 && len(domain)-dot-1 >= 2
 }
 
-// ValidatePhone checks whether s is a plausible phone number (10-15 digits, not an IP or date).
+// ValidatePhone checks whether s is a plausible phone number (10-15 digits, not an IP, dotted quad, or date).
 func ValidatePhone(s string) bool {
 	if net.ParseIP(s) != nil {
+		return false
+	}
+	// Reject 4-part dot-separated numeric sequences (e.g. 1.202.555.0199, version quads, OIDs).
+	if strings.Count(s, ".") >= 3 {
 		return false
 	}
 	digitCount := 0

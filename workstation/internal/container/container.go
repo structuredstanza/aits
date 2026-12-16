@@ -248,7 +248,7 @@ func (m *Manager) BuildRunSpec(opts StartOptions) (*runtime.RunSpec, *Engagement
 		image = "aits/base:latest"
 	}
 	if shell == "" {
-		shell = "/bin/zsh"
+		shell = "/usr/bin/fish"
 	}
 	if logMethod == "" {
 		logMethod = "asciinema"

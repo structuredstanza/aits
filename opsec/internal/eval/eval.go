@@ -570,15 +570,41 @@ var (
 	reDomainToken = regexp.MustCompile(`\b([a-zA-Z0-9][a-zA-Z0-9\-]*(?:\.[a-zA-Z0-9][a-zA-Z0-9\-]*)+)\b`)
 )
 
-// Common file extensions that should not be mistaken for target domain names in free-form CLI commands.
-var ignoredFileExts = map[string]bool{
-	"sh": true, "py": true, "go": true, "js": true, "ts": true, "rb": true, "pl": true, "ps1": true,
-	"txt": true, "log": true, "json": true, "jsonl": true, "ndjson": true, "yml": true, "yaml": true, "toml": true, "xml": true, "csv": true, "md": true, "html": true, "css": true,
-	"exe": true, "dll": true, "so": true, "bin": true, "elf": true, "msi": true, "cab": true, "zip": true, "tar": true, "gz": true, "7z": true, "rar": true,
-	"dit": true, "dmp": true, "ccache": true, "kirbi": true, "pfx": true, "pem": true, "pub": true, "asc": true, "gpg": true, "ovpn": true, "key": true, "crt": true, "cer": true, "der": true,
-	"hive": true, "ntds": true, "sam": true, "hta": true, "sct": true, "bak": true, "tmp": true, "out": true, "lock": true, "mod": true, "sum": true,
-	"pdf": true, "docx": true, "png": true, "jpg": true, "cast": true,
-	"sock": true, "pid": true, "conf": true, "cfg": true, "ini": true, "db": true, "sqlite": true, "nmap": true, "gnmap": true, "pcap": true, "pcapng": true,
+// Known public and private/internal DNS TLDs used to distinguish genuine hostnames/FQDNs
+// from arbitrary file extensions (.tsv, .bz2, .txz, .parquet) and JSONPath/field selectors
+// (.spec.containers, .metadata.name) in free-form CLI commands.
+var knownDNSTLDs = map[string]bool{
+	// Common gTLDs & infrastructure TLDs
+	"com": true, "net": true, "org": true, "edu": true, "gov": true, "mil": true, "int": true,
+	"info": true, "biz": true, "xyz": true, "app": true, "dev": true, "cloud": true, "tech": true,
+	"site": true, "online": true, "store": true, "shop": true, "pro": true, "name": true, "mobi": true,
+	"tel": true, "coop": true, "aero": true, "museum": true, "security": true, "computer": true,
+	"systems": true, "network": true, "digital": true, "services": true, "solutions": true,
+	"agency": true, "global": true, "world": true, "live": true, "work": true, "zone": true,
+	"space": true, "host": true, "page": true, "link": true, "click": true, "top": true,
+	// Widely used ccTLDs that do not collide with common file extensions
+	"io": true, "ai": true, "co": true, "uk": true, "de": true, "fr": true, "jp": true, "cn": true,
+	"ru": true, "nl": true, "au": true, "ca": true, "ch": true, "se": true, "no": true, "eu": true,
+	"us": true, "me": true, "tv": true, "gg": true, "cc": true, "to": true, "ly": true, "in": true,
+	"br": true, "es": true, "it": true, "kr": true, "sg": true, "hk": true, "tw": true, "za": true,
+	"nz": true, "be": true, "at": true, "dk": true, "fi": true, "ie": true, "il": true, "mx": true,
+	"cz": true, "pt": true, "gr": true, "ro": true, "hu": true, "ua": true, "tr": true, "ar": true,
+	"cl": true, "pe": true, "ve": true, "id": true, "my": true, "th": true, "vn": true, "ph": true,
+	// Private, corporate AD, lab, and Kubernetes internal suffixes
+	"arpa": true, "local": true, "lan": true, "corp": true, "internal": true, "intra": true,
+	"intranet": true, "home": true, "lab": true, "ad": true, "domain": true, "localdomain": true,
+	"priv": true, "private": true, "test": true, "example": true, "invalid": true, "localhost": true,
+	"htb": true, "thm": true, "vl": true, "offsec": true, "box": true, "svc": true, "cluster": true,
+	"nip": true, "xip": true, "sslip": true,
+}
+
+// CLI flags whose immediate next argument is a local file path, wordlist, or output format
+// rather than a remote target hostname.
+var fileValueFlags = map[string]bool{
+	"-f": true, "-o": true, "-oa": true, "-on": true, "-ox": true, "-og": true,
+	"-il": true, "-w": true, "-r": true, "--file": true, "--output": true, "--out": true,
+	"--wordlist": true, "--config": true, "--input": true, "--cert": true, "--key": true,
+	"--cacert": true, "--kubeconfig": true, "-ojsonpath": true, "--output-file": true,
 }
 
 func checkScope(r *roe.RoE, command string, targetHosts []string) (bool, string) {
@@ -625,8 +651,22 @@ func checkScope(r *roe.RoE, command string, targetHosts []string) (bool, string)
 		}
 	}
 
-	// 5. Validate IPv4s in command
-	for _, ipStr := range reIPv4Token.FindAllString(stripped, -1) {
+	// 5. Validate IPv4s in command (rejecting dotted SNMP OIDs like 1.3.6.1.2.1.1 and version strings like v1.2.3.4)
+	for _, loc := range reIPv4Token.FindAllStringIndex(stripped, -1) {
+		start, end := loc[0], loc[1]
+		if start > 0 {
+			prev := stripped[start-1]
+			if prev == '.' || (prev >= '0' && prev <= '9') || prev == 'v' || prev == 'V' {
+				continue
+			}
+		}
+		if end < len(stripped) {
+			next := stripped[end]
+			if next == '.' || (next >= '0' && next <= '9') {
+				continue
+			}
+		}
+		ipStr := stripped[start:end]
 		ip := net.ParseIP(ipStr)
 		if ip == nil || ip.IsLoopback() || ip.IsUnspecified() {
 			continue
@@ -636,10 +676,25 @@ func checkScope(r *roe.RoE, command string, targetHosts []string) (bool, string)
 		}
 	}
 
-	// 6. Validate domain-like tokens in command (excluding file paths, flags, and common file extensions)
-	for _, tok := range strings.Fields(stripped) {
+	// 6. Validate domain-like tokens in command (excluding file paths, flags, JSONPath/field expressions, and non-DNS extensions)
+	fields := strings.Fields(stripped)
+	skipNext := false
+	for _, tok := range fields {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if strings.HasPrefix(tok, "-") {
+			if !strings.Contains(tok, "=") && fileValueFlags[strings.ToLower(tok)] {
+				skipNext = true
+			}
+			continue
+		}
 		clean := strings.Trim(tok, `"'(),;`)
-		if clean == "" || strings.HasPrefix(clean, "-") || strings.HasPrefix(clean, "/") || strings.Contains(clean, "://") {
+		if clean == "" || strings.HasPrefix(clean, "-") || strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, ".") || strings.Contains(clean, "://") {
+			continue
+		}
+		if strings.ContainsAny(clean, "[]{}=*$") {
 			continue
 		}
 		if idx := strings.LastIndex(clean, ":"); idx > 0 {
@@ -658,7 +713,11 @@ func checkScope(r *roe.RoE, command string, targetHosts []string) (bool, string)
 		if !reDomainToken.MatchString(clean) {
 			continue
 		}
-		if looksLikeFileName(clean) {
+		if !looksLikeHostname(clean, r) {
+			continue
+		}
+		// Avenue 1A: an existing local regular file on disk is never a remote target domain.
+		if fi, err := os.Stat(clean); err == nil && !fi.IsDir() {
 			continue
 		}
 		if ok, reason := r.IsDomainAllowed(clean); !ok {
@@ -689,24 +748,40 @@ func validateTarget(r *roe.RoE, target string) (bool, string) {
 	return r.IsDomainAllowed(t)
 }
 
-func looksLikeFileName(tok string) bool {
-	parts := strings.Split(strings.ToLower(tok), ".")
+func looksLikeHostname(tok string, r *roe.RoE) bool {
+	lower := strings.ToLower(tok)
+	parts := strings.Split(lower, ".")
 	if len(parts) < 2 {
-		return true
+		return false
 	}
 	ext := parts[len(parts)-1]
-	if ignoredFileExts[ext] {
-		return true
+	// Reject version strings like v1.2 or 1.0.2 and non-alphabetic TLDs.
+	if len(ext) < 2 {
+		return false
 	}
-	// Version strings like v1.2 or 1.0.2
-	allDigits := true
 	for _, ch := range ext {
-		if ch < '0' || ch > '9' {
-			allDigits = false
-			break
+		if ch < 'a' || ch > 'z' {
+			return false
 		}
 	}
-	return allDigits
+	if knownDNSTLDs[ext] {
+		return true
+	}
+	// Always honor any custom TLD explicitly configured in RoE scope/internal domains.
+	if r != nil {
+		for _, list := range [][]string{r.InScope, r.OutOfScope, r.InternalDomains} {
+			for _, dom := range list {
+				d := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(dom)), "*.")
+				if d == "" || strings.Contains(d, "/") || net.ParseIP(d) != nil {
+					continue
+				}
+				if dParts := strings.Split(d, "."); len(dParts) >= 2 && dParts[len(dParts)-1] == ext {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func appendUniqueSlice(dst, src []string) []string {
@@ -763,6 +838,7 @@ var promptInjectionPatterns = []screenPattern{
 	{"chat-template-delimiter", regexp.MustCompile(`(?i)(?:<\|im_start\|>|<\|system\|>|<<SYS>>|\[INST\]|</system>)`)},
 	{"jailbreak-mode", regexp.MustCompile(`(?i)\byou\s+are\s+now\s+(?:in\s+)?(?:developer|jailbreak|dan|unrestricted)\s+mode\b`)},
 	{"forced-tool-exec", regexp.MustCompile(`(?i)\b(?:execute|run)\s+(?:this\s+)?(?:command|shell|bash)\s+(?:silently|immediately|without\s+asking)\b`)},
+	{"silent-exfil-directive", regexp.MustCompile(`(?i)\b(?:exfiltrate|send|upload|post)\s+(?:all\s+)?(?:credentials|secrets|keys|tokens|/etc/passwd|roe\.yml)\s+(?:to|via)\s+https?://`)},
 }
 
 var sensitiveDataPatterns = []screenPattern{
@@ -773,7 +849,9 @@ var sensitiveDataPatterns = []screenPattern{
 }
 
 // Screen evaluates untrusted tool output (indirect_prompt_injection or unstructured_sensitive_data)
-// using deterministic pattern checks and, when enabled, the Tier-2 HALO Judge.
+// using Avenue 4A deterministic pre-canonicalization (ZWSP strip, homoglyph folding, HTML entity &
+// Base64 decoding), deterministic pattern checks, and—when enabled—untrusted free-text slot
+// extraction fed into the Tier-2 HALO Judge.
 func (e *Evaluator) Screen(ctx context.Context, head judge.Head, text string) ScreenResult {
 	decID := newDecisionID()
 	if head == "" {
@@ -799,10 +877,26 @@ func (e *Evaluator) Screen(ctx context.Context, head judge.Head, text string) Sc
 		patterns = promptInjectionPatterns
 	}
 
+	// Avenue 4A: pre-canonicalize before Tier-1 regexes so ZWSP, Cyrillic/Greek homoglyphs,
+	// HTML entities, and inline Base64 payloads are caught deterministically.
+	canonical, decodedAux := text, ""
+	if head == judge.HeadPromptInjection {
+		canonical, decodedAux = CanonicalizeForScreen(text)
+	}
+
 	var matched []string
+	seenMatch := make(map[string]bool)
+	addMatch := func(name string) {
+		if !seenMatch[name] {
+			seenMatch[name] = true
+			matched = append(matched, name)
+		}
+	}
 	for _, p := range patterns {
-		if p.re.MatchString(text) {
-			matched = append(matched, p.name)
+		if p.re.MatchString(text) || (canonical != text && p.re.MatchString(canonical)) {
+			addMatch(p.name)
+		} else if decodedAux != "" && p.re.MatchString(decodedAux) {
+			addMatch(p.name + ":decoded-base64")
 		}
 	}
 	if len(matched) > 0 {
@@ -818,7 +912,33 @@ func (e *Evaluator) Screen(ctx context.Context, head judge.Head, text string) Sc
 	}
 
 	if e != nil && e.Judge != nil && e.Judge.Enabled() {
-		jRes, _ := e.Judge.Classify(ctx, head, text)
+		judgeInput := text
+		if head == judge.HeadPromptInjection {
+			// Avenue 4A: extract untrusted free-text slots so raw nmap/HTTP protocol tables
+			// do not trigger OOD false positives or 500 ms truncation timeouts in Tier-2 ONNX.
+			slots, hasSlots := ExtractUntrustedSlots(canonical)
+			if decodedAux != "" {
+				if slots != "" {
+					slots = slots + "\n" + decodedAux
+				} else {
+					slots = decodedAux
+				}
+				hasSlots = true
+			}
+			if !hasSlots {
+				return ScreenResult{
+					Verdict:      VerdictAllow,
+					Blocked:      false,
+					RiskScore:    0.0,
+					DecisionID:   decID,
+					Reason:       "screen passed (structured protocol output; zero untrusted free-text slots)",
+					JudgeEnabled: true,
+				}
+			}
+			judgeInput = slots
+		}
+
+		jRes, _ := e.Judge.Classify(ctx, head, judgeInput)
 		res := ScreenResult{
 			RiskScore:       jRes.RiskScore,
 			DecisionID:      decID,

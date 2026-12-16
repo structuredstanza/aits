@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# AITS Container Network & Egress Helper (`aits-net`)
+# Provides quick VPN/egress inspection, live RX/TX throughput, socket listings, and tcpdump wrapper.
+
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: aits-net <command> [options]
+
+Commands:
+  status [--json]            Show active VPN/egress interface, routes, DNS, and byte counters
+  traffic [iface] [--once]   Show live 1s RX/TX throughput (default: active VPN or egress iface)
+  listeners                  List listening TCP/UDP sockets (ss -tunlp)
+  conns                      List active/established connections (ss -tunap)
+  capture [iface] [filter]   Capture packets via tcpdump -nn -i <iface>
+EOF
+}
+
+detect_egress_iface() {
+  local iface=""
+  # Prefer active VPN tunnel interfaces
+  for d in /sys/class/net/tun* /sys/class/net/tap* /sys/class/net/wg*; do
+    [[ -d "$d" ]] || continue
+    local name
+    name="$(basename "$d")"
+    local state
+    state="$(cat "$d/operstate" 2>/dev/null || echo unknown)"
+    if [[ "$state" == "up" || "$state" == "unknown" ]]; then
+      iface="$name"
+      break
+    fi
+  done
+  if [[ -n "$iface" ]]; then
+    printf '%s' "$iface"
+    return 0
+  fi
+
+  # Fallback to default route interface
+  if [[ -r /proc/net/route ]]; then
+    iface="$(awk '$2 == "00000000" {print $1; exit}' /proc/net/route 2>/dev/null || true)"
+  fi
+  if [[ -n "$iface" ]]; then
+    printf '%s' "$iface"
+    return 0
+  fi
+
+  # Final fallback: first non-lo interface
+  for d in /sys/class/net/*; do
+    [[ -d "$d" ]] || continue
+    local name
+    name="$(basename "$d")"
+    [[ "$name" == "lo" ]] && continue
+    printf '%s' "$name"
+    return 0
+  done
+}
+
+human_bytes() {
+  local b="${1:-0}"
+  awk -v b="$b" 'BEGIN {
+    if (b >= 1073741824) printf "%.1fG", b/1073741824;
+    else if (b >= 1048576) printf "%.1fM", b/1048576;
+    else if (b >= 1024) printf "%.1fK", b/1024;
+    else printf "%dB", b;
+  }'
+}
+
+cmd_status() {
+  local as_json=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --json) as_json=1; shift ;;
+      *) echo "Unknown option: $1" >&2; exit 2 ;;
+    esac
+  done
+
+  local iface
+  iface="$(detect_egress_iface)"
+  local ip4="" rx_bytes=0 tx_bytes=0 is_vpn=false
+  if [[ -n "$iface" ]]; then
+    ip4="$(ip -4 -o addr show dev "$iface" 2>/dev/null | awk '{print $4; exit}' || true)"
+    rx_bytes="$(cat "/sys/class/net/${iface}/statistics/rx_bytes" 2>/dev/null || echo 0)"
+    tx_bytes="$(cat "/sys/class/net/${iface}/statistics/tx_bytes" 2>/dev/null || echo 0)"
+    if [[ "$iface" =~ ^(tun|tap|wg)[0-9]+ ]]; then
+      is_vpn=true
+    fi
+  fi
+
+  if (( as_json )); then
+    printf '{"iface":"%s","ipv4":"%s","vpn":%s,"rx_bytes":%s,"tx_bytes":%s}\n' \
+      "${iface}" "${ip4}" "${is_vpn}" "${rx_bytes}" "${tx_bytes}"
+    return 0
+  fi
+
+  printf 'Egress Interface: %s (vpn=%s)\n' "${iface:-none}" "${is_vpn}"
+  printf 'IPv4 Address:     %s\n' "${ip4:-none}"
+  printf 'Total RX / TX:    %s / %s\n' "$(human_bytes "$rx_bytes")" "$(human_bytes "$tx_bytes")"
+  echo ""
+  echo "Routes:"
+  ip route show 2>/dev/null || true
+  echo ""
+  echo "DNS (/etc/resolv.conf):"
+  grep -E '^(nameserver|search)' /etc/resolv.conf 2>/dev/null || true
+}
+
+cmd_traffic() {
+  local iface="" once=0 as_json=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --once) once=1; shift ;;
+      --json) as_json=1; shift ;;
+      -*) echo "Unknown option: $1" >&2; exit 2 ;;
+      *) iface="$1"; shift ;;
+    esac
+  done
+  if [[ -z "$iface" ]]; then
+    iface="$(detect_egress_iface)"
+  fi
+  if [[ -z "$iface" || ! -d "/sys/class/net/${iface}" ]]; then
+    echo "error: network interface '${iface}' not found" >&2
+    exit 1
+  fi
+
+  local rx1 tx1 rx2 tx2 drx dtx
+  rx1="$(cat "/sys/class/net/${iface}/statistics/rx_bytes" 2>/dev/null || echo 0)"
+  tx1="$(cat "/sys/class/net/${iface}/statistics/tx_bytes" 2>/dev/null || echo 0)"
+  while true; do
+    sleep 1
+    rx2="$(cat "/sys/class/net/${iface}/statistics/rx_bytes" 2>/dev/null || echo 0)"
+    tx2="$(cat "/sys/class/net/${iface}/statistics/tx_bytes" 2>/dev/null || echo 0)"
+    drx=$(( rx2 >= rx1 ? rx2 - rx1 : 0 ))
+    dtx=$(( tx2 >= tx1 ? tx2 - tx1 : 0 ))
+    if (( as_json )); then
+      printf '{"iface":"%s","tx_bps":%d,"rx_bps":%d,"tx_human":"%s/s","rx_human":"%s/s"}\n' \
+        "$iface" "$dtx" "$drx" "$(human_bytes "$dtx")" "$(human_bytes "$drx")"
+    else
+      printf '%s  ▲ TX %s/s  ▼ RX %s/s  (total: ▲%s ▼%s)\n' \
+        "$iface" "$(human_bytes "$dtx")" "$(human_bytes "$drx")" "$(human_bytes "$tx2")" "$(human_bytes "$rx2")"
+    fi
+    (( once )) && break
+    rx1="$rx2"
+    tx1="$tx2"
+  done
+}
+
+cmd="${1:-status}"
+if [[ $# -gt 0 ]]; then
+  shift
+fi
+
+case "$cmd" in
+  status)    cmd_status "$@" ;;
+  traffic)   cmd_traffic "$@" ;;
+  listeners) exec ss -tunlp "$@" ;;
+  conns)     exec ss -tunap "$@" ;;
+  capture)
+    iface="${1:-}"
+    if [[ -z "$iface" || "$iface" == -* ]]; then
+      iface="$(detect_egress_iface)"
+    else
+      shift
+    fi
+    exec tcpdump -nn -i "${iface:-any}" "$@"
+    ;;
+  -h|--help|help) usage ;;
+  *) echo "Unknown subcommand: $cmd" >&2; usage >&2; exit 2 ;;
+esac

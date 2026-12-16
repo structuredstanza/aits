@@ -8,10 +8,16 @@ var (
 )
 
 // DefaultIndex returns a fresh copy of the compiled-in OPSEC compliance knowledge base.
-// It contains descriptive policy metadata so aits-opsec works offline with zero external files.
+// It contains descriptive policy metadata and the Kali + non-Kali host-interacting
+// tool taxonomy so aits-oracle works offline with zero external files.
 func DefaultIndex() *Index {
 	defaultIndexOnce.Do(func() {
-		defaultIndexBase = NewIndex(builtinRules())
+		base := builtinRules()
+		tax := TaxonomyRules()
+		all := make([]Rule, 0, len(base)+len(tax))
+		all = append(all, base...)
+		all = append(all, tax...)
+		defaultIndexBase = NewIndex(all)
 	})
 	return defaultIndexBase.clone()
 }
