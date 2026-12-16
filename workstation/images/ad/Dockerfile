@@ -45,17 +45,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       ettercap-text-only \
       seclists \
       libkrb5-dev \
+      libxml2-dev \
+      libxslt1-dev \
+      zlib1g-dev \
       gcc \
       python3-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# Isolated Python AD suites via uv (each tool gets its own virtualenv)
-RUN uv tool install impacket \
-    && uv tool install certipy-ad \
-    && uv tool install bloodyad \
-    && uv tool install bloodhound \
-    && uv tool install donpapi \
-    && uv tool install adidnsdump \
+# Isolated Python AD suites via uv (Python 3.12 ensures prebuilt wheels incl. lxml)
+RUN uv tool install --python 3.12 impacket \
+    && uv tool install --python 3.12 certipy-ad \
+    && uv tool install --python 3.12 bloodyad \
+    && uv tool install --python 3.12 bloodhound \
+    && uv tool install --python 3.12 donpapi \
+    && uv tool install --python 3.12 adidnsdump \
     && uv cache clean
 
 # Tunneling & pivoting Go binaries in /opt/tools/bin

@@ -8,7 +8,7 @@ ARG INSTALL_DESKTOP=false
 # ---------------------------------------------------------------------------
 # Stage 1: Build static aits-hist binary
 # ---------------------------------------------------------------------------
-FROM docker.io/library/golang:${GO_VERSION}-bookworm AS hist-builder
+FROM public.ecr.aws/docker/library/golang:${GO_VERSION}-bookworm AS hist-builder
 
 ARG TARGETOS
 ARG TARGETARCH

@@ -35,6 +35,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       dnsrecon \
       gowitness \
       seclists \
+      libxml2-dev \
+      libxslt1-dev \
+      zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Isolated Go web recon & fuzzing binaries compiled into /opt/tools/bin
@@ -47,7 +50,7 @@ RUN go install github.com/ffuf/ffuf/v2@latest \
     && go install github.com/projectdiscovery/dnsx/cmd/dnsx@latest \
     && go clean -cache -modcache
 
-# Isolated Python web tools via uv
-RUN uv tool install arjun \
-    && uv tool install dirsearch \
+# Isolated Python web tools via uv (Python 3.12 ensures prebuilt wheels incl. lxml)
+RUN uv tool install --python 3.12 arjun \
+    && uv tool install --python 3.12 dirsearch \
     && uv cache clean

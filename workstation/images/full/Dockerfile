@@ -78,6 +78,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       dnsrecon \
       libimage-exiftool-perl \
       libkrb5-dev \
+      libxml2-dev \
+      libxslt1-dev \
+      zlib1g-dev \
       gcc \
       python3-dev \
     && rm -rf /var/lib/apt/lists/*
@@ -99,16 +102,16 @@ RUN go install github.com/ffuf/ffuf/v2@latest \
     && go install github.com/lc/gau/v2/cmd/gau@latest \
     && go clean -cache -modcache
 
-# Combined isolated Python tools via uv (each tool isolated in /opt/tools/uv-tools)
-RUN uv tool install arjun \
-    && uv tool install dirsearch \
-    && uv tool install impacket \
-    && uv tool install certipy-ad \
-    && uv tool install bloodyad \
-    && uv tool install bloodhound \
-    && uv tool install donpapi \
-    && uv tool install adidnsdump \
-    && uv tool install sherlock-project \
-    && uv tool install holehe \
-    && uv tool install shodan \
+# Combined isolated Python tools via uv (Python 3.12 ensures prebuilt wheels incl. lxml)
+RUN uv tool install --python 3.12 arjun \
+    && uv tool install --python 3.12 dirsearch \
+    && uv tool install --python 3.12 impacket \
+    && uv tool install --python 3.12 certipy-ad \
+    && uv tool install --python 3.12 bloodyad \
+    && uv tool install --python 3.12 bloodhound \
+    && uv tool install --python 3.12 donpapi \
+    && uv tool install --python 3.12 adidnsdump \
+    && uv tool install --python 3.12 sherlock-project \
+    && uv tool install --python 3.12 holehe \
+    && uv tool install --python 3.12 shodan \
     && uv cache clean

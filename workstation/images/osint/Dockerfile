@@ -26,7 +26,7 @@ RUN go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest \
     && go clean -cache -modcache
 
 # Isolated Python OSINT tools via uv
-RUN uv tool install sherlock-project \
-    && uv tool install holehe \
-    && uv tool install shodan \
+RUN uv tool install --python 3.12 sherlock-project \
+    && uv tool install --python 3.12 holehe \
+    && uv tool install --python 3.12 shodan \
     && uv cache clean
