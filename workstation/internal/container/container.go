@@ -676,7 +676,7 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (*EngagementMeta
 		}
 		meta := metaFromContainerInfo(existing)
 		if !opts.Detach {
-			if err := m.Exec(ctx, engName, []string{shell}); err != nil {
+			if err := m.Exec(ctx, engName, interactiveShellCommand(shell)); err != nil {
 				return meta, err
 			}
 		}
@@ -698,7 +698,7 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (*EngagementMeta
 		return nil, fmt.Errorf("create container %s: %w", ctrName, err)
 	}
 	if !opts.Detach {
-		execErr := m.Exec(ctx, engName, []string{meta.Shell})
+		execErr := m.Exec(ctx, engName, interactiveShellCommand(meta.Shell))
 		if opts.Ephemeral {
 			wipeWorkspace := !opts.CWD
 			if rmErr := m.Remove(ctx, engName, true, wipeWorkspace); rmErr != nil && execErr == nil {
@@ -711,6 +711,21 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (*EngagementMeta
 		}
 	}
 	return meta, nil
+}
+
+// interactiveShellCommand resolves the preferred interactive shell inside the
+// container, falling back cleanly (fish -> zsh -> bash -> sh) so older or custom
+// images without Fish never fail with OCI exit 127.
+func interactiveShellCommand(preferred string) []string {
+	pref := strings.TrimSpace(preferred)
+	if pref == "" {
+		pref = "/usr/bin/fish"
+	}
+	script := fmt.Sprintf(
+		`for s in %q /usr/bin/fish /bin/fish /usr/bin/zsh /bin/zsh /bin/bash /bin/sh; do [ -x "$s" ] && exec "$s"; done; exec /bin/sh`,
+		pref,
+	)
+	return []string{"/bin/sh", "-c", script}
 }
 
 func (m *Manager) Stop(ctx context.Context, name string) error {
