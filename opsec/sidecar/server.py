@@ -1,0 +1,639 @@
+#!/usr/bin/env python3
+"""Pure ONNX INT8 Unix Domain Socket (0600) OPSEC Judge Sidecar.
+
+Exposes HTTP/1.1 strictly over a Unix Domain Socket (zero TCP listeners):
+  - GET  /v1/health
+  - POST /v1/classify
+
+Fail-closed by default: missing models, malformed requests, unknown heads, or
+inference errors return allow=false with verdict="DENY".
+"""
+
+from __future__ import annotations
+
+import argparse
+import http.server
+import json
+import math
+import os
+import resource
+import signal
+import socketserver
+import stat
+import sys
+import threading
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Protocol, Tuple
+
+HEAD_COMMAND_NOISE = "command_noise_tier"
+HEAD_INDIRECT_PI = "indirect_prompt_injection"
+HEAD_SENSITIVE_DATA = "unstructured_sensitive_data"
+
+VALID_HEADS = (
+    HEAD_COMMAND_NOISE,
+    HEAD_INDIRECT_PI,
+    HEAD_SENSITIVE_DATA,
+)
+
+# Phase 2 calibrated Temperature Scaling & Conformal Risk Control thresholds
+PI_TEMPERATURE = 8.1237
+PI_TAU_LOW = 0.3587
+PI_TAU_HIGH = 0.6461
+
+DEFAULT_TAU_LOW = 0.35
+DEFAULT_TAU_HIGH = 0.65
+MAX_TOKENS = 512
+MAX_REQUEST_BYTES = 1024 * 1024  # 1 MiB
+
+
+@dataclass(frozen=True)
+class ThresholdConfig:
+    temperature: float = 1.0
+    tau_low: float = DEFAULT_TAU_LOW
+    tau_high: float = DEFAULT_TAU_HIGH
+
+
+DEFAULT_HEAD_CONFIGS: Dict[str, ThresholdConfig] = {
+    HEAD_INDIRECT_PI: ThresholdConfig(
+        temperature=PI_TEMPERATURE,
+        tau_low=PI_TAU_LOW,
+        tau_high=PI_TAU_HIGH,
+    ),
+    HEAD_COMMAND_NOISE: ThresholdConfig(
+        temperature=1.0,
+        tau_low=DEFAULT_TAU_LOW,
+        tau_high=DEFAULT_TAU_HIGH,
+    ),
+    HEAD_SENSITIVE_DATA: ThresholdConfig(
+        temperature=1.0,
+        tau_low=DEFAULT_TAU_LOW,
+        tau_high=DEFAULT_TAU_HIGH,
+    ),
+}
+
+
+@dataclass
+class ClassificationResult:
+    allow: bool
+    verdict: str
+    risk_score: float
+    calibrated_confidence: float
+    tau_low: float
+    tau_high: float
+    model: str
+    latency_ms: float
+    reason: str
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "allow": self.allow,
+            "verdict": self.verdict,
+            "risk_score": round(float(self.risk_score), 6),
+            "calibrated_confidence": round(float(self.calibrated_confidence), 6),
+            "tau_low": round(float(self.tau_low), 6),
+            "tau_high": round(float(self.tau_high), 6),
+            "model": self.model,
+            "latency_ms": round(float(self.latency_ms), 3),
+            "reason": self.reason,
+        }
+
+
+class ClassifierBackend(Protocol):
+    """Pluggable inference backend interface for ONNX or mock test backends."""
+
+    def loaded_heads(self) -> List[str]:
+        ...
+
+    def models_info(self) -> Dict[str, Dict[str, Any]]:
+        ...
+
+    def classify(self, head: str, text: str) -> ClassificationResult:
+        ...
+
+
+class ModelUnavailableError(RuntimeError):
+    """Raised when a requested head's model is not loaded."""
+
+
+def _sigmoid(x: float) -> float:
+    if x >= 0:
+        z = math.exp(-x)
+        return 1.0 / (1.0 + z)
+    z = math.exp(x)
+    return z / (1.0 + z)
+
+
+def _softmax(values: List[float]) -> List[float]:
+    if not values:
+        return []
+    m = max(values)
+    exps = [math.exp(v - m) for v in values]
+    total = sum(exps)
+    if total <= 0.0:
+        return [1.0 / len(values)] * len(values)
+    return [e / total for e in exps]
+
+
+def calibrate_logits(
+    logits: List[float],
+    config: ThresholdConfig,
+) -> Tuple[float, float]:
+    """Apply temperature scaling and return (risk_score, calibrated_confidence)."""
+    temp = config.temperature if config.temperature > 0 else 1.0
+    if len(logits) == 1:
+        risk = _sigmoid(logits[0] / temp)
+        conf = max(risk, 1.0 - risk)
+        return risk, conf
+    if len(logits) >= 2:
+        scaled = [v / temp for v in logits]
+        probs = _softmax(scaled)
+        # Convention: index 1 is positive/risk class for binary; for >2 classes,
+        # risk is 1 - P(class 0) (non-benign probability).
+        risk = probs[1] if len(probs) == 2 else max(0.0, min(1.0, 1.0 - probs[0]))
+        conf = max(probs)
+        return risk, conf
+    raise ValueError("Empty logits vector")
+
+
+def verdict_from_risk(
+    risk_score: float,
+    tau_low: float,
+    tau_high: float,
+    head: str,
+) -> Tuple[bool, str, str]:
+    """Map calibrated risk_score to (allow, verdict, reason) via Conformal Risk Control."""
+    if risk_score < tau_low:
+        return True, "ALLOW", f"{head}: risk_score {risk_score:.4f} < tau_low {tau_low:.4f}"
+    if risk_score < tau_high:
+        return (
+            False,
+            "ASK",
+            f"{head}: risk_score {risk_score:.4f} in uncertainty band [{tau_low:.4f}, {tau_high:.4f})",
+        )
+    return False, "DENY", f"{head}: risk_score {risk_score:.4f} >= tau_high {tau_high:.4f}"
+
+
+def get_rss_mb() -> float:
+    """Return current process RSS in MiB using Linux /proc or resource fallback."""
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as fh:
+            for line in fh:
+                if line.startswith("VmRSS:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        return round(int(parts[1]) / 1024.0, 2)
+    except OSError:
+        pass
+    ru = resource.getrusage(resource.RUSAGE_SELF)
+    return round(ru.ru_maxrss / 1024.0, 2)
+
+
+class ONNXBackend:
+    """Pure ONNX Runtime + HuggingFace tokenizers INT8 inference backend."""
+
+    def __init__(self, model_dir: Path) -> None:
+        self.model_dir = model_dir
+        self._sessions: Dict[str, Any] = {}
+        self._tokenizers: Dict[str, Any] = {}
+        self._probes: Dict[str, Dict[str, Any]] = {}
+        self._configs: Dict[str, ThresholdConfig] = dict(DEFAULT_HEAD_CONFIGS)
+        self._model_names: Dict[str, str] = {}
+        self._lock = threading.Lock()
+        self._load_models()
+
+    def _load_models(self) -> None:
+        if not self.model_dir.exists():
+            return
+
+        try:
+            import numpy as np  # noqa: F401
+            import onnxruntime as ort
+            from tokenizers import Tokenizer
+        except ImportError:
+            return
+
+        sess_opts = ort.SessionOptions()
+        sess_opts.inter_op_num_threads = 1
+        sess_opts.intra_op_num_threads = max(1, min(4, os.cpu_count() or 1))
+        providers = ["CPUExecutionProvider"]
+
+        # Head 2: indirect_prompt_injection (DeBERTa-v3-base-pi INT8)
+        pi_model_path = self.model_dir / "deberta-v3-base-pi-int8.onnx"
+        pi_tok_path = self._resolve_tokenizer(
+            self.model_dir / "deberta-v3-base-pi-tokenizer.json",
+            self.model_dir / "tokenizer.json",
+        )
+        if pi_model_path.is_file() and pi_tok_path is not None:
+            tok = Tokenizer.from_file(str(pi_tok_path))
+            tok.enable_truncation(max_length=MAX_TOKENS)
+            self._sessions[HEAD_INDIRECT_PI] = ort.InferenceSession(
+                str(pi_model_path), sess_options=sess_opts, providers=providers
+            )
+            self._tokenizers[HEAD_INDIRECT_PI] = tok
+            self._model_names[HEAD_INDIRECT_PI] = pi_model_path.name
+
+        # Heads 1 & 3: command_noise_tier & unstructured_sensitive_data (ModernBERT INT8)
+        mb_model_path = self.model_dir / "modernbert-encoder-int8.onnx"
+        mb_tok_path = self._resolve_tokenizer(
+            self.model_dir / "modernbert-tokenizer.json",
+            self.model_dir / "tokenizer.json",
+        )
+        if mb_model_path.is_file() and mb_tok_path is not None:
+            mb_session = ort.InferenceSession(
+                str(mb_model_path), sess_options=sess_opts, providers=providers
+            )
+            mb_tok = Tokenizer.from_file(str(mb_tok_path))
+            mb_tok.enable_truncation(max_length=MAX_TOKENS)
+            probes = self._load_probes()
+
+            for head in (HEAD_COMMAND_NOISE, HEAD_SENSITIVE_DATA):
+                probe = probes.get(head)
+                if probe is not None or self._is_direct_classifier(mb_session):
+                    self._sessions[head] = mb_session
+                    self._tokenizers[head] = mb_tok
+                    self._model_names[head] = mb_model_path.name
+                    if probe is not None:
+                        self._probes[head] = probe
+                        self._configs[head] = ThresholdConfig(
+                            temperature=float(probe.get("temperature", 1.0)),
+                            tau_low=float(probe.get("tau_low", DEFAULT_TAU_LOW)),
+                            tau_high=float(probe.get("tau_high", DEFAULT_TAU_HIGH)),
+                        )
+
+    @staticmethod
+    def _resolve_tokenizer(*candidates: Path) -> Optional[Path]:
+        for path in candidates:
+            if path.is_file():
+                return path
+        return None
+
+    @staticmethod
+    def _is_direct_classifier(session: Any) -> bool:
+        outputs = session.get_outputs()
+        if not outputs:
+            return False
+        shape = outputs[0].shape
+        # Direct classifier typically has rank 2 [batch, num_classes] with small num_classes
+        return len(shape) == 2 and isinstance(shape[1], int) and 1 <= shape[1] <= 16
+
+    def _load_probes(self) -> Dict[str, Dict[str, Any]]:
+        probes: Dict[str, Dict[str, Any]] = {}
+        json_path = self.model_dir / "probes.json"
+        if json_path.is_file():
+            with open(json_path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if isinstance(data, dict):
+                for head, val in data.items():
+                    if isinstance(val, dict):
+                        probes[head] = val
+
+        npz_path = self.model_dir / "probes.npz"
+        if npz_path.is_file():
+            import numpy as np
+
+            with np.load(npz_path, allow_pickle=False) as archive:
+                for head in (HEAD_COMMAND_NOISE, HEAD_SENSITIVE_DATA):
+                    w_key = f"{head}_weight"
+                    b_key = f"{head}_bias"
+                    if w_key in archive:
+                        entry: Dict[str, Any] = {
+                            "weight": archive[w_key],
+                            "bias": archive[b_key] if b_key in archive else 0.0,
+                        }
+                        probes.setdefault(head, {}).update(entry)
+        return probes
+
+    def loaded_heads(self) -> List[str]:
+        return [h for h in VALID_HEADS if h in self._sessions]
+
+    def models_info(self) -> Dict[str, Dict[str, Any]]:
+        info: Dict[str, Dict[str, Any]] = {}
+        for head in self.loaded_heads():
+            cfg = self._configs[head]
+            info[head] = {
+                "model": self._model_names[head],
+                "temperature": cfg.temperature,
+                "tau_low": cfg.tau_low,
+                "tau_high": cfg.tau_high,
+                "has_probe": head in self._probes,
+            }
+        return info
+
+    def classify(self, head: str, text: str) -> ClassificationResult:
+        t0 = time.perf_counter()
+        if head not in self._sessions:
+            raise ModelUnavailableError(f"model not loaded for head: {head}")
+
+        import numpy as np
+
+        session = self._sessions[head]
+        tokenizer = self._tokenizers[head]
+        cfg = self._configs[head]
+
+        with self._lock:
+            encoding = tokenizer.encode(text)
+
+        input_ids = np.array([encoding.ids[:MAX_TOKENS]], dtype=np.int64)
+        attention_mask = np.array([encoding.attention_mask[:MAX_TOKENS]], dtype=np.int64)
+
+        feed: Dict[str, Any] = {}
+        for inp in session.get_inputs():
+            if inp.name == "input_ids":
+                feed["input_ids"] = input_ids
+            elif inp.name == "attention_mask":
+                feed["attention_mask"] = attention_mask
+            elif inp.name == "token_type_ids":
+                feed["token_type_ids"] = np.zeros_like(input_ids, dtype=np.int64)
+
+        outputs = session.run(None, feed)
+        raw = np.asarray(outputs[0], dtype=np.float64)
+
+        if head in self._probes:
+            # Pool sequence output [1, L, H] -> [H] using attention mask, or squeeze [1, H]
+            if raw.ndim == 3:
+                mask = attention_mask[:, :, None].astype(np.float64)
+                denom = np.maximum(mask.sum(axis=1), 1.0)
+                emb = (raw * mask).sum(axis=1) / denom
+                vec = emb[0]
+            elif raw.ndim == 2:
+                vec = raw[0]
+            else:
+                vec = raw.reshape(-1)
+            probe = self._probes[head]
+            w = np.asarray(probe["weight"], dtype=np.float64)
+            b = np.asarray(probe.get("bias", 0.0), dtype=np.float64)
+            if w.ndim == 1:
+                logits = [float(np.dot(vec, w) + float(np.squeeze(b)))]
+            else:
+                # Expect w shape (num_classes, hidden_dim) or (hidden_dim, num_classes)
+                if w.shape[0] == vec.shape[0] and w.shape[1] != vec.shape[0]:
+                    out = vec @ w + b
+                else:
+                    out = w @ vec + b
+                logits = [float(x) for x in np.ravel(out)]
+        else:
+            logits = [float(x) for x in np.ravel(raw[0] if raw.ndim >= 2 else raw)]
+
+        risk_score, conf = calibrate_logits(logits, cfg)
+        allow, verdict, reason = verdict_from_risk(risk_score, cfg.tau_low, cfg.tau_high, head)
+        latency_ms = (time.perf_counter() - t0) * 1000.0
+        return ClassificationResult(
+            allow=allow,
+            verdict=verdict,
+            risk_score=risk_score,
+            calibrated_confidence=conf,
+            tau_low=cfg.tau_low,
+            tau_high=cfg.tau_high,
+            model=self._model_names[head],
+            latency_ms=latency_ms,
+            reason=reason,
+        )
+
+
+def _fail_closed_payload(
+    reason: str,
+    head: str = "",
+    model: str = "unavailable",
+    latency_ms: float = 0.0,
+) -> Dict[str, Any]:
+    cfg = DEFAULT_HEAD_CONFIGS.get(head, ThresholdConfig())
+    return ClassificationResult(
+        allow=False,
+        verdict="DENY",
+        risk_score=1.0,
+        calibrated_confidence=1.0,
+        tau_low=cfg.tau_low,
+        tau_high=cfg.tau_high,
+        model=model,
+        latency_ms=latency_ms,
+        reason=reason,
+    ).to_dict()
+
+
+class SidecarHTTPHandler(http.server.BaseHTTPRequestHandler):
+    """HTTP/1.1 handler served strictly over Unix Domain Socket."""
+
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # Suppress default stderr access logs during tests unless verbose
+        if getattr(self.server, "verbose", False):
+            sys.stderr.write(f"[sidecar] {format % args}\n")
+
+    def _send_json(self, status_code: int, payload: Dict[str, Any]) -> None:
+        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:  # noqa: N802
+        if self.path != "/v1/health":
+            self._send_json(404, {"error": "not found"})
+            return
+        backend: ClassifierBackend = self.server.backend  # type: ignore[attr-defined]
+        socket_path: str = self.server.socket_path  # type: ignore[attr-defined]
+        self._send_json(
+            200,
+            {
+                "status": "ok",
+                "socket": socket_path,
+                "loaded_heads": backend.loaded_heads(),
+                "models": backend.models_info(),
+                "rss_mb": get_rss_mb(),
+            },
+        )
+
+    def do_POST(self) -> None:  # noqa: N802
+        if self.path != "/v1/classify":
+            self._send_json(404, _fail_closed_payload("not found"))
+            return
+
+        t0 = time.perf_counter()
+        try:
+            content_length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._send_json(400, _fail_closed_payload("invalid Content-Length"))
+            return
+
+        if content_length <= 0 or content_length > MAX_REQUEST_BYTES:
+            self._send_json(
+                400,
+                _fail_closed_payload(
+                    f"invalid request body length: {content_length}"
+                ),
+            )
+            return
+
+        raw_body = self.rfile.read(content_length)
+        try:
+            req = json.loads(raw_body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            self._send_json(400, _fail_closed_payload(f"malformed JSON: {exc}"))
+            return
+
+        if not isinstance(req, dict):
+            self._send_json(400, _fail_closed_payload("request body must be a JSON object"))
+            return
+
+        head = req.get("head")
+        text = req.get("text")
+        if not isinstance(head, str) or head not in VALID_HEADS:
+            self._send_json(
+                400,
+                _fail_closed_payload(f"unsupported or missing head: {head!r}"),
+            )
+            return
+
+        if not isinstance(text, str):
+            self._send_json(
+                400,
+                _fail_closed_payload("missing or non-string text field", head=head),
+            )
+            return
+
+        backend: ClassifierBackend = self.server.backend  # type: ignore[attr-defined]
+        try:
+            result = backend.classify(head, text)
+        except ModelUnavailableError as exc:
+            elapsed = (time.perf_counter() - t0) * 1000.0
+            self._send_json(
+                503,
+                _fail_closed_payload(str(exc), head=head, latency_ms=elapsed),
+            )
+            return
+        except Exception as exc:  # noqa: BLE001
+            elapsed = (time.perf_counter() - t0) * 1000.0
+            self._send_json(
+                500,
+                _fail_closed_payload(
+                    f"inference error: {exc}", head=head, latency_ms=elapsed
+                ),
+            )
+            return
+
+        self._send_json(200, result.to_dict())
+
+
+class ThreadingUnixHTTPServer(
+    socketserver.ThreadingMixIn, socketserver.UnixStreamServer
+):
+    """Multi-threaded Unix Domain Socket HTTP server with 0600 permissions."""
+
+    daemon_threads = True
+
+    def __init__(
+        self,
+        socket_path: str,
+        backend: ClassifierBackend,
+        verbose: bool = False,
+    ) -> None:
+        self.socket_path = socket_path
+        self.backend = backend
+        self.verbose = verbose
+        self._prepare_socket_path(socket_path)
+        super().__init__(socket_path, SidecarHTTPHandler)
+
+    @staticmethod
+    def _prepare_socket_path(socket_path: str) -> None:
+        parent = os.path.dirname(os.path.abspath(socket_path))
+        if parent:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        try:
+            st = os.lstat(socket_path)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISSOCK(st.st_mode):
+            raise RuntimeError(
+                f"Refusing to overwrite non-socket file at {socket_path}"
+            )
+        os.unlink(socket_path)
+
+    def server_bind(self) -> None:
+        super().server_bind()
+        os.chmod(self.socket_path, 0o600)
+
+    def server_close(self) -> None:
+        super().server_close()
+        try:
+            st = os.lstat(self.socket_path)
+            if stat.S_ISSOCK(st.st_mode):
+                os.unlink(self.socket_path)
+        except FileNotFoundError:
+            pass
+
+
+def default_socket_path() -> str:
+    env_sock = os.environ.get("AITS_OPSEC_JUDGE_SOCKET", "").strip()
+    if env_sock:
+        return os.path.expanduser(env_sock)
+    return os.path.expanduser("~/.aits/opsec-judge.sock")
+
+
+def default_model_dir() -> str:
+    env_dir = os.environ.get("AITS_OPSEC_MODEL_DIR", "").strip()
+    if env_dir:
+        return os.path.expanduser(env_dir)
+    return os.path.expanduser("~/.aits/opsec-models")
+
+
+def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description="AITS OPSEC Judge Pure ONNX INT8 0600 UDS Sidecar"
+    )
+    parser.add_argument(
+        "--socket",
+        default=default_socket_path(),
+        help="Unix Domain Socket path (default: $AITS_OPSEC_JUDGE_SOCKET or ~/.aits/opsec-judge.sock)",
+    )
+    parser.add_argument(
+        "--model-dir",
+        default=default_model_dir(),
+        help="Directory containing ONNX INT8 models (default: $AITS_OPSEC_MODEL_DIR or ~/.aits/opsec-models/)",
+    )
+    parser.add_argument(
+        "--verbose",
+        action="store_true",
+        help="Enable request logging to stderr",
+    )
+    return parser.parse_args(argv)
+
+
+def main(
+    argv: Optional[List[str]] = None,
+    backend_factory: Optional[Callable[[Path], ClassifierBackend]] = None,
+) -> int:
+    args = parse_args(argv)
+    sock_path = os.path.expanduser(args.socket)
+    model_dir = Path(os.path.expanduser(args.model_dir))
+
+    backend = (
+        backend_factory(model_dir)
+        if backend_factory is not None
+        else ONNXBackend(model_dir)
+    )
+    server = ThreadingUnixHTTPServer(
+        socket_path=sock_path,
+        backend=backend,
+        verbose=args.verbose,
+    )
+
+    def _shutdown_handler(signum: int, _frame: Any) -> None:
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _shutdown_handler)
+    signal.signal(signal.SIGINT, _shutdown_handler)
+
+    try:
+        server.serve_forever()
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

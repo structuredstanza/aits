@@ -9,7 +9,7 @@
 #   AITS_SENTINEL_TRIGGERS   Path to Trigger-Action YAML profile (optional)
 #   AITS_SENTINEL_HASH_CHAIN Enable SHA-256 hash chaining: 1|0 (default: 1)
 #   AITS_SENTINEL_REDACT     Enable sensitive env-var redaction: 1|0 (default: 1)
-#   AITS_SENTINEL_BIN        Override binary name/path (default: aits-sentinel)
+#   AITS_SENTINEL_BIN        Override binary name/path (default: aits-trace, fallback: aits-sentinel)
 
 # Guard against double-sourcing.
 if [[ "${_AITS_SENTINEL_BASH_LOADED:-0}" == "1" ]]; then
@@ -119,9 +119,16 @@ _aits_sentinel_prompt_command() {
   _AITS_SENTINEL_RESOLVED=""
   _AITS_SENTINEL_START_NS="0"
 
-  # Degrade silently if aits-sentinel binary is unavailable.
-  local _bin="${AITS_SENTINEL_BIN:-aits-sentinel}"
-  if ! command -v "${_bin}" >/dev/null 2>&1; then
+  # Prefer aits-trace (falling back to aits-sentinel), or honor AITS_SENTINEL_BIN.
+  local _bin=""
+  if [[ -n "${AITS_SENTINEL_BIN:-}" ]]; then
+    command -v "${AITS_SENTINEL_BIN}" >/dev/null 2>&1 && _bin="${AITS_SENTINEL_BIN}"
+  elif command -v aits-trace >/dev/null 2>&1; then
+    _bin="aits-trace"
+  elif command -v aits-sentinel >/dev/null 2>&1; then
+    _bin="aits-sentinel"
+  fi
+  if [[ -z "${_bin}" ]]; then
     return "${_rc}"
   fi
 

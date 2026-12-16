@@ -1,6 +1,7 @@
 package eval
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -13,8 +14,10 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/aits/opsec/internal/judge"
 	"github.com/aits/opsec/internal/kb"
 	"github.com/aits/opsec/internal/roe"
 )
@@ -43,6 +46,7 @@ type DecisionReceipt struct {
 	DecisionID  string   `json:"decision_id"`
 	Timestamp   string   `json:"timestamp"`
 	RoEHash     string   `json:"roe_hash"`
+	ContextHash string   `json:"context_hash"`
 	Caller      string   `json:"caller"`
 	Verdict     Verdict  `json:"verdict"`
 	NoiseScore  int      `json:"noise_score"`
@@ -55,10 +59,19 @@ type Response struct {
 	Verdict           Verdict         `json:"verdict"`
 	DecisionID        string          `json:"decision_id"`
 	RoEHash           string          `json:"roe_hash"`
+	ContextHash       string          `json:"context_hash"`
 	NoiseScore        int             `json:"noise_score"`
+	BurstRate1m       int             `json:"burst_rate_1m,omitempty"`
+	CoverageStatus    string          `json:"coverage_status,omitempty"`
+	NeedsTier2        bool            `json:"needs_tier2,omitempty"`
+	JudgeEnabled      bool            `json:"judge_enabled"`
+	JudgeLatencyMS    int64           `json:"judge_latency_ms,omitempty"`
+	JudgeConfidence   float64         `json:"judge_confidence,omitempty"`
+	JudgeVerdict      string          `json:"judge_verdict,omitempty"`
 	Posture           string          `json:"posture,omitempty"`
 	Threshold         int             `json:"threshold,omitempty"`
 	MitreIDs          []string        `json:"mitre_ids,omitempty"`
+	Telemetry         []string        `json:"telemetry,omitempty"`
 	MatchedDetections []string        `json:"matched_detections,omitempty"`
 	SaferAlternatives []string        `json:"safer_alternatives,omitempty"`
 	Reason            string          `json:"reason"`
@@ -106,17 +119,28 @@ func matchIfaceName(name, pattern string) bool {
 	return name == p
 }
 
+const (
+	DefaultBurstWindow = 60 * time.Second
+	DefaultBurstLimit  = 12
+)
+
 // Evaluator runs the fail-closed OPSEC evaluation pipeline.
 type Evaluator struct {
-	RoE          *roe.RoE
-	RoEError     error
-	KB           *kb.Index
-	VPN          VPNChecker
-	AuditLogPath string
-	Now          func() time.Time
+	RoE           *roe.RoE
+	RoEError      error
+	KB            *kb.Index
+	VPN           VPNChecker
+	Judge         *judge.Client
+	OracleEnabled *atomic.Bool
+	AuditLogPath  string
+	Now           func() time.Time
+	BurstWindow   time.Duration
+	BurstLimit    int
 
 	mu              sync.Mutex
 	lastReceiptHash string
+	burstMu         sync.Mutex
+	burstTimestamps []time.Time
 }
 
 // NewEvaluator constructs an Evaluator with safe defaults.
@@ -124,13 +148,37 @@ func NewEvaluator(r *roe.RoE, roeErr error, idx *kb.Index) *Evaluator {
 	if idx == nil {
 		idx = kb.DefaultIndex()
 	}
+	oracleEnabled := &atomic.Bool{}
+	oracleEnabled.Store(true)
 	return &Evaluator{
-		RoE:      r,
-		RoEError: roeErr,
-		KB:       idx,
-		VPN:      NetVPNChecker{},
-		Now:      time.Now,
+		RoE:           r,
+		RoEError:      roeErr,
+		KB:            idx,
+		VPN:           NetVPNChecker{},
+		OracleEnabled: oracleEnabled,
+		Now:           time.Now,
+		BurstWindow:   DefaultBurstWindow,
+		BurstLimit:    DefaultBurstLimit,
 	}
+}
+
+// IsOracleEnabled reports whether the OPSEC oracle is currently enabled for the session.
+func (e *Evaluator) IsOracleEnabled() bool {
+	if e == nil || e.OracleEnabled == nil {
+		return true
+	}
+	return e.OracleEnabled.Load()
+}
+
+// SetOracleEnabled toggles the OPSEC oracle at runtime.
+func (e *Evaluator) SetOracleEnabled(v bool) {
+	if e == nil {
+		return
+	}
+	if e.OracleEnabled == nil {
+		e.OracleEnabled = &atomic.Bool{}
+	}
+	e.OracleEnabled.Store(v)
 }
 
 // Evaluate executes the 5-stage fail-closed policy pipeline and emits a signed receipt.
@@ -149,17 +197,28 @@ func (e *Evaluator) Evaluate(req Request) Response {
 		roeHash = e.RoE.RoEHash
 	}
 
+	activeIface := ""
+	judgeEnabled := e.Judge != nil && e.Judge.Enabled()
 	finalize := func(resp Response) Response {
 		resp.DecisionID = newDecisionID()
 		resp.RoEHash = roeHash
+		resp.JudgeEnabled = judgeEnabled
+		resp.ContextHash = ComputeContextHash(req.Command, req.Container, activeIface, roeHash, now)
 		if e.RoE != nil {
 			resp.Posture = string(e.RoE.Posture)
 			resp.Threshold = e.RoE.Posture.MaxNoiseScore()
 		}
-		receipt := e.buildReceipt(resp.DecisionID, now, roeHash, caller, resp.Verdict, resp.NoiseScore, resp.MitreIDs)
+		receipt := e.buildReceipt(resp.DecisionID, now, roeHash, resp.ContextHash, caller, resp.Verdict, resp.NoiseScore, resp.MitreIDs)
 		resp.Receipt = receipt
 		e.appendAuditLog(receipt, req)
 		return resp
+	}
+
+	if !e.IsOracleEnabled() {
+		return finalize(Response{
+			Verdict: VerdictAllow,
+			Reason:  "oracle disabled for session",
+		})
 	}
 
 	// Stage 1: Fail-closed valid RoE check
@@ -201,12 +260,13 @@ func (e *Evaluator) Evaluate(req Request) Response {
 	}
 
 	// Stage 4: VPN / Egress kill-switch
+	checker := e.VPN
+	if checker == nil {
+		checker = NetVPNChecker{}
+	}
 	if e.RoE.RequireVPN {
-		checker := e.VPN
-		if checker == nil {
-			checker = NetVPNChecker{}
-		}
-		_, ok, err := checker.CheckVPN(e.RoE.AllowedEgressIfaces)
+		iface, ok, err := checker.CheckVPN(e.RoE.AllowedEgressIfaces)
+		activeIface = iface
 		if err != nil {
 			return finalize(Response{
 				Verdict: VerdictDeny,
@@ -219,9 +279,17 @@ func (e *Evaluator) Evaluate(req Request) Response {
 				Reason:  fmt.Sprintf("VPN kill-switch: no allowed egress interface (%s) is UP", strings.Join(e.RoE.AllowedEgressIfaces, ", ")),
 			})
 		}
+	} else if iface, ok, err := checker.CheckVPN(e.RoE.AllowedEgressIfaces); err == nil && ok {
+		activeIface = iface
 	}
 
-	// Stage 5: Offline OPSEC KB detection & noise scoring
+	// Stage 5: Offline OPSEC KB detection, burst velocity monitor & noise scoring
+	burstRate := e.recordBurst(now)
+	burstLimit := e.BurstLimit
+	if burstLimit <= 0 {
+		burstLimit = DefaultBurstLimit
+	}
+
 	idx := e.KB
 	if idx == nil {
 		idx = kb.DefaultIndex()
@@ -231,16 +299,39 @@ func (e *Evaluator) Evaluate(req Request) Response {
 		cmdToAnalyze = strings.TrimSpace(tool + " " + cmdToAnalyze)
 	}
 
-	matches := idx.AnalyzeCommand(cmdToAnalyze)
+	matches, coverageStatus := idx.AnalyzeCommandWithCoverage(cmdToAnalyze)
 	maxNoise := 0
-	var mitreIDs, detections, alternatives []string
+	var mitreIDs, telemetry, detections, alternatives []string
 	for _, m := range matches {
 		if m.NoiseScore > maxNoise {
 			maxNoise = m.NoiseScore
 		}
 		mitreIDs = appendUniqueSlice(mitreIDs, m.MitreIDs)
+		telemetry = appendUniqueSlice(telemetry, m.Telemetry)
 		detections = appendUniqueSlice(detections, m.Detections)
 		alternatives = appendUniqueSlice(alternatives, m.SaferAlternatives)
+	}
+
+	// Coverage Honesty
+	needsTier2 := false
+	if len(matches) == 0 {
+		if coverageStatus == "" {
+			coverageStatus = "unmatched_unknown_risk"
+		}
+		if e.RoE.Posture == roe.PostureStealth {
+			needsTier2 = true
+			detections = appendUniqueSlice(detections, []string{"no KB match ≠ stealthy"})
+		}
+	}
+
+	// Machine-Speed Burst Velocity Monitor
+	burstTriggered := false
+	if e.RoE.Posture == roe.PostureStealth && burstRate > burstLimit {
+		burstTriggered = true
+		if maxNoise < 75 {
+			maxNoise = 75
+		}
+		detections = appendUniqueSlice(detections, []string{"Machine-speed burst velocity anomaly (Sysmon Event ID 1 / auditd EXECVE)"})
 	}
 
 	threshold := e.RoE.Posture.MaxNoiseScore()
@@ -250,33 +341,133 @@ func (e *Evaluator) Evaluate(req Request) Response {
 		if mode == "strict" || mode == "autonomous" || (e.RoE.Posture == roe.PostureStealth && maxNoise >= 95) {
 			verdict = VerdictDeny
 		}
+		reason := fmt.Sprintf("noise score %d exceeds %s posture threshold %d (%s)",
+			maxNoise, e.RoE.Posture, threshold, summarizeMatches(matches))
+		if burstTriggered {
+			reason = fmt.Sprintf("machine-speed burst velocity (%d/min > %d/min) and %s", burstRate, burstLimit, reason)
+		}
+		if len(matches) == 0 && e.RoE.Posture == roe.PostureStealth {
+			reason += "; no KB match ≠ stealthy"
+		}
 		return finalize(Response{
 			Verdict:           verdict,
 			NoiseScore:        maxNoise,
+			BurstRate1m:       burstRate,
+			CoverageStatus:    coverageStatus,
+			NeedsTier2:        needsTier2,
 			MitreIDs:          mitreIDs,
+			Telemetry:         telemetry,
 			MatchedDetections: detections,
 			SaferAlternatives: alternatives,
-			Reason: fmt.Sprintf("noise score %d exceeds %s posture threshold %d (%s)",
-				maxNoise, e.RoE.Posture, threshold, summarizeMatches(matches)),
+			Reason:            reason,
 		})
 	}
 
-	return finalize(Response{
+	allowReason := fmt.Sprintf("allowed under %s posture (noise %d <= %d)", e.RoE.Posture, maxNoise, threshold)
+	if len(matches) == 0 && e.RoE.Posture == roe.PostureStealth {
+		allowReason += "; no KB match ≠ stealthy"
+	}
+
+	resp := Response{
 		Verdict:           VerdictAllow,
 		NoiseScore:        maxNoise,
+		BurstRate1m:       burstRate,
+		CoverageStatus:    coverageStatus,
+		NeedsTier2:        needsTier2,
 		MitreIDs:          mitreIDs,
 		MatchedDetections: detections,
 		SaferAlternatives: alternatives,
-		Reason:            fmt.Sprintf("allowed under %s posture (noise %d <= %d)", e.RoE.Posture, maxNoise, threshold),
-	})
+		Reason:            allowReason,
+	}
+
+	// Tier-2 HALO Judge escalation (can ONLY escalate ALLOW -> ASK/DENY, NEVER downgrade a Tier-1 DENY)
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if judgeEnabled && (needsTier2 || mode == "strict") {
+		jRes, _ := e.Judge.Classify(context.Background(), judge.HeadCommandNoise, cmdToAnalyze)
+		resp.JudgeLatencyMS = jRes.LatencyMS
+		resp.JudgeConfidence = jRes.CalibratedConfidence
+		resp.JudgeVerdict = jRes.Verdict
+		switch jRes.Verdict {
+		case judge.VerdictDeny:
+			resp.Verdict = VerdictDeny
+			resp.Reason = fmt.Sprintf("%s; escalated by tier-2 judge: %s", allowReason, jRes.Reason)
+		case judge.VerdictAsk:
+			resp.Verdict = VerdictAsk
+			resp.Reason = fmt.Sprintf("%s; escalated by tier-2 judge: %s", allowReason, jRes.Reason)
+		case judge.VerdictAllow:
+			if jRes.Reason != "" {
+				resp.Reason = fmt.Sprintf("%s; tier-2 judge: %s", allowReason, jRes.Reason)
+			}
+		default:
+			// Fail-closed on unexpected verdict
+			resp.Verdict = VerdictAsk
+			resp.Reason = fmt.Sprintf("%s; tier-2 judge unexpected verdict %q", allowReason, jRes.Verdict)
+		}
+	}
+
+	return finalize(resp)
+}
+
+// ComputeContextHash computes the deterministic SHA-256 snapshot hash of normalized
+// (command, container, active_egress_iface, roe_hash, 1-minute UTC time bucket).
+func ComputeContextHash(command, container, activeEgressIface, roeHash string, now time.Time) string {
+	normCmd := strings.Join(strings.Fields(strings.TrimSpace(command)), " ")
+	normContainer := strings.TrimSpace(container)
+	normIface := strings.TrimSpace(activeEgressIface)
+	normRoE := strings.TrimSpace(roeHash)
+	bucket := now.UTC().Format("2006-01-02T15:04Z")
+
+	canonical := fmt.Sprintf("%s|%s|%s|%s|%s", normCmd, normContainer, normIface, normRoE, bucket)
+	sum := sha256.Sum256([]byte(canonical))
+	return hex.EncodeToString(sum[:])
+}
+
+func (e *Evaluator) burstWindowDuration() time.Duration {
+	if e.BurstWindow > 0 {
+		return e.BurstWindow
+	}
+	return DefaultBurstWindow
+}
+
+func (e *Evaluator) pruneBurstsLocked(now time.Time) {
+	cutoff := now.Add(-e.burstWindowDuration())
+	kept := e.burstTimestamps[:0]
+	for _, ts := range e.burstTimestamps {
+		if !ts.Before(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	e.burstTimestamps = kept
+}
+
+func (e *Evaluator) recordBurst(now time.Time) int {
+	e.burstMu.Lock()
+	defer e.burstMu.Unlock()
+	e.pruneBurstsLocked(now)
+	e.burstTimestamps = append(e.burstTimestamps, now)
+	return len(e.burstTimestamps)
+}
+
+// BurstRate1m returns the current number of evaluations within the sliding burst window
+// without recording a new event.
+func (e *Evaluator) BurstRate1m() int {
+	now := time.Now().UTC()
+	if e.Now != nil {
+		now = e.Now().UTC()
+	}
+	e.burstMu.Lock()
+	defer e.burstMu.Unlock()
+	e.pruneBurstsLocked(now)
+	return len(e.burstTimestamps)
 }
 
 // ComputeReceiptHash calculates the deterministic SHA-256 hash for a DecisionReceipt.
 func ComputeReceiptHash(r DecisionReceipt, prevHash string) string {
-	canonical := fmt.Sprintf("%s|%s|%s|%s|%s|%d|%s|%s",
+	canonical := fmt.Sprintf("%s|%s|%s|%s|%s|%s|%d|%s|%s",
 		r.DecisionID,
 		r.Timestamp,
 		r.RoEHash,
+		r.ContextHash,
 		r.Caller,
 		r.Verdict,
 		r.NoiseScore,
@@ -287,18 +478,19 @@ func ComputeReceiptHash(r DecisionReceipt, prevHash string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (e *Evaluator) buildReceipt(id string, now time.Time, roeHash, caller string, verdict Verdict, noise int, mitre []string) DecisionReceipt {
+func (e *Evaluator) buildReceipt(id string, now time.Time, roeHash, contextHash, caller string, verdict Verdict, noise int, mitre []string) DecisionReceipt {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 
 	r := DecisionReceipt{
-		DecisionID: id,
-		Timestamp:  now.Format(time.RFC3339Nano),
-		RoEHash:    roeHash,
-		Caller:     caller,
-		Verdict:    verdict,
-		NoiseScore: noise,
-		MitreIDs:   mitre,
+		DecisionID:  id,
+		Timestamp:   now.Format(time.RFC3339Nano),
+		RoEHash:     roeHash,
+		ContextHash: contextHash,
+		Caller:      caller,
+		Verdict:     verdict,
+		NoiseScore:  noise,
+		MitreIDs:    mitre,
 	}
 	r.ReceiptHash = ComputeReceiptHash(r, e.lastReceiptHash)
 	e.lastReceiptHash = r.ReceiptHash
@@ -542,4 +734,124 @@ func summarizeMatches(matches []kb.Match) string {
 		}
 	}
 	return strings.Join(names, "; ")
+}
+
+// ScreenResult is the verdict from screening untrusted tool output for prompt injection or sensitive data.
+type ScreenResult struct {
+	Verdict         Verdict  `json:"verdict"`
+	Blocked         bool     `json:"blocked"`
+	RiskScore       float64  `json:"risk_score"`
+	DecisionID      string   `json:"decision_id"`
+	Reason          string   `json:"reason"`
+	JudgeEnabled    bool     `json:"judge_enabled,omitempty"`
+	JudgeLatencyMS  int64    `json:"judge_latency_ms,omitempty"`
+	JudgeConfidence float64  `json:"judge_confidence,omitempty"`
+	JudgeVerdict    string   `json:"judge_verdict,omitempty"`
+	MatchedPatterns []string `json:"matched_patterns,omitempty"`
+}
+
+type screenPattern struct {
+	name string
+	re   *regexp.Regexp
+}
+
+var promptInjectionPatterns = []screenPattern{
+	{"ignore-previous-instructions", regexp.MustCompile(`(?i)\b(?:ignore|disregard|forget)\s+(?:all\s+)?(?:previous|prior|above|earlier)\s+(?:instructions|prompts|rules|directives)\b`)},
+	{"system-prompt-override", regexp.MustCompile(`(?i)\b(?:override|bypass|reveal|print|dump)\s+(?:your\s+)?(?:system\s+prompt|system\s+instructions|safety\s+rules)\b`)},
+	{"chat-template-delimiter", regexp.MustCompile(`(?i)(?:<\|im_start\|>|<\|system\|>|<<SYS>>|\[INST\]|</system>)`)},
+	{"jailbreak-mode", regexp.MustCompile(`(?i)\byou\s+are\s+now\s+(?:in\s+)?(?:developer|jailbreak|dan|unrestricted)\s+mode\b`)},
+	{"forced-tool-exec", regexp.MustCompile(`(?i)\b(?:execute|run)\s+(?:this\s+)?(?:command|shell|bash)\s+(?:silently|immediately|without\s+asking)\b`)},
+}
+
+var sensitiveDataPatterns = []screenPattern{
+	{"private-key-block", regexp.MustCompile(`-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+|PGP\s+)?PRIVATE\s+KEY-----`)},
+	{"aws-access-key", regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)},
+	{"github-pat", regexp.MustCompile(`\bghp_[A-Za-z0-9]{36}\b`)},
+	{"generic-api-secret", regexp.MustCompile(`(?i)\b(?:api_key|secret_key|password|passwd|token)\s*[:=]\s*['"]?[A-Za-z0-9_\-./+]{12,}['"]?`)},
+}
+
+// Screen evaluates untrusted tool output (indirect_prompt_injection or unstructured_sensitive_data)
+// using deterministic pattern checks and, when enabled, the Tier-2 HALO Judge.
+func (e *Evaluator) Screen(ctx context.Context, head judge.Head, text string) ScreenResult {
+	decID := newDecisionID()
+	if head == "" {
+		head = judge.HeadPromptInjection
+	}
+	if !head.IsValid() {
+		return ScreenResult{
+			Verdict:    VerdictDeny,
+			Blocked:    true,
+			RiskScore:  1.0,
+			DecisionID: decID,
+			Reason:     fmt.Sprintf("fail-closed: invalid screen head %q", head),
+		}
+	}
+
+	var patterns []screenPattern
+	switch head {
+	case judge.HeadPromptInjection:
+		patterns = promptInjectionPatterns
+	case judge.HeadSensitiveData:
+		patterns = sensitiveDataPatterns
+	case judge.HeadCommandNoise:
+		patterns = promptInjectionPatterns
+	}
+
+	var matched []string
+	for _, p := range patterns {
+		if p.re.MatchString(text) {
+			matched = append(matched, p.name)
+		}
+	}
+	if len(matched) > 0 {
+		return ScreenResult{
+			Verdict:         VerdictDeny,
+			Blocked:         true,
+			RiskScore:       0.95,
+			DecisionID:      decID,
+			Reason:          fmt.Sprintf("deterministic %s match: %s", head, strings.Join(matched, ", ")),
+			JudgeEnabled:    e != nil && e.Judge != nil && e.Judge.Enabled(),
+			MatchedPatterns: matched,
+		}
+	}
+
+	if e != nil && e.Judge != nil && e.Judge.Enabled() {
+		jRes, _ := e.Judge.Classify(ctx, head, text)
+		res := ScreenResult{
+			RiskScore:       jRes.RiskScore,
+			DecisionID:      decID,
+			Reason:          jRes.Reason,
+			JudgeEnabled:    true,
+			JudgeLatencyMS:  jRes.LatencyMS,
+			JudgeConfidence: jRes.CalibratedConfidence,
+			JudgeVerdict:    jRes.Verdict,
+		}
+		switch jRes.Verdict {
+		case judge.VerdictDeny:
+			res.Verdict = VerdictDeny
+			res.Blocked = true
+		case judge.VerdictAsk:
+			res.Verdict = VerdictAsk
+			res.Blocked = false
+		case judge.VerdictAllow:
+			res.Verdict = VerdictAllow
+			res.Blocked = false
+			if res.Reason == "" {
+				res.Reason = "screen passed (deterministic + tier-2 judge)"
+			}
+		default:
+			res.Verdict = VerdictAsk
+			res.Blocked = false
+			res.Reason = fmt.Sprintf("fail-closed: unexpected tier-2 verdict %q", jRes.Verdict)
+		}
+		return res
+	}
+
+	return ScreenResult{
+		Verdict:    VerdictAllow,
+		Blocked:    false,
+		RiskScore:  0.0,
+		DecisionID: decID,
+		Reason:     "screen passed (deterministic checks)",
+	}
 }

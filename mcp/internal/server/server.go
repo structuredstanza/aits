@@ -27,6 +27,7 @@ type Options struct {
 	Policy         *guard.Policy
 	Redactor       *guard.Redactor
 	Audit          *guard.AuditLogger
+	Opsec          *guard.OpsecClient
 	Workflows      []workflow.Workflow
 	MaxOutputBytes int
 }
@@ -40,6 +41,7 @@ type Server struct {
 	policy         *guard.Policy
 	redactor       *guard.Redactor
 	audit          *guard.AuditLogger
+	opsec          *guard.OpsecClient
 	workflows      map[string]workflow.Workflow
 	workflowList   []workflow.Workflow
 	maxOutputBytes int
@@ -84,6 +86,7 @@ func New(opts Options) *Server {
 		policy:         opts.Policy,
 		redactor:       opts.Redactor,
 		audit:          opts.Audit,
+		opsec:          opts.Opsec,
 		workflows:      wfMap,
 		workflowList:   opts.Workflows,
 		maxOutputBytes: maxOut,
@@ -133,6 +136,91 @@ func (s *Server) jsonResult(v any) (protocol.ToolCallResult, error) {
 		return protocol.ToolCallResult{}, err
 	}
 	return protocol.TextResult(s.redactor.Redact(string(b))), nil
+}
+
+func (s *Server) preFlightOpsec(ctx context.Context, tool, container, command string) error {
+	if s.opsec == nil {
+		return nil
+	}
+	resp, err := s.opsec.Evaluate(ctx, guard.EvalRequest{
+		Caller:    "aits-mcp",
+		Container: container,
+		Command:   command,
+		Tool:      tool,
+		Mode:      "strict",
+	})
+	if err != nil {
+		msg := fmt.Sprintf("OPSEC DENY (fail-closed): oracle unreachable: %v", err)
+		s.audit.Log(guard.AuditEvent{
+			Tool:          tool,
+			Container:     container,
+			Command:       command,
+			Blocked:       true,
+			BlockedReason: msg,
+		})
+		return fmt.Errorf("%s", msg)
+	}
+	switch resp.Verdict {
+	case guard.VerdictAllow:
+		return nil
+	case guard.VerdictAsk:
+		msg := fmt.Sprintf("OPSEC ASK BLOCKED (AI/MCP): operator approval required [decision_id=%s] reason=%s", resp.DecisionID, resp.Reason)
+		s.audit.Log(guard.AuditEvent{
+			Tool:          tool,
+			Container:     container,
+			Command:       command,
+			Blocked:       true,
+			BlockedReason: msg,
+		})
+		return fmt.Errorf("%s", msg)
+	default:
+		msg := fmt.Sprintf(
+			"OPSEC DENY: %s [decision_id=%s noise_score=%d mitre_ids=%s safer_alternatives=%s]",
+			resp.Reason,
+			resp.DecisionID,
+			resp.NoiseScore,
+			strings.Join(resp.MitreIDs, ","),
+			strings.Join(resp.SaferAlternatives, "; "),
+		)
+		s.audit.Log(guard.AuditEvent{
+			Tool:          tool,
+			Container:     container,
+			Command:       command,
+			Blocked:       true,
+			BlockedReason: msg,
+		})
+		return fmt.Errorf("%s", msg)
+	}
+}
+
+func (s *Server) postExecJSONResult(ctx context.Context, v any) (protocol.ToolCallResult, error) {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return protocol.ToolCallResult{}, err
+	}
+	text := s.redactor.Redact(string(b))
+	if s.opsec == nil {
+		return protocol.TextResult(text), nil
+	}
+
+	scrubResp, err := s.opsec.Scrub(ctx, text)
+	if err != nil || scrubResp.Blocked {
+		reason := scrubResp.Reason
+		if err != nil {
+			reason = err.Error()
+		}
+		return protocol.ErrorResult(fmt.Sprintf("[AITS ORACLE BLOCKED] Output blocked by OPSEC scrubber (fail-closed): %s", reason)), nil
+	}
+	text = scrubResp.Scrubbed
+
+	screenResp, err := s.opsec.Screen(ctx, "indirect_prompt_injection", text)
+	if err != nil {
+		return protocol.ErrorResult(fmt.Sprintf("[AITS ORACLE QUARANTINE] Indirect prompt injection screening failed (fail-closed): %v", err)), nil
+	}
+	if screenResp.Verdict == guard.VerdictDeny || screenResp.Blocked {
+		return protocol.ErrorResult(fmt.Sprintf("[AITS ORACLE QUARANTINE] Indirect prompt injection detected in target output [decision_id=%s] reason=%s", screenResp.DecisionID, screenResp.Reason)), nil
+	}
+	return protocol.TextResult(text), nil
 }
 
 func (s *Server) registerTools() {
@@ -427,6 +515,9 @@ func (s *Server) toolExecCommand(ctx context.Context, raw json.RawMessage) (prot
 	if err != nil {
 		return protocol.ToolCallResult{}, err
 	}
+	if err := s.preFlightOpsec(ctx, "exec_command", detail.Name, args.Command); err != nil {
+		return protocol.ToolCallResult{}, err
+	}
 
 	release, err := s.pool.Acquire(ctx)
 	if err != nil {
@@ -504,7 +595,7 @@ func (s *Server) toolExecCommand(ctx context.Context, raw json.RawMessage) (prot
 	if logPath != "" {
 		payload["raw_log_path"] = logPath
 	}
-	return s.jsonResult(payload)
+	return s.postExecJSONResult(ctx, payload)
 }
 
 func (s *Server) toolStartJob(ctx context.Context, raw json.RawMessage) (protocol.ToolCallResult, error) {
@@ -531,6 +622,9 @@ func (s *Server) toolStartJob(ctx context.Context, raw json.RawMessage) (protoco
 	if err != nil {
 		return protocol.ToolCallResult{}, err
 	}
+	if err := s.preFlightOpsec(ctx, "start_job", detail.Name, args.Command); err != nil {
+		return protocol.ToolCallResult{}, err
+	}
 
 	workDir := args.WorkingDir
 	if workDir == "" {
@@ -550,7 +644,7 @@ func (s *Server) toolStartJob(ctx context.Context, raw json.RawMessage) (protoco
 	return s.jsonResult(map[string]any{"job_id": jobID, "container": detail.Name, "state": exec.JobRunning})
 }
 
-func (s *Server) toolPollJobOutput(_ context.Context, raw json.RawMessage) (protocol.ToolCallResult, error) {
+func (s *Server) toolPollJobOutput(ctx context.Context, raw json.RawMessage) (protocol.ToolCallResult, error) {
 	var args struct {
 		JobID        string `json:"job_id"`
 		Offset       int64  `json:"offset"`
@@ -565,7 +659,7 @@ func (s *Server) toolPollJobOutput(_ context.Context, raw json.RawMessage) (prot
 	}
 	res.Stdout = s.redactor.Redact(res.Stdout)
 	res.Stderr = s.redactor.Redact(res.Stderr)
-	return s.jsonResult(res)
+	return s.postExecJSONResult(ctx, res)
 }
 
 func (s *Server) toolKillJob(_ context.Context, raw json.RawMessage) (protocol.ToolCallResult, error) {
@@ -714,6 +808,9 @@ func (s *Server) toolRunWorkflow(ctx context.Context, raw json.RawMessage) (prot
 			})
 			return "", "", -1, err
 		}
+		if err := s.preFlightOpsec(stepCtx, "run_workflow:"+wf.Name, detail.Name, command); err != nil {
+			return "", "", -1, err
+		}
 		release, err := s.pool.Acquire(stepCtx)
 		if err != nil {
 			return "", "", -1, err
@@ -780,7 +877,7 @@ func (s *Server) toolRunWorkflow(ctx context.Context, raw json.RawMessage) (prot
 		st.Stderr = s.redactor.Redact(st.Stderr)
 	}
 
-	return s.jsonResult(runRes)
+	return s.postExecJSONResult(ctx, runRes)
 }
 
 func (s *Server) registerResources() {

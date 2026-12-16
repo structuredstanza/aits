@@ -2,6 +2,14 @@ package kb
 
 import "regexp"
 
+// Canonical telemetry source identifiers.
+const (
+	TelemetryWindowsSysmon = "windows_sysmon"
+	TelemetryLinuxAuditd   = "linux_auditd"
+	TelemetryMacOSES       = "macos_es"
+	TelemetryNetwork       = "network"
+)
+
 // Match represents a single OPSEC knowledge base match against a command or search query.
 type Match struct {
 	ID                string   `json:"id"`
@@ -12,6 +20,8 @@ type Match struct {
 	MitreIDs          []string `json:"mitre_ids,omitempty"`
 	Detections        []string `json:"detections,omitempty"`
 	SaferAlternatives []string `json:"safer_alternatives,omitempty"`
+	Telemetry         []string `json:"telemetry,omitempty"`
+	CoverageStatus    string   `json:"coverage_status,omitempty"`
 }
 
 // Rule is the internal representation of an OPSEC detection/noise profile.
@@ -29,6 +39,7 @@ type Rule struct {
 	Detections        []string `json:"detections,omitempty" yaml:"detections"`
 	SaferAlternatives []string `json:"safer_alternatives,omitempty" yaml:"safer_alternatives"`
 	Tags              []string `json:"tags,omitempty" yaml:"tags"`
+	Telemetry         []string `json:"telemetry,omitempty" yaml:"telemetry"`
 	Source            string   `json:"source,omitempty" yaml:"source"`
 }
 
@@ -42,11 +53,12 @@ type MitreTechnique struct {
 
 // Bundle is the compiled offline OPSEC knowledge base JSON format.
 type Bundle struct {
-	Version    string                    `json:"version"`
-	CompiledAt string                    `json:"compiled_at"`
-	RuleCount  int                       `json:"rule_count"`
-	Techniques map[string]MitreTechnique `json:"techniques,omitempty"`
-	Rules      []Rule                    `json:"rules"`
+	Version      string                    `json:"version"`
+	CompiledAt   string                    `json:"compiled_at"`
+	RuleCount    int                       `json:"rule_count"`
+	SourceCounts map[string]int            `json:"source_counts,omitempty"`
+	Techniques   map[string]MitreTechnique `json:"techniques,omitempty"`
+	Rules        []Rule                    `json:"rules"`
 }
 
 type compiledPattern struct {
@@ -54,6 +66,7 @@ type compiledPattern struct {
 	lower         string
 	isFlag        bool
 	caseSensitive bool
+	mask          uint64
 	re            *regexp.Regexp
 }
 
@@ -70,6 +83,9 @@ type compiledRule struct {
 type Index struct {
 	rules      []compiledRule
 	byID       map[string]int
+	byTool     map[string][]int
+	dotTools   []string
+	unscoped   []int
 	techniques map[string]MitreTechnique
 }
 
@@ -122,5 +138,7 @@ func (r Rule) toMatch() Match {
 		MitreIDs:          cloneStrings(r.MitreIDs),
 		Detections:        cloneStrings(r.Detections),
 		SaferAlternatives: cloneStrings(r.SaferAlternatives),
+		Telemetry:         cloneStrings(r.Telemetry),
+		CoverageStatus:    "matched",
 	}
 }

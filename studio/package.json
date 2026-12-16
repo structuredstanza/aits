@@ -156,6 +156,11 @@
           "type": "string",
           "default": "",
           "description": "Optional additional directory of Markdown files to index alongside the built-in offline Atlas knowledge base."
+        },
+        "aitsStudio.opsecSocket": {
+          "type": "string",
+          "default": "",
+          "description": "Path to AITS Oracle 0600 UDS socket (e.g. ~/.aits/opsec.sock). When set, enforces fail-closed OPSEC gating and Cloud LLM scrubbing; when empty, runs standalone."
         }
       }
     }

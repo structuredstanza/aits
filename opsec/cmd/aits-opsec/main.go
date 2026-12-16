@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,10 +16,12 @@ import (
 	"time"
 
 	"github.com/aits/opsec/internal/eval"
+	"github.com/aits/opsec/internal/judge"
 	"github.com/aits/opsec/internal/kb"
 	"github.com/aits/opsec/internal/roe"
 	"github.com/aits/opsec/internal/scrub"
 	"github.com/aits/opsec/internal/server"
+	"github.com/aits/tui"
 )
 
 const Version = "0.1.0"
@@ -38,6 +41,8 @@ func run(args []string) int {
 		return cmdServe(args[1:])
 	case "evaluate", "eval":
 		return cmdEvaluate(args[1:])
+	case "lint":
+		return cmdLint(args[1:])
 	case "scrub":
 		return cmdScrub(args[1:])
 	case "rehydrate":
@@ -50,6 +55,10 @@ func run(args []string) int {
 		return cmdKB(args[1:])
 	case "status":
 		return cmdStatus(args[1:])
+	case "session":
+		return cmdSession(args[1:])
+	case "tui":
+		return cmdTUI(args[1:])
 	case "version", "--version", "-v":
 		fmt.Printf("aits-opsec %s\n", Version)
 		return 0
@@ -72,12 +81,15 @@ Usage:
 Commands:
   serve         Run the local-only Unix Domain Socket daemon (~/.aits/opsec.sock)
   evaluate      Evaluate a command against roe.yml, VPN kill-switch, and OPSEC KB
+  lint          Statically lint shell scripts and YAML workflows (SARIF/JSON/text)
   scrub         Scrub & pseudonymize text before sending to a Cloud LLM
   rehydrate     Restore pseudonymized aliases locally after Cloud LLM response
   validate-roe  Strictly validate a roe.yml engagement policy file
   init-roe      Generate a starter roe.yml policy file
   kb search     Search the offline OPSEC Knowledge Base (MITRE/Sigma/tools)
   status        Query the running aits-opsec UDS daemon status
+  session       Manage session state (on | off | status | tier2 on|off)
+  tui           Launch opt-in inline live audit-log & status view
   version       Print version information
 `, Version)
 }
@@ -130,9 +142,17 @@ func cmdServe(args []string) int {
 	histPath := fs.String("history", defaultHistoryPath(), "Path to optional aits-hist .aits-history.json")
 	kbDir := fs.String("kb-dir", "", "Optional directory of custom/compiled OPSEC KB files")
 	auditLog := fs.String("audit-log", "", "Optional JSONL audit log path for signed decision receipts")
+	judgeSock := fs.String("judge-socket", judge.DefaultSocketPath(), "Tier-2 UDS judge socket path (0600)")
+	judgeEnabled := fs.Bool("judge-enabled", false, "Enable Tier-2 UDS HALO Judge")
+	judgeRequired := fs.Bool("judge-required", false, "Fail-closed DENY (instead of ASK) when Tier-2 judge fails")
 	if err := fs.Parse(args); err != nil {
 		return 1
 	}
+
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
 
 	idx, err := loadKB(*kbDir)
 	if err != nil {
@@ -163,6 +183,39 @@ func cmdServe(args []string) int {
 	ev := eval.NewEvaluator(r, roeErr, idx)
 	ev.AuditLogPath = *auditLog
 
+	jCfg := judge.DefaultConfig()
+	if r != nil && r.Judge != nil {
+		jCfg.Enabled = r.Judge.Enabled
+		jCfg.Required = r.Judge.Required
+		if strings.TrimSpace(r.Judge.Socket) != "" {
+			jCfg.SocketPath = r.Judge.Socket
+		}
+		if r.Judge.TimeoutMS > 0 {
+			jCfg.Timeout = time.Duration(r.Judge.TimeoutMS) * time.Millisecond
+		}
+		if r.Judge.TauLow > 0 {
+			jCfg.TauLow = r.Judge.TauLow
+		}
+		if r.Judge.TauHigh > 0 {
+			jCfg.TauHigh = r.Judge.TauHigh
+		}
+	}
+	if visited["judge-socket"] {
+		jCfg.SocketPath = *judgeSock
+	}
+	if visited["judge-enabled"] {
+		jCfg.Enabled = *judgeEnabled
+	}
+	if visited["judge-required"] {
+		jCfg.Required = *judgeRequired
+	}
+	jc, err := judge.NewClient(jCfg)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error configuring tier-2 judge: %v\n", err)
+		return 1
+	}
+	ev.Judge = jc
+
 	srv := server.NewServer(*sock, Version, ev, sc, idx)
 	if err := srv.Listen(); err != nil {
 		fmt.Fprintf(os.Stderr, "error binding UDS %s: %v\n", *sock, err)
@@ -192,6 +245,9 @@ func cmdEvaluate(args []string) int {
 	sock := fs.String("socket", "", "Unix domain socket path to query a running daemon")
 	kbDir := fs.String("kb-dir", "", "Optional KB directory (direct mode)")
 	auditLog := fs.String("audit-log", "", "Optional JSONL audit log path (direct mode)")
+	interactive := fs.Bool("interactive", false, "Prompt interactively on ASK verdict for human callers")
+	nonInteractive := fs.Bool("non-interactive", false, "Strictly fail-closed on ASK verdict without prompting")
+	asJSON := fs.Bool("json", false, "Output JSON (also automatic when stdout is not a TTY)")
 	if err := fs.Parse(args); err != nil {
 		return 1
 	}
@@ -242,18 +298,174 @@ func cmdEvaluate(args []string) int {
 		resp = ev.Evaluate(req)
 	}
 
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	_ = enc.Encode(resp)
+	useJSON := *asJSON || !tui.IsTTY(os.Stdout)
+	renderedTTY := !useJSON
+	if renderedTTY {
+		fmt.Print(formatEvaluateTTY(resp, termWidth(), tui.DetectTheme(os.Stdout)))
+	}
 
+	exitCode := 1
 	switch resp.Verdict {
 	case eval.VerdictAllow:
-		return 0
+		exitCode = 0
 	case eval.VerdictAsk:
-		return 2
+		exitCode = handleAskVerdictWithTTY(resp, *caller, *interactive, *nonInteractive, *auditLog, askPromptReader, os.Stderr, renderedTTY)
 	default:
+		exitCode = 1
+	}
+
+	if useJSON {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(resp)
+	}
+
+	return exitCode
+}
+
+var (
+	askPromptReader io.Reader = os.Stdin
+	askIsTTY                  = func() bool {
+		fi, err := os.Stdin.Stat()
+		return err == nil && (fi.Mode()&os.ModeCharDevice) != 0
+	}
+)
+
+func isAgentCaller(caller string) bool {
+	lc := strings.ToLower(strings.TrimSpace(caller))
+	return strings.Contains(lc, "mcp") || strings.Contains(lc, "agent") || strings.Contains(lc, "studio")
+}
+
+func handleAskVerdict(resp eval.Response, caller string, interactive, nonInteractive bool, auditLogPath string, in io.Reader, errOut io.Writer) int {
+	return handleAskVerdictWithTTY(resp, caller, interactive, nonInteractive, auditLogPath, in, errOut, false)
+}
+
+func handleAskVerdictWithTTY(resp eval.Response, caller string, interactive, nonInteractive bool, auditLogPath string, in io.Reader, errOut io.Writer, renderedTTY bool) int {
+	if nonInteractive || isAgentCaller(caller) || (!interactive && !askIsTTY()) {
+		fmt.Fprintf(errOut, "ASK_REQUIRED: decision_id=%s requires explicit operator approval (%s)\n", resp.DecisionID, resp.Reason)
+		return 2
+	}
+
+	if renderedTTY {
+		fmt.Fprint(errOut, "Proceed with ASK override? [y/N/reason]: ")
+	} else {
+		fmt.Fprintf(errOut, "OPSEC ASK [decision_id=%s, noise=%d]: %s\nApprove execution? [y/N/reason]: ",
+			resp.DecisionID, resp.NoiseScore, resp.Reason)
+	}
+
+	reader := bufio.NewReader(in)
+	line, _ := reader.ReadString('\n')
+	approved, reason := parseOperatorPrompt(line)
+
+	decision := "denied"
+	exitCode := 2
+	if approved {
+		decision = "approved"
+		exitCode = 0
+	}
+	appendOperatorDecisionLog(auditLogPath, resp.DecisionID, caller, decision, reason)
+	fmt.Fprintf(errOut, "operator %s decision_id=%s reason=%q\n", decision, resp.DecisionID, reason)
+	return exitCode
+}
+
+func parseOperatorPrompt(line string) (approved bool, reason string) {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return false, ""
+	}
+	lower := strings.ToLower(trimmed)
+	switch {
+	case lower == "y" || lower == "yes":
+		return true, ""
+	case strings.HasPrefix(lower, "y ") || strings.HasPrefix(lower, "y:"):
+		return true, strings.TrimSpace(trimmed[2:])
+	case strings.HasPrefix(lower, "yes ") || strings.HasPrefix(lower, "yes:"):
+		return true, strings.TrimSpace(trimmed[4:])
+	case lower == "n" || lower == "no":
+		return false, ""
+	case strings.HasPrefix(lower, "n ") || strings.HasPrefix(lower, "n:"):
+		return false, strings.TrimSpace(trimmed[2:])
+	case strings.HasPrefix(lower, "no ") || strings.HasPrefix(lower, "no:"):
+		return false, strings.TrimSpace(trimmed[3:])
+	default:
+		return false, trimmed
+	}
+}
+
+func appendOperatorDecisionLog(auditLogPath, decisionID, caller, decision, reason string) {
+	if strings.TrimSpace(auditLogPath) == "" {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(auditLogPath), 0o700); err != nil {
+		return
+	}
+	entry := struct {
+		Timestamp        string `json:"timestamp"`
+		DecisionID       string `json:"decision_id"`
+		Caller           string `json:"caller"`
+		OperatorDecision string `json:"operator_decision"`
+		OperatorReason   string `json:"operator_reason,omitempty"`
+	}{
+		Timestamp:        time.Now().UTC().Format(time.RFC3339Nano),
+		DecisionID:       decisionID,
+		Caller:           caller,
+		OperatorDecision: decision,
+		OperatorReason:   reason,
+	}
+	raw, err := json.Marshal(entry)
+	if err != nil {
+		return
+	}
+	raw = append(raw, '\n')
+	f, err := os.OpenFile(auditLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.Write(raw)
+}
+
+func cmdLint(args []string) int {
+	fs := flag.NewFlagSet("lint", flag.ContinueOnError)
+	format := fs.String("format", "sarif", "Output format: sarif, json, or text")
+	roePath := fs.String("roe", "", "Optional path to roe.yml for scope/posture checks")
+	kbPath := fs.String("kb", "", "Optional path to custom OPSEC KB directory")
+	if err := fs.Parse(args); err != nil {
 		return 1
 	}
+
+	files := fs.Args()
+	if len(files) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: aits-opsec lint [--format sarif|json|text] [--roe path] [--kb path] <file...>")
+		return 1
+	}
+
+	var r *roe.RoE
+	if strings.TrimSpace(*roePath) != "" {
+		loaded, err := roe.LoadFile(*roePath)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error loading roe.yml (%s): %v\n", *roePath, err)
+			return 1
+		}
+		r = loaded
+	}
+
+	idx, err := loadKB(*kbPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error loading KB: %v\n", err)
+		return 1
+	}
+
+	report, err := eval.LintFiles(files, r, idx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "lint error: %v\n", err)
+		return 1
+	}
+	if err := eval.WriteLintReport(os.Stdout, report, *format, Version); err != nil {
+		fmt.Fprintf(os.Stderr, "error writing lint output: %v\n", err)
+		return 1
+	}
+	return 0
 }
 
 func cmdScrub(args []string) int {
@@ -372,6 +584,7 @@ func cmdRehydrate(args []string) int {
 func cmdValidateRoE(args []string) int {
 	fs := flag.NewFlagSet("validate-roe", flag.ContinueOnError)
 	filePath := fs.String("file", "", "Path to roe.yml")
+	asJSON := fs.Bool("json", false, "Output JSON (also automatic when stdout is not a TTY)")
 	if err := fs.Parse(args); err != nil {
 		return 1
 	}
@@ -384,10 +597,20 @@ func cmdValidateRoE(args []string) int {
 		p = defaultRoEPath()
 	}
 
+	useJSON := *asJSON || !tui.IsTTY(os.Stdout)
 	r, err := roe.LoadFile(p)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "INVALID roe.yml (%s): %v\n", p, err)
+		if !useJSON {
+			fmt.Print(formatValidateRoEFailTTY(p, err, termWidth(), tui.DetectTheme(os.Stdout)))
+		} else {
+			fmt.Fprintf(os.Stderr, "INVALID roe.yml (%s): %v\n", p, err)
+		}
 		return 1
+	}
+
+	if !useJSON {
+		fmt.Print(formatValidateRoETTY(p, r, termWidth(), tui.DetectTheme(os.Stdout)))
+		return 0
 	}
 
 	summary := map[string]any{
@@ -480,6 +703,9 @@ func cmdKB(args []string) int {
 	}
 
 	if *asJSON {
+		if matches == nil {
+			matches = []kb.Match{}
+		}
 		enc := json.NewEncoder(os.Stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(matches)
@@ -489,19 +715,19 @@ func cmdKB(args []string) int {
 		fmt.Println("no matches found")
 		return 0
 	}
-	for _, m := range matches {
-		fmt.Printf("[%s] %s (tool=%s, severity=%s, noise=%d, mitre=%s)\n",
-			m.ID, m.Name, m.Tool, m.Severity, m.NoiseScore, strings.Join(m.MitreIDs, ","))
-		for _, alt := range m.SaferAlternatives {
-			fmt.Printf("  safer: %s\n", alt)
-		}
+	isTTY := tui.IsTTY(os.Stdout)
+	width := termWidth()
+	if !isTTY {
+		width = 120
 	}
+	fmt.Print(formatKBSearchTTY(matches, width, tui.DetectTheme(os.Stdout), !isTTY))
 	return 0
 }
 
 func cmdStatus(args []string) int {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	sock := fs.String("socket", server.DefaultSocketPath(), "Unix domain socket path")
+	asJSON := fs.Bool("json", false, "Output JSON (also automatic when stdout is not a TTY)")
 	if err := fs.Parse(args); err != nil {
 		return 1
 	}
@@ -511,9 +737,93 @@ func cmdStatus(args []string) int {
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		return 1
 	}
-	enc := json.NewEncoder(os.Stdout)
-	enc.SetIndent("", "  ")
-	_ = enc.Encode(st)
+	if *asJSON || !tui.IsTTY(os.Stdout) {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(st)
+		return 0
+	}
+	fmt.Print(formatStatusTTY(*st, termWidth(), tui.DetectTheme(os.Stdout)))
+	return 0
+}
+
+func cmdSession(args []string) int {
+	// Separate flags and positional tokens so callers can pass flags before or after the subcommand.
+	var flagArgs, posArgs []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.HasPrefix(a, "-") {
+			flagArgs = append(flagArgs, a)
+			if !strings.Contains(a, "=") && (a == "--socket" || a == "-socket") && i+1 < len(args) {
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+			continue
+		}
+		posArgs = append(posArgs, a)
+	}
+
+	fs := flag.NewFlagSet("session", flag.ContinueOnError)
+	sock := fs.String("socket", server.DefaultSocketPath(), "Unix domain socket path")
+	asJSON := fs.Bool("json", false, "Output JSON (also automatic when stdout is not a TTY)")
+	if err := fs.Parse(flagArgs); err != nil {
+		return 1
+	}
+	posArgs = append(posArgs, fs.Args()...)
+
+	if len(posArgs) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: aits-opsec session <on|off|status|tier2 on|off> [--socket SOCK] [--json]")
+		return 1
+	}
+
+	client := server.NewClient(*sock, 3*time.Second)
+	var st *server.StatusResponse
+	var err error
+
+	action := strings.ToLower(strings.TrimSpace(posArgs[0]))
+	switch action {
+	case "status":
+		st, err = client.Status(context.Background())
+	case "on":
+		v := true
+		st, err = client.SetConfig(context.Background(), server.ConfigRequest{OracleEnabled: &v})
+	case "off":
+		v := false
+		st, err = client.SetConfig(context.Background(), server.ConfigRequest{OracleEnabled: &v})
+	case "tier2":
+		if len(posArgs) < 2 {
+			fmt.Fprintln(os.Stderr, "usage: aits-opsec session tier2 <on|off> [--socket SOCK] [--json]")
+			return 1
+		}
+		sub := strings.ToLower(strings.TrimSpace(posArgs[1]))
+		switch sub {
+		case "on":
+			v := true
+			st, err = client.SetConfig(context.Background(), server.ConfigRequest{JudgeEnabled: &v})
+		case "off":
+			v := false
+			st, err = client.SetConfig(context.Background(), server.ConfigRequest{JudgeEnabled: &v})
+		default:
+			fmt.Fprintf(os.Stderr, "unknown tier2 action %q (expected on or off)\n", posArgs[1])
+			return 1
+		}
+	default:
+		fmt.Fprintf(os.Stderr, "unknown session action %q (expected on, off, status, or tier2 on|off)\n", posArgs[0])
+		return 1
+	}
+
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+
+	if *asJSON || !tui.IsTTY(os.Stdout) {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(st)
+		return 0
+	}
+	fmt.Print(formatStatusTTY(*st, termWidth(), tui.DetectTheme(os.Stdout)))
 	return 0
 }
 

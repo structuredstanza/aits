@@ -318,3 +318,91 @@ func TestQueryFiltering(t *testing.T) {
 		t.Fatalf("container+regex got %+v", got)
 	}
 }
+
+func TestOpsecCorrelationFieldsHashChainAndTamper(t *testing.T) {
+	tmp := t.TempDir()
+	logPath := filepath.Join(tmp, "logs.json")
+
+	// Event without OPSEC fields must omit them from JSON (backward compatibility).
+	plainEv := &Event{
+		TimestampStart:  FormatTimestamp(1700000000_000000000),
+		TimestampEnd:    FormatTimestamp(1700000000_010000000),
+		DurationMS:      10,
+		ContainerName:   "c1",
+		RawCommand:      "whoami",
+		ResolvedCommand: "whoami",
+		ExitCode:        0,
+	}
+	if err := Append(logPath, plainEv, true); err != nil {
+		t.Fatalf("Append plainEv: %v", err)
+	}
+
+	// Event with OPSEC correlation fields binds them into the SHA-256 hash chain.
+	opsecEv := &Event{
+		TimestampStart:   FormatTimestamp(1700000001_000000000),
+		TimestampEnd:     FormatTimestamp(1700000001_020000000),
+		DurationMS:       20,
+		ContainerName:    "c1",
+		RawCommand:       "nxc smb 10.10.10.5",
+		ResolvedCommand:  "nxc smb 10.10.10.5",
+		ExitCode:         0,
+		OpsecDecisionID:  "dec-9f8e7d",
+		OpsecNoiseScore:  75,
+		OpsecContextHash: "ctx-abc123",
+	}
+	if err := Append(logPath, opsecEv, true); err != nil {
+		t.Fatalf("Append opsecEv: %v", err)
+	}
+
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 lines, got %d", len(lines))
+	}
+	if strings.Contains(lines[0], "opsec_") {
+		t.Errorf("zero OPSEC fields should be omitted from JSON: %s", lines[0])
+	}
+	for _, key := range []string{`"opsec_decision_id":"dec-9f8e7d"`, `"opsec_noise_score":75`, `"opsec_context_hash":"ctx-abc123"`} {
+		if !strings.Contains(lines[1], key) {
+			t.Errorf("expected %s in second event JSON: %s", key, lines[1])
+		}
+	}
+
+	res, err := VerifyChain(logPath)
+	if err != nil {
+		t.Fatalf("VerifyChain: %v", err)
+	}
+	if !res.Valid || res.TotalEvents != 2 || res.HashChained != 2 {
+		t.Fatalf("expected valid 2-event chain, got %+v", res)
+	}
+
+	// Tampering with opsec_decision_id, opsec_noise_score, or opsec_context_hash must fail VerifyChain.
+	tamperCases := []struct {
+		name string
+		old  string
+		new  string
+	}{
+		{"decision_id", "dec-9f8e7d", "dec-tamper"},
+		{"noise_score", `"opsec_noise_score":75`, `"opsec_noise_score":10`},
+		{"context_hash", "ctx-abc123", "ctx-tamper"},
+	}
+	for _, tc := range tamperCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tamperedPath := filepath.Join(tmp, "tamper-"+tc.name+".json")
+			tampered := strings.Replace(string(raw), tc.old, tc.new, 1)
+			if err := os.WriteFile(tamperedPath, []byte(tampered), 0o640); err != nil {
+				t.Fatalf("write tampered log: %v", err)
+			}
+			vr, err := VerifyChain(tamperedPath)
+			if err != nil {
+				t.Fatalf("VerifyChain: %v", err)
+			}
+			if vr.Valid {
+				t.Fatalf("expected VerifyChain to fail when tampering with %s", tc.name)
+			}
+		})
+	}
+}

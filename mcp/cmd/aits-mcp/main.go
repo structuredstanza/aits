@@ -59,6 +59,7 @@ func main() {
 		workflowsDir      = flag.String("workflows-dir", "", "Directory containing YAML workflow definitions")
 		redact            = flag.Bool("redact", false, "Enable regex secret/PII redaction on tool outputs")
 		auditLogPath      = flag.String("audit-log", "", "Path to structured JSONL audit log file")
+		opsecSocket       = flag.String("opsec-socket", os.Getenv("AITS_OPSEC_SOCKET"), "Path to AITS Oracle Unix domain socket (or env AITS_OPSEC_SOCKET)")
 		showVersion       = flag.Bool("version", false, "Print version and exit")
 	)
 	flag.Var(&defaultTimeout, "default-timeout", "Default execution timeout (e.g. 600s or 600)")
@@ -98,6 +99,15 @@ func main() {
 		logger.Fatalf("audit log error: %v", err)
 	}
 
+	var opsecClient *guard.OpsecClient
+	if sock := strings.TrimSpace(*opsecSocket); sock != "" {
+		opsecClient, err = guard.NewOpsecClient(sock, 5*time.Second)
+		if err != nil {
+			logger.Fatalf("opsec socket config error: %v", err)
+		}
+		logger.Printf("OPSEC oracle fail-closed gating enabled (socket=%s)", opsecClient.SocketPath())
+	}
+
 	wfs := loadWorkflows(*workflowsDir, logger)
 
 	rt := exec.NewRuntime(bin, exec.OSRunner{})
@@ -111,6 +121,7 @@ func main() {
 		Policy:         policy,
 		Redactor:       redactor,
 		Audit:          auditLogger,
+		Opsec:          opsecClient,
 		Workflows:      wfs,
 		MaxOutputBytes: *maxOutputBytes,
 	})

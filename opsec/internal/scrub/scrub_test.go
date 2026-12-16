@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aits/opsec/internal/roe"
 )
@@ -197,5 +198,185 @@ func TestScrub_ReversiblePseudonymizeAndRehydrateWithHistoryAnd0600Map(t *testin
 	}
 	if !strings.Contains(rehydrated, "[REDACTED_SECRET_") {
 		t.Errorf("expected redacted secret placeholder to remain in %q", rehydrated)
+	}
+}
+
+func TestGeneratedPatternCounts(t *testing.T) {
+	if GitleaksRulesCompiled != 222 || GitleaksRulesFailed != 0 {
+		t.Fatalf("unexpected gitleaks counts: compiled=%d failed=%d", GitleaksRulesCompiled, GitleaksRulesFailed)
+	}
+	if len(gitleaksRules) != 222 {
+		t.Fatalf("expected 222 gitleaksRules, got %d", len(gitleaksRules))
+	}
+	if PresidioPatternsCompiled == 0 || PresidioPatternsSkipped == 0 {
+		t.Fatalf("unexpected presidio counts: compiled=%d skipped=%d", PresidioPatternsCompiled, PresidioPatternsSkipped)
+	}
+	if len(presidioPatterns) != PresidioPatternsCompiled {
+		t.Fatalf("presidioPatterns len %d != PresidioPatternsCompiled %d", len(presidioPatterns), PresidioPatternsCompiled)
+	}
+}
+
+func TestScrub_GitleaksSecrets(t *testing.T) {
+	sc, err := New(Options{Policy: roe.CloudPolicyRedactOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name   string
+		input  string
+		secret string
+	}{
+		{"AWS", "aws_access_key_id = AKIAIOSFODNN7EXAMPLE", "AKIAIOSFODNN7EXAMPLE"},
+		{"GitHub", "token = ghp_1234567890abcdef1234567890abcdef1234", "ghp_1234567890abcdef1234567890abcdef1234"},
+		{"Stripe", "stripe = " + "sk_live_" + "51H7abcDEF1234567890abcdef12", "sk_live_" + "51H7abcDEF1234567890abcdef12"},
+		{"JWT", "jwt = eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9"},
+		{"GitLabPAT", "gitlab_token = glpat-1234567890abcdef1234", "glpat-1234567890abcdef1234"},
+		{"SendGrid", "sendgrid = SG.abcdefghijklmnopqrstuv.1234567890abcdefghijklmnopqrstuvwxyz1234567", "SG.abcdefghijklmnopqrstuv.1234567890abcdefghijklmnopqrstuvwxyz1234567"},
+		{"PyPI", "pypi = pypi-AgEIcHlwaS5vcmcCJGY4ZTI5YjQ1LTk3ZTMtNDFhYi04ZDM4LWE1ZDY2ZjE2YjE2ZgACKlszLCI1YjM5ZTY2YS03ZTMzLTQ1YjQtYjE2Yi01ZDY2ZjE2YjE2ZjAiXQAABiBHc2Q", "pypi-AgEIcHlwaS5vcmc"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := sc.Scrub(tc.input)
+			if res.Blocked {
+				t.Fatalf("unexpected block: %s", res.Reason)
+			}
+			if res.RedactionsCount < 1 {
+				t.Fatalf("expected redaction for %s, got 0 (scrubbed=%q)", tc.name, res.Scrubbed)
+			}
+			if strings.Contains(res.Scrubbed, tc.secret) {
+				t.Fatalf("secret leaked in scrubbed output: %q", res.Scrubbed)
+			}
+		})
+	}
+}
+
+func TestValidators_LuhnIBANSSNAndOthers(t *testing.T) {
+	// Luhn credit cards
+	if !ValidateLuhn("4532 0151 1283 0366") {
+		t.Error("expected valid Visa Luhn to pass")
+	}
+	if ValidateLuhn("4532 0151 1283 0367") {
+		t.Error("expected invalid Luhn check digit to fail")
+	}
+	if ValidateLuhn("0000 0000 0000 0000") {
+		t.Error("expected all-zero card to fail")
+	}
+
+	// IBAN mod-97
+	if !ValidateIBAN("DE89 3704 0044 0532 0130 00") {
+		t.Error("expected valid German IBAN to pass")
+	}
+	if !ValidateIBAN("GB29 NWBK 6016 1331 9268 19") {
+		t.Error("expected valid UK IBAN to pass")
+	}
+	if ValidateIBAN("DE00 3704 0044 0532 0130 00") {
+		t.Error("expected invalid IBAN check digits to fail")
+	}
+
+	// US SSN
+	if !ValidateUSSSN("123-45-6789") {
+		t.Error("expected valid SSN 123-45-6789 to pass")
+	}
+	for _, bad := range []string{"000-45-6789", "666-45-6789", "900-45-6789", "123-00-6789", "123-45-0000", "123-45.6789", "111-11-1111"} {
+		if ValidateUSSSN(bad) {
+			t.Errorf("expected invalid SSN %q to fail", bad)
+		}
+	}
+
+	// MAC, Email, Phone, IPv6
+	if !ValidateMAC("aa:bb:cc:dd:ee:ff") || ValidateMAC("00:00:00:00:00:00") || ValidateMAC("ff:ff:ff:ff:ff:ff") {
+		t.Error("MAC validation mismatch")
+	}
+	if !ValidateEmail("secops@example.com") || ValidateEmail("not-an-email") {
+		t.Error("Email validation mismatch")
+	}
+	if !ValidatePhone("+1-555-234-5678") || ValidatePhone("10.10.20.14") {
+		t.Error("Phone validation mismatch")
+	}
+	if !ValidateIPv6("2001:db8::1") || ValidateIPv6("::1") || ValidateIPv6("10.10.20.14") {
+		t.Error("IPv6 validation mismatch")
+	}
+}
+
+func TestScrub_PIIValidatorsMinimizeFalsePositives(t *testing.T) {
+	sc, err := New(Options{Policy: roe.CloudPolicyPseudonymize})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Valid PII should be redacted; invalid checksums/prefixes should NOT be redacted.
+	input := strings.Join([]string{
+		"ValidCC: 4532-0151-1283-0366",
+		"InvalidCC: 4532-0151-1283-0367",
+		"ValidIBAN: DE89 3704 0044 0532 0130 00",
+		"InvalidIBAN: DE00 3704 0044 0532 0130 00",
+		"ValidSSN: 123-45-6789",
+		"InvalidSSN: 666-12-3456",
+		"MAC: aa:bb:cc:dd:ee:ff",
+		"Phone: +1-555-234-5678",
+		"IPv6: 2001:db8::1",
+	}, "\n")
+
+	res := sc.Scrub(input)
+	if res.Blocked {
+		t.Fatalf("unexpected block: %s", res.Reason)
+	}
+
+	for _, mustRedact := range []string{"4532-0151-1283-0366", "DE89 3704 0044 0532 0130 00", "123-45-6789", "aa:bb:cc:dd:ee:ff", "+1-555-234-5678", "2001:db8::1"} {
+		if strings.Contains(res.Scrubbed, mustRedact) {
+			t.Errorf("expected %q to be scrubbed, got:\n%s", mustRedact, res.Scrubbed)
+		}
+	}
+	for _, mustKeep := range []string{"4532-0151-1283-0367", "DE00 3704 0044 0532 0130 00", "666-12-3456"} {
+		if !strings.Contains(res.Scrubbed, mustKeep) {
+			t.Errorf("expected invalid/false-positive %q to be preserved, got:\n%s", mustKeep, res.Scrubbed)
+		}
+	}
+
+	rehydrated := sc.Rehydrate(res.Scrubbed)
+	if !strings.Contains(rehydrated, "2001:db8::1") {
+		t.Errorf("expected IPv6 to be rehydrated, got:\n%s", rehydrated)
+	}
+}
+
+func TestScrub_SubMillisecondLatency(t *testing.T) {
+	sc, err := New(Options{RoE: testRoE(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prompt := "Scan host 10.10.20.14 (dc01.acme.local) for open ports 22, 80, 443, 445 and report TLS cipher suites."
+	// Warm up
+	_ = sc.Scrub(prompt)
+
+	const iters = 200
+	start := time.Now()
+	for i := 0; i < iters; i++ {
+		res := sc.Scrub(prompt)
+		if res.Blocked {
+			t.Fatal("unexpected block")
+		}
+	}
+	avg := time.Since(start) / iters
+	limit := 1 * time.Millisecond
+	if raceDetectorEnabled {
+		limit = 15 * time.Millisecond
+	}
+	if avg >= limit {
+		t.Fatalf("Scrub latency too high: avg=%v (want < %v)", avg, limit)
+	}
+	t.Logf("Scrub avg latency over %d iters: %v", iters, avg)
+}
+
+func BenchmarkScrub(b *testing.B) {
+	sc, err := New(Options{Policy: roe.CloudPolicyPseudonymize})
+	if err != nil {
+		b.Fatal(err)
+	}
+	prompt := "Check target 10.10.20.14 on port 443 with TLS 1.3; no secrets here."
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = sc.Scrub(prompt)
 	}
 }

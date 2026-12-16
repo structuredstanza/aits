@@ -59,6 +59,16 @@ type TimeWindow struct {
 	hasRange  bool
 }
 
+// JudgeConfig configures the optional Tier-2 UDS HALO Judge sidecar in roe.yml.
+type JudgeConfig struct {
+	Enabled   bool    `json:"judge_enabled"`
+	Required  bool    `json:"judge_required"`
+	Socket    string  `json:"judge_socket,omitempty"`
+	TimeoutMS int     `json:"judge_timeout_ms,omitempty"`
+	TauLow    float64 `json:"judge_tau_low,omitempty"`
+	TauHigh   float64 `json:"judge_tau_high,omitempty"`
+}
+
 // RoE represents the authoritative engagement Rules of Engagement policy.
 type RoE struct {
 	EngagementName      string         `json:"engagement_name"`
@@ -74,6 +84,7 @@ type RoE struct {
 	ClientNames         []string       `json:"client_names,omitempty"`
 	InternalDomains     []string       `json:"internal_domains,omitempty"`
 	CustomRegex         []string       `json:"custom_regex,omitempty"`
+	Judge               *JudgeConfig   `json:"judge,omitempty"`
 
 	RoEHash    string `json:"roe_hash"`
 	SourcePath string `json:"source_path,omitempty"`
@@ -184,6 +195,12 @@ func (r *RoE) Validate() error {
 	if r.TimeWindow != nil {
 		if err := r.TimeWindow.compile(); err != nil {
 			return fmt.Errorf("invalid time_window: %w", err)
+		}
+	}
+
+	if r.Judge != nil {
+		if err := r.Judge.validate(); err != nil {
+			return fmt.Errorf("invalid judge config: %w", err)
 		}
 	}
 
@@ -600,6 +617,9 @@ func parseSimpleYAML(input string, r *RoE) error {
 				if key == "time_window" && r.TimeWindow == nil {
 					r.TimeWindow = &TimeWindow{}
 				}
+				if key == "judge" && r.Judge == nil {
+					r.Judge = &JudgeConfig{}
+				}
 				continue
 			}
 			if err := setTopLevelField(r, key, valPart); err != nil {
@@ -688,6 +708,11 @@ func setTopLevelField(r *RoE, key, valPart string) error {
 			return err
 		}
 		r.CustomRegex = append(r.CustomRegex, items...)
+	case "judge_enabled", "judge_required", "judge_socket", "judge_timeout_ms", "judge_tau_low", "judge_tau_high":
+		if r.Judge == nil {
+			r.Judge = &JudgeConfig{}
+		}
+		return setJudgeField(r.Judge, key, valPart)
 	default:
 		// Ignore unknown metadata fields (e.g. version, description, notes) to stay forward-compatible
 	}
@@ -763,6 +788,68 @@ func setNestedField(r *RoE, section, key, valPart string) error {
 			}
 			r.OutOfScope = append(r.OutOfScope, items...)
 		}
+	case "judge":
+		if r.Judge == nil {
+			r.Judge = &JudgeConfig{}
+		}
+		return setJudgeField(r.Judge, key, valPart)
+	}
+	return nil
+}
+
+func (j *JudgeConfig) validate() error {
+	if j == nil {
+		return nil
+	}
+	if j.TimeoutMS < 0 {
+		return fmt.Errorf("judge_timeout_ms must be >= 0, got %d", j.TimeoutMS)
+	}
+	if j.TauLow < 0 || j.TauLow >= 1 {
+		return fmt.Errorf("judge_tau_low must be in [0, 1), got %v", j.TauLow)
+	}
+	if j.TauHigh < 0 || j.TauHigh >= 1 {
+		return fmt.Errorf("judge_tau_high must be in [0, 1), got %v", j.TauHigh)
+	}
+	if j.TauLow > 0 && j.TauHigh > 0 && j.TauHigh <= j.TauLow {
+		return fmt.Errorf("judge_tau_high (%v) must be > judge_tau_low (%v)", j.TauHigh, j.TauLow)
+	}
+	return nil
+}
+
+func setJudgeField(j *JudgeConfig, key, valPart string) error {
+	switch key {
+	case "judge_enabled", "enabled":
+		b, err := parseBool(valPart)
+		if err != nil {
+			return err
+		}
+		j.Enabled = b
+	case "judge_required", "required":
+		b, err := parseBool(valPart)
+		if err != nil {
+			return err
+		}
+		j.Required = b
+	case "judge_socket", "socket", "socket_path":
+		j.Socket = unquoteYAML(valPart)
+	case "judge_timeout_ms", "timeout_ms":
+		ms, err := strconv.Atoi(unquoteYAML(valPart))
+		if err != nil {
+			return fmt.Errorf("invalid judge_timeout_ms %q: %w", valPart, err)
+		}
+		j.TimeoutMS = ms
+	case "judge_tau_low", "tau_low":
+		v, err := strconv.ParseFloat(unquoteYAML(valPart), 64)
+		if err != nil {
+			return fmt.Errorf("invalid judge_tau_low %q: %w", valPart, err)
+		}
+		j.TauLow = v
+	case "judge_tau_high", "tau_high":
+		v, err := strconv.ParseFloat(unquoteYAML(valPart), 64)
+		if err != nil {
+			return fmt.Errorf("invalid judge_tau_high %q: %w", valPart, err)
+		}
+		j.TauHigh = v
 	}
 	return nil
 }

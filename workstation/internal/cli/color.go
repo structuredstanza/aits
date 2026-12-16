@@ -4,7 +4,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
+
+	"github.com/aits/tui"
 )
 
 // Styler provides optional ANSI styling, disabled automatically when NO_COLOR
@@ -15,18 +18,10 @@ type Styler struct {
 
 // NewStyler detects whether ANSI color should be enabled for w.
 func NewStyler(w io.Writer) Styler {
-	if os.Getenv("NO_COLOR") != "" || os.Getenv("TERM") == "dumb" {
-		return Styler{Enabled: false}
+	if f, ok := w.(*os.File); ok {
+		return Styler{Enabled: tui.ColorEnabled(f)}
 	}
-	f, ok := w.(*os.File)
-	if !ok {
-		return Styler{Enabled: false}
-	}
-	info, err := f.Stat()
-	if err != nil {
-		return Styler{Enabled: false}
-	}
-	return Styler{Enabled: (info.Mode() & os.ModeCharDevice) != 0}
+	return Styler{Enabled: false}
 }
 
 func (s Styler) wrap(code, text string) string {
@@ -46,53 +41,48 @@ func (s Styler) BoldCyan(text string) string {
 	return s.wrap("1;36", text)
 }
 
-// printTable renders a cleanly aligned table with bold headers.
-func printTable(w io.Writer, st Styler, headers []string, rows [][]string) {
-	widths := make([]int, len(headers))
-	for i, h := range headers {
-		widths[i] = len(h)
-	}
-	for _, r := range rows {
-		for i := 0; i < len(r) && i < len(widths); i++ {
-			if len(r[i]) > widths[i] {
-				widths[i] = len(r[i])
-			}
+// detectRenderContext returns the tui.Theme, terminal width, and whether w is a TTY.
+func detectRenderContext(w io.Writer) (tui.Theme, int, bool) {
+	if f, ok := w.(*os.File); ok {
+		th := tui.DetectTheme(f)
+		isTTY := tui.IsTTY(f)
+		cols, _ := tui.Size(f.Fd())
+		if cols <= 0 {
+			cols = 80
 		}
+		return th, cols, isTTY
 	}
+	cols := 120
+	if v, err := strconv.Atoi(os.Getenv("COLUMNS")); err == nil && v > 0 {
+		cols = v
+	}
+	return tui.PlainTheme(), cols, false
+}
 
-	// Header row.
-	var hdr strings.Builder
-	for i, h := range headers {
-		cell := h
-		if i < len(headers)-1 {
-			cell = padRight(h, widths[i]) + "  "
-		}
-		hdr.WriteString(st.Bold(cell))
+// renderTable renders a responsive tui.Table to w.
+func renderTable(w io.Writer, cols []tui.Column, rows [][]string) {
+	th, width, isTTY := detectRenderContext(w)
+	tbl := tui.Table{
+		Columns: cols,
+		Rows:    rows,
+		Theme:   th,
+		Plain:   !isTTY,
 	}
-	fmt.Fprintln(w, hdr.String())
-
-	// Data rows.
-	for _, r := range rows {
-		var line strings.Builder
-		for i := 0; i < len(headers); i++ {
-			val := ""
-			if i < len(r) {
-				val = r[i]
-			}
-			if i < len(headers)-1 {
-				line.WriteString(padRight(val, widths[i]))
-				line.WriteString("  ")
-			} else {
-				line.WriteString(val)
-			}
-		}
-		fmt.Fprintln(w, line.String())
+	if out := tbl.Render(width); out != "" {
+		fmt.Fprintln(w, out)
 	}
 }
 
-func padRight(s string, width int) string {
-	if len(s) >= width {
-		return s
+// styleState applies exploit.computer semantic status styling to a container state.
+func styleState(th tui.Theme, state string) string {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "running", "up":
+		return th.Ok(state)
+	case "paused":
+		return th.Warn(state)
+	case "stopped", "exited", "dead":
+		return th.Dim(state)
+	default:
+		return th.Muted(state)
 	}
-	return s + strings.Repeat(" ", width-len(s))
 }

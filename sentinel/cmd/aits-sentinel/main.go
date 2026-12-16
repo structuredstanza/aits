@@ -35,6 +35,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 
 	switch args[0] {
+	case "tui":
+		return runTUI(args[1:], stdout, stderr)
 	case "record":
 		return runRecord(args[1:], stderr)
 	case "verify":
@@ -46,28 +48,29 @@ func run(args []string, stdout, stderr io.Writer) int {
 	case "init-dir":
 		return runInitDir(args[1:], stdout, stderr)
 	case "version", "--version", "-v":
-		fmt.Fprintf(stdout, "aits-sentinel %s\n", Version)
+		fmt.Fprintf(stdout, "aits-trace (aits-sentinel) %s\n", Version)
 		return 0
 	case "help", "--help", "-h":
 		printUsage(stdout)
 		return 0
 	default:
-		fmt.Fprintf(stderr, "aits-sentinel: unknown subcommand %q\n", args[0])
+		fmt.Fprintf(stderr, "aits-trace: unknown subcommand %q\n", args[0])
 		printUsage(stderr)
 		return 1
 	}
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprintln(w, `Usage: aits-sentinel <command> [flags]
+	fmt.Fprintln(w, `Usage: aits-trace <command> [flags]
 
 Commands:
-  record    Record a single shell command event (sub-10ms hook entry point)
-  verify    Verify NDJSON schema and SHA-256 hash chain integrity
+  tui       Interactive inline live-tail & filter view
   query     Search and filter recorded audit events
+  verify    Verify NDJSON schema and SHA-256 hash chain integrity
+  record    Record a single shell command event (sub-10ms hook entry point)
   triggers  List or validate Trigger-Action YAML rule profiles (ls | validate)
   init-dir  Initialize a host-mirrored Sentinel directory with 0750 permissions
-  version   Print aits-sentinel version`)
+  version   Print aits-trace version`)
 }
 
 func runRecord(args []string, _ io.Writer) int {
@@ -93,6 +96,16 @@ func runRecord(args []string, _ io.Writer) int {
 	redactPatternsRaw := fs.String("redact-patterns", "", "comma-separated custom redaction substrings")
 	hashChain := fs.Bool("hash-chain", false, "enable SHA-256 hash chaining")
 	groupGID := fs.Int("group-gid", -1, "optional group GID for newly created log files")
+
+	defaultNoiseScore := 0
+	if rawScore := os.Getenv("AITS_OPSEC_NOISE_SCORE"); rawScore != "" {
+		if parsed, err := strconv.Atoi(rawScore); err == nil {
+			defaultNoiseScore = parsed
+		}
+	}
+	opsecDecisionID := fs.String("opsec-decision-id", os.Getenv("AITS_OPSEC_DECISION_ID"), "OPSEC decision ID for audit correlation")
+	opsecNoiseScore := fs.Int("opsec-noise-score", defaultNoiseScore, "OPSEC noise score for audit correlation")
+	opsecContextHash := fs.String("opsec-context-hash", os.Getenv("AITS_OPSEC_CONTEXT_HASH"), "OPSEC context hash for audit correlation")
 
 	if err := fs.Parse(args); err != nil {
 		// Never disrupt operator shells on hook invocation errors.
@@ -196,6 +209,9 @@ func runRecord(args []string, _ io.Writer) int {
 		ReferencedEnvVars: refEnv,
 		ExitCode:          *exitCode,
 		ArtifactID:        artifactID,
+		OpsecDecisionID:   *opsecDecisionID,
+		OpsecNoiseScore:   *opsecNoiseScore,
+		OpsecContextHash:  *opsecContextHash,
 	}
 
 	_ = event.Append(*logFile, ev, *hashChain, *groupGID)
@@ -223,12 +239,17 @@ func runVerify(args []string, stdout, stderr io.Writer) int {
 		enc := json.NewEncoder(stdout)
 		enc.SetIndent("", "  ")
 		_ = enc.Encode(res)
-	} else if res.Valid {
-		fmt.Fprintf(stdout, "PASS: %d events verified (%d hash-chained) in %s\n", res.TotalEvents, res.HashChained, *logFile)
 	} else {
-		fmt.Fprintf(stdout, "FAIL: %d events checked (%d hash-chained), %d error(s) in %s\n", res.TotalEvents, res.HashChained, len(res.Errors), *logFile)
-		for _, e := range res.Errors {
-			fmt.Fprintf(stderr, "  - %s\n", e)
+		theme := themeForWriter(stdout)
+		if res.Valid {
+			fmt.Fprintf(stdout, "%s  %d events verified (%d hash-chained)  %s\n",
+				theme.Badge("PASS", "pass"), res.TotalEvents, res.HashChained, *logFile)
+		} else {
+			fmt.Fprintf(stdout, "%s  %d events checked (%d hash-chained), %d error(s)  %s\n",
+				theme.Badge("FAIL", "fail"), res.TotalEvents, res.HashChained, len(res.Errors), *logFile)
+			for _, e := range res.Errors {
+				fmt.Fprintf(stderr, "  - %s\n", e)
+			}
 		}
 	}
 
@@ -270,6 +291,7 @@ func runQuery(args []string, stdout, stderr io.Writer) int {
 	fs.Var(&exitCodeFlag, "exit-code", "filter by exact exit code")
 	container := fs.String("container", "", "filter by container name")
 	artifactsOnly := fs.Bool("artifacts-only", false, "only return events with an artifact_id")
+	limit := fs.Int("limit", 0, "maximum number of most recent events to return (0 = all)")
 	asJSON := fs.Bool("json", false, "output matching events as JSON")
 
 	if err := fs.Parse(args); err != nil {
@@ -291,6 +313,9 @@ func runQuery(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stderr, "query error: %v\n", err)
 		return 1
 	}
+	if *limit > 0 && len(events) > *limit {
+		events = events[len(events)-*limit:]
+	}
 
 	if *asJSON {
 		if events == nil {
@@ -302,14 +327,13 @@ func runQuery(args []string, stdout, stderr io.Writer) int {
 		return 0
 	}
 
-	for _, ev := range events {
-		artTag := ""
-		if ev.ArtifactID != "" {
-			artTag = fmt.Sprintf(" [artifact=%s]", ev.ArtifactID)
-		}
-		fmt.Fprintf(stdout, "%s  exit=%d  %s  %s%s\n",
-			ev.TimestampStart, ev.ExitCode, ev.ContainerName, ev.RawCommand, artTag)
+	if len(events) == 0 {
+		return 0
 	}
+
+	cols, _ := terminalSize(stdout)
+	theme := themeForWriter(stdout)
+	fmt.Fprintln(stdout, renderQueryTable(events, cols, theme))
 	return 0
 }
 

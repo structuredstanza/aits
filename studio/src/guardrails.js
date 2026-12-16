@@ -348,10 +348,133 @@ function isIpInCidr(ip, cidr) {
   return (ipv4ToUint32(ip) & mask) === (ipv4ToUint32(net) & mask);
 }
 
+/**
+ * Evaluates a command against local guardrails and, when configured & enabled, the AITS OPSEC Oracle over UDS.
+ * Fail-closed: unreachable Oracle -> DENY; ASK -> strict block with decision_id; DENY -> block with reason/alternatives.
+ * @param {object} params
+ * @param {string} params.command
+ * @param {string} [params.mode]
+ * @param {ScopeDefinition} [params.scope]
+ * @param {string} [params.container]
+ * @param {string} [params.tool]
+ * @param {string[]} [params.targetHosts]
+ * @param {any} [params.opsecClient]
+ * @param {boolean} [params.oracleEnabled]
+ * @returns {Promise<EvaluationResult & { oracleBlocked?: boolean, oracleVerdict?: string, decisionId?: string, saferAlternatives?: string[], noiseScore?: number, posture?: string, coverageStatus?: string }>}
+ */
+async function evaluateCommandWithOracle({
+  command,
+  mode = MODES.ASK,
+  scope = {},
+  container = '',
+  tool = '',
+  targetHosts,
+  opsecClient,
+  oracleEnabled = true
+}) {
+  const base = evaluateCommand({ command, mode, scope });
+  if (base.blockedBySafetyFloor || !String(command || '').trim()) {
+    return base;
+  }
+
+  const shouldUseOracle = Boolean(
+    oracleEnabled !== false &&
+    opsecClient &&
+    typeof opsecClient.isConfigured === 'function' &&
+    opsecClient.isConfigured()
+  );
+  if (!shouldUseOracle) {
+    return base;
+  }
+
+  let oracleRes;
+  try {
+    oracleRes = await opsecClient.evaluate({
+      caller: 'aits-studio',
+      container: container || '',
+      command: String(command).trim(),
+      tool: tool || '',
+      target_hosts: Array.isArray(targetHosts) ? targetHosts : extractTargets(String(command)),
+      mode
+    });
+  } catch (err) {
+    return {
+      allowed: false,
+      requiresApproval: false,
+      blockedBySafetyFloor: false,
+      outOfScope: base.outOfScope,
+      oracleBlocked: true,
+      oracleVerdict: 'DENY',
+      decisionId: `dec-failclosed-${Date.now()}`,
+      saferAlternatives: [],
+      reason: `OPSEC Oracle fail-closed: ${err && err.message ? err.message : String(err)}`
+    };
+  }
+
+  const verdict = String((oracleRes && oracleRes.verdict) || 'DENY').toUpperCase();
+  const decisionId = (oracleRes && oracleRes.decision_id) || '';
+  const saferAlternatives = Array.isArray(oracleRes && oracleRes.safer_alternatives)
+    ? oracleRes.safer_alternatives
+    : [];
+  const noiseScore = typeof (oracleRes && oracleRes.noise_score) === 'number' ? oracleRes.noise_score : undefined;
+  const posture = (oracleRes && oracleRes.posture) || undefined;
+  const coverageStatus = (oracleRes && oracleRes.coverage_status) || undefined;
+
+  if (verdict === 'ALLOW') {
+    return Object.assign({}, base, {
+      oracleBlocked: false,
+      oracleVerdict: 'ALLOW',
+      decisionId,
+      saferAlternatives,
+      noiseScore,
+      posture,
+      coverageStatus
+    });
+  }
+
+  if (verdict === 'ASK') {
+    const baseReason = (oracleRes && oracleRes.reason) || 'OPSEC Oracle requires explicit elevation (ASK verdict).';
+    const altSuffix = saferAlternatives.length > 0 ? ` Safer alternatives: ${saferAlternatives.join('; ')}` : '';
+    return {
+      allowed: false,
+      requiresApproval: false,
+      blockedBySafetyFloor: false,
+      outOfScope: base.outOfScope,
+      oracleBlocked: true,
+      oracleVerdict: 'ASK',
+      decisionId,
+      saferAlternatives,
+      noiseScore,
+      posture,
+      coverageStatus,
+      reason: `OPSEC Oracle ASK block (decision_id: ${decisionId || 'unknown'}): ${baseReason}${altSuffix}`
+    };
+  }
+
+  // DENY or any unrecognized verdict fails closed
+  const denyReason = (oracleRes && oracleRes.reason) || 'Blocked by OPSEC Oracle policy.';
+  const altSuffix = saferAlternatives.length > 0 ? ` Safer alternatives: ${saferAlternatives.join('; ')}` : '';
+  return {
+    allowed: false,
+    requiresApproval: false,
+    blockedBySafetyFloor: false,
+    outOfScope: base.outOfScope,
+    oracleBlocked: true,
+    oracleVerdict: 'DENY',
+    decisionId,
+    saferAlternatives,
+    noiseScore,
+    posture,
+    coverageStatus,
+    reason: `OPSEC Oracle DENY${decisionId ? ` (${decisionId})` : ''}: ${denyReason}${altSuffix}`
+  };
+}
+
 module.exports = {
   MODES,
   HARD_SAFETY_FLOOR,
   evaluateCommand,
+  evaluateCommandWithOracle,
   checkCommandScope,
   extractTargets
 };

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aits/tui"
 	"github.com/aits/workstation/internal/history"
 )
 
@@ -16,9 +17,9 @@ func TestCLIWorkflow(t *testing.T) {
 		history.EnvHistoryFile: storePath,
 	}
 	getenv := func(k string) string { return env[k] }
-	noSelect := func(string, []selectorItem) (int, error) {
+	noSelect := func(tui.PickerConfig) (tui.PickerItem, error) {
 		t.Fatal("selector should not have been called")
-		return -1, nil
+		return tui.PickerItem{}, nil
 	}
 
 	execCLI := func(args ...string) (int, string, string) {
@@ -88,11 +89,11 @@ func TestCLIWorkflow(t *testing.T) {
 
 	// 8. set creds via interactive selector (no ID)
 	var selOut, selErr bytes.Buffer
-	code = run([]string{"set", "creds"}, &selOut, &selErr, getenv, func(title string, items []selectorItem) (int, error) {
-		if len(items) != 1 || items[0].ID != "c1" {
-			t.Fatalf("unexpected selector items: %+v", items)
+	code = run([]string{"set", "creds"}, &selOut, &selErr, getenv, func(cfg tui.PickerConfig) (tui.PickerItem, error) {
+		if len(cfg.Items) != 1 || cfg.Items[0].ID != "c1" {
+			t.Fatalf("unexpected selector items: %+v", cfg.Items)
 		}
-		return 0, nil
+		return cfg.Items[0], nil
 	})
 	if code != 0 || !strings.HasPrefix(selOut.String(), "export USER='administrator'\n") {
 		t.Fatalf("interactive set creds failed: code=%d out=%q err=%q", code, selOut.String(), selErr.String())
@@ -101,8 +102,8 @@ func TestCLIWorkflow(t *testing.T) {
 	// 9. set creds canceled
 	selOut.Reset()
 	selErr.Reset()
-	code = run([]string{"set", "creds"}, &selOut, &selErr, getenv, func(string, []selectorItem) (int, error) {
-		return -1, ErrSelectionCanceled
+	code = run([]string{"set", "creds"}, &selOut, &selErr, getenv, func(tui.PickerConfig) (tui.PickerItem, error) {
+		return tui.PickerItem{}, ErrSelectionCanceled
 	})
 	if code != 130 || selOut.Len() != 0 {
 		t.Fatalf("expected cancel exit 130 and empty stdout, got code=%d out=%q", code, selOut.String())
@@ -149,37 +150,66 @@ func TestCLIWorkflow(t *testing.T) {
 	}
 }
 
-func TestSelectors(t *testing.T) {
-	items := []selectorItem{
-		{ID: "h1", Label: "h1 10.10.10.10 dc01 [dc]", Search: "h1 10.10.10.10 dc01 dc"},
-		{ID: "h2", Label: "h2 10.10.10.20 web01 [web]", Search: "h2 10.10.10.20 web01 web"},
+func TestPickerAndActiveIndicators(t *testing.T) {
+	creds := []history.Credential{
+		{ID: "c1", Username: "svc_sql", Password: "SqlSecret!1", Domain: "CORP", Service: "mssql", Notes: "roastable"},
+		{ID: "c2", Username: "svc_web", NTHash: "31d6cfe0d16ae931b73c59d7e0c089c0", Domain: "CORP", Service: "http"},
+	}
+	cfg := buildCredPickerConfig(creds)
+	if !cfg.AllowReveal || len(cfg.Items) != 2 {
+		t.Fatalf("unexpected cred picker config: %+v", cfg)
+	}
+	if strings.Contains(cfg.Items[0].MaskedPreview, "SqlSecret!1") {
+		t.Fatalf("masked preview leaked password: %q", cfg.Items[0].MaskedPreview)
+	}
+	if !strings.Contains(cfg.Items[0].Preview, "SqlSecret!1") {
+		t.Fatalf("revealed preview missing password: %q", cfg.Items[0].Preview)
 	}
 
-	// Line selector picks item 2.
+	// Test live reveal toggle ('v') + filter ('web') + Enter via tui.Picker.RunWithIO.
 	var out bytes.Buffer
-	idx, err := runLineSelector(strings.NewReader("2\n"), &out, "Select Host", items)
-	if err != nil || idx != 1 {
-		t.Fatalf("runLineSelector got idx=%d err=%v", idx, err)
+	chosen, err := tui.NewPicker(cfg).RunWithIO(strings.NewReader("vweb\r"), &out, 100, 24)
+	if err != nil || chosen.ID != "c2" {
+		t.Fatalf("picker filter+enter got id=%q err=%v", chosen.ID, err)
+	}
+	if strings.Contains(out.String(), "\x1b[?1049h") {
+		t.Fatalf("picker must not use alt-buffer")
+	}
+	if !strings.Contains(out.String(), "SqlSecret!1") {
+		t.Fatalf("expected [v] reveal to show password in preview before filtering")
 	}
 
-	// Raw selector: type "web" then Enter -> selects item index 1.
+	// Cancel via Ctrl-C.
 	out.Reset()
-	idx, err = runRawSelector(strings.NewReader("web\r"), &out, "Select Host", items)
-	if err != nil || idx != 1 {
-		t.Fatalf("runRawSelector filter got idx=%d err=%v", idx, err)
-	}
-
-	// Raw selector: Down arrow then Enter -> selects item index 1.
-	out.Reset()
-	idx, err = runRawSelector(strings.NewReader("\x1b[B\r"), &out, "Select Host", items)
-	if err != nil || idx != 1 {
-		t.Fatalf("runRawSelector arrow got idx=%d err=%v", idx, err)
-	}
-
-	// Raw selector: Ctrl-C cancels.
-	out.Reset()
-	_, err = runRawSelector(strings.NewReader("\x03"), &out, "Select Host", items)
+	_, err = tui.NewPicker(cfg).RunWithIO(strings.NewReader("\x03"), &out, 80, 24)
 	if err != ErrSelectionCanceled {
 		t.Fatalf("expected ErrSelectionCanceled, got %v", err)
+	}
+
+	// Host picker.
+	hosts := []history.Host{
+		{ID: "h1", IP: "10.10.10.10", Hostname: "dc01.corp.local", Role: "dc"},
+		{ID: "h2", IP: "10.10.10.20", Hostname: "web01.corp.local", Role: "web"},
+	}
+	hcfg := buildHostPickerConfig(hosts)
+	out.Reset()
+	chosenHost, err := tui.NewPicker(hcfg).RunWithIO(strings.NewReader("\x1b[B\r"), &out, 80, 24)
+	if err != nil || chosenHost.ID != "h2" {
+		t.Fatalf("host picker arrow+enter got id=%q err=%v", chosenHost.ID, err)
+	}
+
+	// Active indicator '*' and responsive column dropping in ls creds / ls hosts.
+	var tblOut bytes.Buffer
+	t.Setenv("COLUMNS", "120")
+	renderCredsTable(&tblOut, creds, false, "c2")
+	if !strings.Contains(tblOut.String(), "*   c2") && !strings.Contains(tblOut.String(), "*  c2") {
+		t.Errorf("expected '*' active indicator for c2:\n%s", tblOut.String())
+	}
+
+	tblOut.Reset()
+	t.Setenv("COLUMNS", "45")
+	renderCredsTable(&tblOut, creds, false, "c1")
+	if strings.Contains(tblOut.String(), "NOTES") {
+		t.Errorf("expected P2 NOTES column to drop at 45 cols:\n%s", tblOut.String())
 	}
 }

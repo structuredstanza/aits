@@ -224,6 +224,44 @@ textarea:focus-visible {
   color: var(--text-secondary);
 }
 
+.oracle-meter {
+  gap: 6px;
+}
+
+.oracle-noise-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.oracle-noise-bar {
+  width: 64px;
+  height: 8px;
+  appearance: none;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+}
+
+.oracle-noise-bar::-webkit-progress-bar {
+  background: var(--bg-surface);
+}
+
+.oracle-noise-bar::-webkit-progress-value {
+  background: var(--accent);
+}
+
+.oracle-badge-on {
+  color: var(--local-fg);
+  background: var(--local-bg);
+  border-color: var(--local-border);
+}
+
+.oracle-badge-off {
+  color: var(--text-muted);
+  background: var(--bg-surface);
+  border-color: var(--border-hairline);
+}
+
 /* Main Workspace Body */
 .workspace-body {
   display: flex;

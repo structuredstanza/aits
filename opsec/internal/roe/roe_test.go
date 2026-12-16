@@ -181,3 +181,56 @@ require_vpn: false
 		t.Fatal("expected 192.168.50.1 excluded")
 	}
 }
+
+func TestParse_JudgeConfig(t *testing.T) {
+	nested := `
+engagement_name: judge-nested
+posture: stealth
+in_scope: [10.0.0.0/24]
+judge:
+  judge_enabled: true
+  judge_required: false
+  judge_socket: /tmp/custom-judge.sock
+  judge_timeout_ms: 450
+  judge_tau_low: 0.35
+  judge_tau_high: 0.65
+`
+	r, err := Parse([]byte(nested))
+	if err != nil {
+		t.Fatalf("Parse nested judge config failed: %v", err)
+	}
+	if r.Judge == nil || !r.Judge.Enabled || r.Judge.Required || r.Judge.Socket != "/tmp/custom-judge.sock" || r.Judge.TimeoutMS != 450 || r.Judge.TauLow != 0.35 || r.Judge.TauHigh != 0.65 {
+		t.Fatalf("unexpected nested judge config: %+v", r.Judge)
+	}
+
+	topLevel := `
+engagement_name: judge-top
+posture: standard
+in_scope: [10.0.0.0/24]
+judge_enabled: true
+judge_required: true
+judge_socket: /tmp/top-judge.sock
+judge_timeout_ms: 500
+judge_tau_low: 0.3587
+judge_tau_high: 0.6461
+`
+	r2, err := Parse([]byte(topLevel))
+	if err != nil {
+		t.Fatalf("Parse top-level judge config failed: %v", err)
+	}
+	if r2.Judge == nil || !r2.Judge.Enabled || !r2.Judge.Required || r2.Judge.Socket != "/tmp/top-judge.sock" {
+		t.Fatalf("unexpected top-level judge config: %+v", r2.Judge)
+	}
+
+	// Invalid tau_high <= tau_low
+	bad := `
+engagement_name: judge-bad
+posture: stealth
+in_scope: [10.0.0.0/24]
+judge_tau_low: 0.70
+judge_tau_high: 0.50
+`
+	if _, err := Parse([]byte(bad)); err == nil {
+		t.Fatal("expected validation error when judge_tau_high <= judge_tau_low")
+	}
+}

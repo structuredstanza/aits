@@ -1,0 +1,372 @@
+package tui
+
+import (
+	"bytes"
+	"errors"
+	"io"
+	"os"
+	"strings"
+	"testing"
+)
+
+func TestStripANSIAndVisibleWidth(t *testing.T) {
+	th := NewTheme(true, true)
+	styled := th.Accent("ad-corp") + " " + th.Ok("✓") + " " + th.Warn("❯")
+	if got := StripANSI(styled); got != "ad-corp ✓ ❯" {
+		t.Fatalf("StripANSI mismatch: got %q", got)
+	}
+	if got := VisibleWidth(styled); got != 11 {
+		t.Fatalf("VisibleWidth mismatch: got %d, want 11", got)
+	}
+}
+
+func TestTruncateANSIAndUTF8(t *testing.T) {
+	th := NewTheme(true, true)
+	s := th.Accent("héllo-wörld")
+	tr := Truncate(s, 6)
+
+	if VisibleWidth(tr) != 6 {
+		t.Fatalf("expected VisibleWidth=6, got %d (%q)", VisibleWidth(tr), tr)
+	}
+	if StripANSI(tr) != "héllo…" {
+		t.Fatalf("expected stripped %q, got %q", "héllo…", StripANSI(tr))
+	}
+	if !strings.HasSuffix(tr, "\x1b[0m") {
+		t.Fatalf("expected ANSI reset suffix in %q", tr)
+	}
+
+	if got := Truncate("abc", 1); got != "…" {
+		t.Fatalf("Truncate(1) = %q, want …", got)
+	}
+	if got := Truncate("abc", 0); got != "" {
+		t.Fatalf("Truncate(0) = %q, want empty", got)
+	}
+}
+
+func TestColorEnvFallbacks(t *testing.T) {
+	t.Setenv("NO_COLOR", "1")
+	t.Setenv("TERM", "xterm-256color")
+	if ColorEnabled(os.Stdout) {
+		t.Fatal("expected ColorEnabled=false when NO_COLOR is set")
+	}
+
+	t.Setenv("NO_COLOR", "")
+	t.Setenv("TERM", "dumb")
+	if ColorEnabled(os.Stdout) {
+		t.Fatal("expected ColorEnabled=false when TERM=dumb")
+	}
+
+	// Non-TTY regular file must return false for IsTTY and ColorEnabled.
+	f, err := os.CreateTemp(t.TempDir(), "nontty")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	t.Setenv("TERM", "xterm-256color")
+	if IsTTY(f) {
+		t.Fatal("expected IsTTY=false for regular file")
+	}
+	if ColorEnabled(f) {
+		t.Fatal("expected ColorEnabled=false for non-TTY file")
+	}
+
+	t.Setenv("COLORTERM", "truecolor")
+	if !TrueColorEnabled() {
+		t.Fatal("expected TrueColorEnabled=true for COLORTERM=truecolor")
+	}
+	t.Setenv("COLORTERM", "24bit")
+	if !TrueColorEnabled() {
+		t.Fatal("expected TrueColorEnabled=true for COLORTERM=24bit")
+	}
+	t.Setenv("COLORTERM", "")
+	if TrueColorEnabled() {
+		t.Fatal("expected TrueColorEnabled=false when COLORTERM is empty")
+	}
+}
+
+func TestPaletteModes(t *testing.T) {
+	plain := PlainTheme()
+	if plain.Badge("ASK", "warn") != "ASK" {
+		t.Fatalf("plain badge should not emit ANSI: %q", plain.Badge("ASK", "warn"))
+	}
+	if got := Rule(10, plain); got != "----------" {
+		t.Fatalf("plain Rule(10) = %q", got)
+	}
+
+	tc := NewTheme(true, true)
+	if !strings.Contains(tc.Accent("x"), "\x1b[38;2;169;184;198m") {
+		t.Fatalf("expected TrueColor SGR for accent, got %q", tc.Accent("x"))
+	}
+	if !strings.Contains(tc.Surface("x"), "\x1b[48;2;16;16;16;") {
+		t.Fatalf("expected TrueColor SGR for surface, got %q", tc.Surface("x"))
+	}
+
+	c256 := NewTheme(true, false)
+	if !strings.Contains(c256.Ok("x"), "\x1b[38;5;151m") {
+		t.Fatalf("expected 256-color SGR for ok, got %q", c256.Ok("x"))
+	}
+}
+
+func TestTableResponsiveWidths(t *testing.T) {
+	tbl := Table{
+		Theme: NewTheme(true, true),
+		Columns: []Column{
+			{Header: "NAME", Priority: P0, MinWidth: 8, MaxWidth: 16},
+			{Header: "STATE", Priority: P0, MinWidth: 7, MaxWidth: 10},
+			{Header: "IMAGE", Priority: P1, MinWidth: 12, MaxWidth: 24},
+			{Header: "PROFILE", Priority: P2, MinWidth: 10, MaxWidth: 16},
+			{Header: "FEATURES", Priority: P1, MinWidth: 10, MaxWidth: 22},
+			{Header: "COUNT", Priority: P2, MinWidth: 5, MaxWidth: 6, RightAlign: true},
+		},
+		Rows: [][]string{
+			{"ad-corp", "running", "aits/ad:latest", "local/ad-lab", "vpn:corp.ovpn,log", "142"},
+			{"web-bounty", "running", "aits/web:latest", "local/web-std", "gui:wayland,log", "9"},
+			{"osint-recon", "stopped", "aits/osint:latest", "local/osint", "-", "0"},
+		},
+	}
+
+	for _, width := range []int{120, 80, 60} {
+		lines := tbl.RenderLines(width)
+		if len(lines) != 5 {
+			t.Fatalf("width=%d: expected 5 lines (header + rule + 3 rows), got %d", width, len(lines))
+		}
+		for i, line := range lines {
+			if vw := VisibleWidth(line); vw > width {
+				t.Fatalf("width=%d line %d exceeds width: VisibleWidth=%d line=%q", width, i, vw, StripANSI(line))
+			}
+		}
+	}
+
+	// At 60 cols, rightmost P2 column (COUNT) is dropped so remaining columns fit.
+	header60 := StripANSI(tbl.RenderLines(60)[0])
+	if strings.Contains(header60, "COUNT") {
+		t.Fatalf("expected P2 column COUNT dropped at 60 cols, got header %q", header60)
+	}
+	if !strings.Contains(header60, "NAME") || !strings.Contains(header60, "STATE") {
+		t.Fatalf("expected P0 columns preserved at 60 cols, got header %q", header60)
+	}
+
+	// At 45 cols, all P2 columns (PROFILE, COUNT) are dropped.
+	header45 := StripANSI(tbl.RenderLines(45)[0])
+	if strings.Contains(header45, "PROFILE") || strings.Contains(header45, "COUNT") {
+		t.Fatalf("expected all P2 columns dropped at 45 cols, got header %q", header45)
+	}
+
+	// Plain mode omits decorative rule.
+	plainTbl := tbl
+	plainTbl.Theme = PlainTheme()
+	plainLines := plainTbl.RenderLines(80)
+	if len(plainLines) != 4 {
+		t.Fatalf("plain table: expected 4 lines (no rule), got %d", len(plainLines))
+	}
+	for _, line := range plainLines {
+		if strings.Contains(line, "─") || strings.Contains(line, "\x1b[") {
+			t.Fatalf("plain table emitted decoration/ANSI: %q", line)
+		}
+	}
+}
+
+func TestNoiseMeterAndKVLine(t *testing.T) {
+	plain := PlainTheme()
+	gotPlain := NoiseMeter(82, 75, 10, plain)
+	if gotPlain != "[########--] 82/75" {
+		t.Fatalf("plain NoiseMeter = %q, want [########--] 82/75", gotPlain)
+	}
+
+	tc := NewTheme(true, true)
+	gotErr := NoiseMeter(82, 75, 10, tc)
+	if StripANSI(gotErr) != "[████████░░] 82/75" {
+		t.Fatalf("color NoiseMeter stripped = %q", StripANSI(gotErr))
+	}
+	if !strings.Contains(gotErr, "212;138;138") {
+		t.Fatalf("expected err color for 82/75, got %q", gotErr)
+	}
+
+	gotOk := NoiseMeter(20, 75, 10, tc)
+	if !strings.Contains(gotOk, "158;197;168") {
+		t.Fatalf("expected ok color for 20/75, got %q", gotOk)
+	}
+
+	gotWarn := NoiseMeter(50, 75, 10, tc)
+	if !strings.Contains(gotWarn, "212;185;130") {
+		t.Fatalf("expected warn color for 50/75, got %q", gotWarn)
+	}
+
+	kv := KVLine("reason", "Noise score 82 exceeds standard threshold (75)", 10, 30, tc)
+	if VisibleWidth(kv) > 30 {
+		t.Fatalf("KVLine exceeded maxWidth=30: %d (%q)", VisibleWidth(kv), StripANSI(kv))
+	}
+}
+
+func TestReadKeyCSIAndUTF8(t *testing.T) {
+	input := strings.Join([]string{
+		"\x1b[A",    // Up
+		"\x1b[B",    // Down
+		"\x1b[C",    // Right
+		"\x1b[D",    // Left
+		"\x1b[3~",   // Delete (must NOT leak [3~)
+		"\x1b[99~",  // Unknown CSI (must NOT leak [99~)
+		"\x1bOA",    // SS3 Up
+		"\x7f",      // Backspace
+		"\x03",      // CtrlC
+		"\x0e",      // CtrlN
+		"\x10",      // CtrlP
+		"\x15",      // CtrlU
+		"\r",        // Enter
+		"ü",         // 2-byte UTF-8
+		"❯",         // 3-byte UTF-8
+		"\x1b",      // Bare Esc at EOF
+	}, "")
+
+	r := strings.NewReader(input)
+	want := []Key{
+		{Kind: KeyUp},
+		{Kind: KeyDown},
+		{Kind: KeyRight},
+		{Kind: KeyLeft},
+		{Kind: KeyDelete},
+		{Kind: KeyNone},
+		{Kind: KeyUp},
+		{Kind: KeyBackspace},
+		{Kind: KeyCtrlC},
+		{Kind: KeyCtrlN},
+		{Kind: KeyCtrlP},
+		{Kind: KeyCtrlU},
+		{Kind: KeyEnter},
+		{Kind: KeyRune, Rune: 'ü'},
+		{Kind: KeyRune, Rune: '❯'},
+		{Kind: KeyEsc},
+	}
+
+	for i, w := range want {
+		k, err := ReadKey(r)
+		if err != nil {
+			t.Fatalf("step %d (%s): unexpected error: %v", i, w, err)
+		}
+		if k != w {
+			t.Fatalf("step %d: got %s, want %s", i, k, w)
+		}
+	}
+	if _, err := ReadKey(r); !errors.Is(err, io.EOF) {
+		t.Fatalf("expected EOF at end, got %v", err)
+	}
+}
+
+func TestPickerRunWithIO(t *testing.T) {
+	items := []PickerItem{
+		{
+			ID:            "c01",
+			Columns:       []string{"c01", "adm_jdoe", "@CORP", "nt:8846f7ea"},
+			Preview:       "export USER='adm_jdoe' NT_HASH='8846f7ea'",
+			MaskedPreview: "export USER='adm_jdoe' NT_HASH='********'",
+			SearchText:    "c01 adm_jdoe corp",
+		},
+		{
+			ID:            "c03",
+			Columns:       []string{"c03", "svc_sql", "@CORP", "pass: ********"},
+			Preview:       "export USER='svc_sql' PASSWORD='S3cr3t!'",
+			MaskedPreview: "export USER='svc_sql' PASSWORD='********'",
+			SearchText:    "c03 svc_sql corp ümlaut",
+		},
+		{
+			ID:            "c07",
+			Columns:       []string{"c07", "svc_backup", "@CORP", "pass: ********"},
+			Preview:       "export USER='svc_backup' PASSWORD='Backup!'",
+			MaskedPreview: "export USER='svc_backup' PASSWORD='********'",
+			SearchText:    "c07 svc_backup corp",
+		},
+	}
+
+	t.Run("filter UTF-8 backspace nav reveal enter", func(t *testing.T) {
+		// Type "cü" -> Backspace (removes 'ü' cleanly) -> "orp" => filter="corp" (matches all 3).
+		// Then Down -> c03, Down -> c07, Up -> c03, 'v' -> reveals S3cr3t!, Enter -> selects c03.
+		seq := "cü\x7forp" + "\x1b[B\x1b[B\x1b[A" + "v" + "\r"
+
+		var out bytes.Buffer
+		p := NewPicker(PickerConfig{
+			Title:       "aih set creds",
+			Items:       items,
+			AllowReveal: true,
+			Theme:       NewTheme(true, true),
+		})
+
+		chosen, err := p.RunWithIO(strings.NewReader(seq), &out, 72, 20)
+		if err != nil {
+			t.Fatalf("RunWithIO error: %v", err)
+		}
+		if chosen.ID != "c03" {
+			t.Fatalf("chosen ID = %q, want c03", chosen.ID)
+		}
+
+		rendered := out.String()
+		if strings.Contains(rendered, "\x1b[?1049h") {
+			t.Fatal("picker must NOT use alt-buffer \\x1b[?1049h")
+		}
+		if !strings.Contains(rendered, "PASSWORD='********'") {
+			t.Fatal("expected masked preview initially")
+		}
+		if !strings.Contains(rendered, "PASSWORD='S3cr3t!'") {
+			t.Fatal("expected revealed preview after pressing v")
+		}
+		if !strings.Contains(rendered, "\x1b[J") {
+			t.Fatal("expected inline clear sequence \\x1b[J")
+		}
+		// Verify no rendered line exceeds 72 visible columns.
+		for i, line := range strings.Split(rendered, "\r\n") {
+			if vw := VisibleWidth(line); vw > 72 {
+				t.Fatalf("line %d exceeds width 72: %d (%q)", i, vw, StripANSI(line))
+			}
+		}
+	})
+
+	t.Run("esc cancel", func(t *testing.T) {
+		var out bytes.Buffer
+		p := NewPicker(PickerConfig{
+			Title: "aih set creds",
+			Items: items,
+			Theme: PlainTheme(),
+		})
+		_, err := p.RunWithIO(strings.NewReader("\x1b"), &out, 80, 24)
+		if !errors.Is(err, ErrCanceled) {
+			t.Fatalf("expected ErrCanceled, got %v", err)
+		}
+	})
+}
+
+func TestInlineRegion(t *testing.T) {
+	var ttyOut bytes.Buffer
+	reg := NewInlineRegion(&ttyOut, NewTheme(true, true), true)
+	reg.Render([]string{
+		"aits ui  [1s refresh]",
+		Rule(40, reg.Theme),
+		"ad-corp  running  very-long-line-that-should-be-clamped-to-40-columns",
+	}, 40)
+
+	if strings.Contains(ttyOut.String(), "\x1b[?1049h") {
+		t.Fatal("InlineRegion must NOT emit alt-buffer escape")
+	}
+	for i, line := range strings.Split(strings.TrimSuffix(ttyOut.String(), "\r\n"), "\r\n") {
+		if vw := VisibleWidth(line); vw > 40 {
+			t.Fatalf("tty line %d exceeded 40 cols: %d", i, vw)
+		}
+	}
+
+	reg.Render([]string{"updated"}, 40)
+	if !strings.Contains(ttyOut.String(), "\r\x1b[3A\x1b[J") {
+		t.Fatalf("expected in-place redraw \\r\\x1b[3A\\x1b[J, got %q", ttyOut.String())
+	}
+
+	reg.Clear()
+	if !strings.HasSuffix(ttyOut.String(), "\r\x1b[1A\x1b[J") {
+		t.Fatalf("expected Clear() to emit \\r\\x1b[1A\\x1b[J, got %q", ttyOut.String())
+	}
+
+	// Non-TTY fallback must not emit cursor-up escapes.
+	var pipeOut bytes.Buffer
+	pipeReg := NewInlineRegion(&pipeOut, PlainTheme(), false)
+	pipeReg.Render([]string{"line1", "line2"}, 20)
+	pipeReg.Clear()
+	if strings.Contains(pipeOut.String(), "\x1b[") {
+		t.Fatalf("non-TTY InlineRegion emitted ANSI escape: %q", pipeOut.String())
+	}
+}

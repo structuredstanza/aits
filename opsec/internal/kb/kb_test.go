@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestDefaultIndex_AnalyzeCommand(t *testing.T) {
@@ -267,7 +268,7 @@ safer_alternatives:
 		t.Fatal("expected compiled rules to be enriched with MITRE ATT&CK T1046 metadata")
 	}
 
-	// Verify compiled bundle round-trips cleanly through LoadDir.
+	// Verify compiled bundle round-trips cleanly through LoadDir and LoadIndex.
 	idx, err := LoadDir(outDir)
 	if err != nil {
 		t.Fatalf("LoadDir(outDir) failed: %v", err)
@@ -275,5 +276,312 @@ safer_alternatives:
 	hits := idx.AnalyzeCommand("mytool --audit target")
 	if len(hits) == 0 || hits[0].ID != "custom-tool-rule" {
 		t.Fatalf("expected custom-tool-rule match after loading compiled bundle, got %+v", hits)
+	}
+
+	idxFile, err := LoadIndex(outPath)
+	if err != nil {
+		t.Fatalf("LoadIndex(outPath) failed: %v", err)
+	}
+	hits2, status := idxFile.AnalyzeCommandWithCoverage("mytool --audit target")
+	if status != "matched" || len(hits2) == 0 {
+		t.Fatalf("expected matched status, got %q (%d hits)", status, len(hits2))
+	}
+}
+
+func TestAnalyzeCommandWithCoverage(t *testing.T) {
+	idx := DefaultIndex()
+
+	matches, status := idx.AnalyzeCommandWithCoverage("nmap -sS -T2 10.10.20.14")
+	if status != "matched" || len(matches) == 0 {
+		t.Fatalf("expected matched status, got %q (%d matches)", status, len(matches))
+	}
+	if matches[0].CoverageStatus != "matched" {
+		t.Fatalf("expected Match.CoverageStatus = matched, got %q", matches[0].CoverageStatus)
+	}
+
+	unmatched, uStatus := idx.AnalyzeCommandWithCoverage("echo hello-world-benign-test-12345")
+	if uStatus != "unmatched_unknown_risk" || len(unmatched) != 0 {
+		t.Fatalf("expected unmatched_unknown_risk with 0 matches, got %q (%d matches)", uStatus, len(unmatched))
+	}
+}
+
+func TestParsers_SigmaElasticAtomicAndTradecraft(t *testing.T) {
+	srcDir := t.TempDir()
+	outPath := filepath.Join(t.TempDir(), "bundle.json")
+
+	// 1. SigmaHQ YAML with block scalar, |re, list-of-maps, and network telemetry
+	sigmaYAML := `title: Whoami Output Redirection
+id: sigma-whoami-redir
+description: |
+  Detects whoami execution with output redirection.
+  Multiline block scalar test.
+logsource:
+  product: windows
+  category: process_creation
+detection:
+  selection_img:
+    - Image|endswith: '\whoami.exe'
+    - OriginalFileName: 'whoami.exe'
+  selection_cli:
+    CommandLine|re: 'whoami\s+/fo\s+csv'
+  filter_main:
+    Image: 'C:\Program Files\Benign\app.exe'
+  condition: selection_img and selection_cli and not filter_main
+level: high
+tags:
+  - attack.discovery
+  - attack.t1033
+`
+	if err := os.WriteFile(filepath.Join(srcDir, "sigma_whoami.yml"), []byte(sigmaYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Elastic Detection Rule TOML
+	elasticTOML := `[metadata]
+maturity = "production"
+
+[rule]
+name = "Linux Clipboard Activity Detected"
+rule_id = "884e87cc-c67b-4c90-a4ed-e1e24a940c82"
+severity = "low"
+risk_score = 21
+index = ["logs-auditd_manager.auditd-*"]
+tags = ["OS: Linux", "Domain: Endpoint"]
+query = '''
+event.category:process and host.os.type:"linux" and
+process.name:("xclip" or "xsel")
+'''
+description = """
+Monitors clipboard utilities on Linux.
+"""
+
+[[rule.threat]]
+framework = "MITRE ATT&CK"
+
+[[rule.threat.technique]]
+id = "T1115"
+name = "Clipboard Data"
+`
+	if err := os.WriteFile(filepath.Join(srcDir, "elastic_clipboard.toml"), []byte(elasticTOML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Atomic Red Team YAML
+	atomicDir := filepath.Join(srcDir, "atomics", "T1003.001")
+	if err := os.MkdirAll(atomicDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	atomicYAML := `attack_technique: T1003.001
+display_name: "OS Credential Dumping: LSASS Memory"
+atomic_tests:
+- name: Dump LSASS using ProcDump
+  auto_generated_guid: 0be2230c-9ab3-4ac2-8826-3199b9a0ebf8
+  supported_platforms:
+  - windows
+  input_arguments:
+    output_file:
+      default: C:\Windows\Temp\lsass_dump.dmp
+    procdump_exe:
+      default: procdump.exe
+  executor:
+    command: |
+      #{procdump_exe} -accepteula -ma lsass.exe #{output_file}
+`
+	if err := os.WriteFile(filepath.Join(atomicDir, "T1003.001.yaml"), []byte(atomicYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 4. LOLBAS YAML
+	lolbasDir := filepath.Join(srcDir, "LOLBAS", "yml", "OSBinaries")
+	if err := os.MkdirAll(lolbasDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	lolbasYAML := `---
+Name: AddinUtil.exe
+Description: .NET Tool used for updating cache files.
+Commands:
+  - Command: C:\Windows\Microsoft.NET\Framework\v4.0.30319\AddinUtil.exe -AddinRoot:.
+    MitreID: T1218
+    Category: Execute
+`
+	if err := os.WriteFile(filepath.Join(lolbasDir, "AddinUtil.yml"), []byte(lolbasYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. GTFOBins extensionless file
+	gtfoDir := filepath.Join(srcDir, "_gtfobins")
+	if err := os.MkdirAll(gtfoDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	gtfoYAML := `---
+functions:
+  file-read:
+  - code: |-
+      7z a -ttar -an -so /path/to/input-file | 7z e -ttar -si -so
+...
+`
+	if err := os.WriteFile(filepath.Join(gtfoDir, "7z"), []byte(gtfoYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 6. WADComs markdown frontmatter
+	wadDir := filepath.Join(srcDir, "_wadcoms")
+	if err := os.MkdirAll(wadDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	wadMD := `---
+description: |
+  BloodHound Python ingestor.
+command: |
+  bloodhound.py -d test.local -v --zip -c All
+attack_types:
+  - Enumeration
+OS:
+  - Linux
+  - Windows
+---
+`
+	if err := os.WriteFile(filepath.Join(wadDir, "BloodHound.md"), []byte(wadMD), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// 7. HijackLibs YAML
+	hijackDir := filepath.Join(srcDir, "HijackLibs", "yml", "3rd_party")
+	if err := os.MkdirAll(hijackDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	hijackYAML := `---
+Name: dsp_ippv2_x64.dll
+Vendor: ABBYY
+VulnerableExecutables:
+  - Path: '%PROGRAMFILES%\ABBYY FineReader\FineReader.exe'
+    Type: Sideloading
+`
+	if err := os.WriteFile(filepath.Join(hijackDir, "dsp_ippv2_x64.yml"), []byte(hijackYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	count, err := CompileBundle(srcDir, outPath)
+	if err != nil {
+		t.Fatalf("CompileBundle failed: %v", err)
+	}
+	if count != 7 {
+		raw, _ := os.ReadFile(outPath)
+		var b Bundle
+		_ = json.Unmarshal(raw, &b)
+		t.Fatalf("compiled rule count = %d, want 7 (sources=%v)", count, b.SourceCounts)
+	}
+
+	idx, err := LoadIndex(outPath)
+	if err != nil {
+		t.Fatalf("LoadIndex failed: %v", err)
+	}
+
+	checks := []struct {
+		cmd       string
+		wantID    string
+		wantTel   string
+		wantMitre string
+	}{
+		{"whoami.exe /fo csv", "sigma-whoami-redir", TelemetryWindowsSysmon, "T1033"},
+		{"xclip -o -selection clipboard", "elastic-884e87cc-c67b-4c90-a4ed-e1e24a940c82", TelemetryLinuxAuditd, "T1115"},
+		{"procdump.exe -accepteula -ma lsass.exe C:\\Windows\\Temp\\lsass_dump.dmp", "atomic-0be2230c-9ab3-4ac2-8826-3199b9a0ebf8", TelemetryWindowsSysmon, "T1003.001"},
+		{"AddinUtil.exe -AddinRoot:.", "lolbas-addinutil-exe", TelemetryWindowsSysmon, "T1218"},
+		{"7z x archive.7z", "gtfobins-7z", TelemetryLinuxAuditd, ""},
+		{"bloodhound.py -d test.local -c All", "wadcoms-bloodhound", TelemetryLinuxAuditd, ""},
+		{"rundll32.exe dsp_ippv2_x64.dll,Entry", "hijacklibs-dsp-ippv2-x64-dll", TelemetryWindowsSysmon, "T1574.001"},
+	}
+
+	for _, tc := range checks {
+		matches, status := idx.AnalyzeCommandWithCoverage(tc.cmd)
+		if status != "matched" {
+			t.Errorf("cmd %q: status = %q, want matched", tc.cmd, status)
+			continue
+		}
+		var hit *Match
+		for i := range matches {
+			if matches[i].ID == tc.wantID {
+				hit = &matches[i]
+				break
+			}
+		}
+		if hit == nil {
+			t.Errorf("cmd %q: expected rule %q in matches %+v", tc.cmd, tc.wantID, matches)
+			continue
+		}
+		if tc.wantTel != "" && !containsString(hit.Telemetry, tc.wantTel) {
+			t.Errorf("rule %s: telemetry %v missing %q", hit.ID, hit.Telemetry, tc.wantTel)
+		}
+		if tc.wantMitre != "" && !containsString(hit.MitreIDs, tc.wantMitre) {
+			t.Errorf("rule %s: mitre_ids %v missing %q", hit.ID, hit.MitreIDs, tc.wantMitre)
+		}
+	}
+}
+
+func TestCompileBundle_RealResearchCorpus(t *testing.T) {
+	researchDir := "/home/obscurity/aits-research"
+	if fi, err := os.Stat(researchDir); err != nil || !fi.IsDir() {
+		t.Skipf("real research corpus not present at %s", researchDir)
+	}
+
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	outPath := filepath.Join(home, ".aits", "opsec-kb", "compiled-kb.json")
+
+	startCompile := time.Now()
+	count, err := CompileBundle(researchDir, outPath)
+	compileDur := time.Since(startCompile)
+	if err != nil {
+		t.Fatalf("CompileBundle(%s) failed: %v", researchDir, err)
+	}
+	if count < 5000 {
+		t.Fatalf("expected >= 5000 compiled rules from research corpus, got %d", count)
+	}
+
+	fi, err := os.Stat(outPath)
+	if err != nil {
+		t.Fatalf("stat compiled bundle: %v", err)
+	}
+
+	raw, err := os.ReadFile(outPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var bundle Bundle
+	if err := json.Unmarshal(raw, &bundle); err != nil {
+		t.Fatalf("unmarshal compiled bundle: %v", err)
+	}
+	if len(bundle.Techniques) < 600 {
+		t.Fatalf("expected >= 600 active MITRE techniques, got %d", len(bundle.Techniques))
+	}
+
+	startLoad := time.Now()
+	idx, err := LoadIndex(outPath)
+	loadDur := time.Since(startLoad)
+	if err != nil {
+		t.Fatalf("LoadIndex(%s) failed: %v", outPath, err)
+	}
+
+	// Measure sub-millisecond AnalyzeCommand latency across representative commands.
+	cmds := []string{
+		"nmap -sS -T2 -p 22,443 10.10.20.14",
+		"impacket-secretsdump acme.local/admin@10.10.20.14",
+		"whoami.exe /fo csv",
+		"procdump.exe -accepteula -ma lsass.exe dump.dmp",
+		"echo benign-unmatched-command-check",
+	}
+	startEval := time.Now()
+	for _, cmd := range cmds {
+		_ = idx.AnalyzeCommand(cmd)
+	}
+	avgEval := time.Since(startEval) / time.Duration(len(cmds))
+
+	t.Logf("Corpus compiled: %d rules, %d techniques, size=%.2f MB, compile=%s, load=%s, avg_eval=%s, sources=%v",
+		bundle.RuleCount, len(bundle.Techniques), float64(fi.Size())/(1024*1024), compileDur, loadDur, avgEval, bundle.SourceCounts)
+
+	if avgEval > 25*time.Millisecond {
+		t.Errorf("AnalyzeCommand avg latency too high: %s", avgEval)
 	}
 }

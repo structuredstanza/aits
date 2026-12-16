@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/aits/tui"
 	"github.com/aits/workstation/internal/config"
 	"github.com/aits/workstation/internal/container"
 	"github.com/aits/workstation/internal/profile"
@@ -70,6 +71,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		err = a.cmdRemove(ctx, st, rest)
 	case "ls", "list", "ps":
 		err = a.cmdList(ctx, st, rest)
+	case "ui", "dash":
+		err = a.cmdUI(ctx, rest)
 	case "info":
 		err = a.cmdInfo(ctx, st, rest)
 	case "image", "images":
@@ -369,6 +372,7 @@ func (a *App) cmdList(ctx context.Context, st Styler, args []string) error {
 		return nil
 	}
 
+	th, _, _ := detectRenderContext(a.Stdout)
 	rows := make([][]string, 0, len(list))
 	for _, c := range list {
 		engName := c.Labels[container.LabelName]
@@ -388,16 +392,31 @@ func (a *App) cmdList(ctx context.Context, st Styler, args []string) error {
 		if c.Labels[container.LabelLog] == "true" {
 			flags = append(flags, "log")
 		}
+		featStr := strings.Join(flags, ",")
+		if featStr == "" {
+			featStr = "-"
+		}
+		profStr := c.Labels[container.LabelProfile]
+		if profStr == "" {
+			profStr = "-"
+		}
 		rows = append(rows, []string{
-			engName,
-			c.State,
-			c.Image,
-			c.Labels[container.LabelProfile],
-			strings.Join(flags, ","),
-			c.Status,
+			th.Primary(engName),
+			styleState(th, c.State),
+			th.Muted(c.Image),
+			th.Muted(profStr),
+			th.Muted(featStr),
+			th.Muted(c.Status),
 		})
 	}
-	printTable(a.Stdout, st, []string{"NAME", "STATE", "IMAGE", "PROFILE", "FEATURES", "STATUS"}, rows)
+	renderTable(a.Stdout, []tui.Column{
+		{Header: "NAME", Priority: tui.P0, MinWidth: 8},
+		{Header: "STATE", Priority: tui.P0, MinWidth: 7},
+		{Header: "IMAGE", Priority: tui.P1, MinWidth: 12},
+		{Header: "PROFILE", Priority: tui.P2, MinWidth: 8},
+		{Header: "FEATURES", Priority: tui.P1, MinWidth: 8},
+		{Header: "STATUS", Priority: tui.P1, MinWidth: 8},
+	}, rows)
 	return nil
 }
 
@@ -428,47 +447,55 @@ func (a *App) cmdInfo(ctx context.Context, st Styler, args []string) error {
 		return err
 	}
 
+	th, width, _ := detectRenderContext(a.Stdout)
 	engName := info.Labels[container.LabelName]
 	if engName == "" {
 		engName = container.EngagementName(info.Name)
 	}
-	fmt.Fprintf(a.Stdout, "%s %s\n", st.BoldCyan("Container:"), st.Bold(engName))
-	fmt.Fprintf(a.Stdout, "  Runtime Name: %s\n", info.Name)
-	fmt.Fprintf(a.Stdout, "  ID:           %s\n", info.ID)
-	fmt.Fprintf(a.Stdout, "  Image:        %s\n", info.Image)
-	fmt.Fprintf(a.Stdout, "  State:        %s\n", info.State)
+	fmt.Fprintf(a.Stdout, "%s %s\n", th.Accent("Container:"), th.Primary(engName))
+	fmt.Fprintln(a.Stdout, tui.Rule(width, th))
+
+	const keyW = 14
+	kv := func(k, v string) {
+		fmt.Fprintln(a.Stdout, tui.KVLine(k, v, keyW, width, th))
+	}
+	kv("Runtime Name", info.Name)
+	kv("ID", info.ID)
+	kv("Image", info.Image)
+	kv("State", styleState(th, info.State))
 	if info.Network != "" {
-		fmt.Fprintf(a.Stdout, "  Network:      %s\n", info.Network)
+		kv("Network", info.Network)
 	}
 	if info.IPAddress != "" {
-		fmt.Fprintf(a.Stdout, "  IP Address:   %s\n", info.IPAddress)
+		kv("IP Address", info.IPAddress)
 	}
 	if ws := info.Labels[container.LabelWorkspace]; ws != "" {
-		fmt.Fprintf(a.Stdout, "  Workspace:    %s -> /workspace\n", ws)
+		kv("Workspace", ws+" -> /workspace")
 	}
 	if prof := info.Labels[container.LabelProfile]; prof != "" {
-		fmt.Fprintf(a.Stdout, "  Profile:      %s\n", prof)
+		kv("Profile", prof)
 	}
 	if vpn := info.Labels[container.LabelVPN]; vpn != "" {
-		fmt.Fprintf(a.Stdout, "  VPN:          %s (isolated netns)\n", vpn)
+		kv("VPN", vpn+" (isolated netns)")
 	}
 	if gui := info.Labels[container.LabelGUI]; gui != "" {
-		fmt.Fprintf(a.Stdout, "  GUI:          %s\n", gui)
+		kv("GUI", gui)
 	}
 	if info.Labels[container.LabelDesktop] == "true" {
 		port := info.Labels[container.LabelDesktopPort]
 		pass := info.Labels[container.LabelDesktopPass]
-		fmt.Fprintf(a.Stdout, "  Desktop URL:  http://127.0.0.1:%s/vnc.html\n", port)
-		fmt.Fprintf(a.Stdout, "  Desktop Pass: %s\n", st.Yellow(pass))
+		kv("Desktop URL", fmt.Sprintf("http://127.0.0.1:%s/vnc.html", port))
+		kv("Desktop Pass:", th.Warn(pass))
 	}
 	if info.Labels[container.LabelLog] == "true" {
-		fmt.Fprintf(a.Stdout, "  Logging:      %s (/workspace/logs)\n", info.Labels[container.LabelLogMethod])
+		kv("Logging", fmt.Sprintf("%s (/workspace/logs)", info.Labels[container.LabelLogMethod]))
 	}
-	if len(info.Mounts) > 0 {
-		fmt.Fprintln(a.Stdout, "  Mounts:")
-		for _, m := range info.Mounts {
-			fmt.Fprintf(a.Stdout, "    - %s\n", m)
+	for idx, m := range info.Mounts {
+		k := ""
+		if idx == 0 {
+			k = "Mounts"
 		}
+		kv(k, m)
 	}
 	return nil
 }
@@ -508,11 +535,24 @@ func (a *App) cmdImage(ctx context.Context, st Styler, args []string) error {
 			fmt.Fprintln(a.Stdout, st.Dim("No matching images found."))
 			return nil
 		}
+		th, _, _ := detectRenderContext(a.Stdout)
 		rows := make([][]string, 0, len(imgs))
 		for _, img := range imgs {
-			rows = append(rows, []string{img.Repository, img.Tag, img.ID, img.Size, img.Created})
+			rows = append(rows, []string{
+				th.Primary(img.Repository),
+				th.Accent(img.Tag),
+				th.Dim(img.ID),
+				th.Muted(img.Size),
+				th.Muted(img.Created),
+			})
 		}
-		printTable(a.Stdout, st, []string{"REPOSITORY", "TAG", "IMAGE ID", "SIZE", "CREATED"}, rows)
+		renderTable(a.Stdout, []tui.Column{
+			{Header: "REPOSITORY", Priority: tui.P0, MinWidth: 12},
+			{Header: "TAG", Priority: tui.P0, MinWidth: 6},
+			{Header: "IMAGE ID", Priority: tui.P1, MinWidth: 10},
+			{Header: "SIZE", Priority: tui.P2, MinWidth: 6},
+			{Header: "CREATED", Priority: tui.P1, MinWidth: 8},
+		}, rows)
 		return nil
 
 	case "pull":
@@ -605,11 +645,26 @@ func (a *App) cmdProfile(st Styler, args []string) error {
 			fmt.Fprintln(a.Stdout, st.Dim("No profiles found. Create one with `aits profile init <name>`."))
 			return nil
 		}
+		th, _, _ := detectRenderContext(a.Stdout)
 		rows := make([][]string, 0, len(list))
 		for _, p := range list {
-			rows = append(rows, []string{p.Source + "/" + p.Name, p.Image, p.Network, p.Description})
+			netStr := p.Network
+			if netStr == "" {
+				netStr = "-"
+			}
+			rows = append(rows, []string{
+				th.Primary(p.Source + "/" + p.Name),
+				th.Muted(p.Image),
+				th.Muted(netStr),
+				th.Muted(p.Description),
+			})
 		}
-		printTable(a.Stdout, st, []string{"PROFILE", "IMAGE", "NETWORK", "DESCRIPTION"}, rows)
+		renderTable(a.Stdout, []tui.Column{
+			{Header: "PROFILE", Priority: tui.P0, MinWidth: 10},
+			{Header: "IMAGE", Priority: tui.P1, MinWidth: 12},
+			{Header: "NETWORK", Priority: tui.P2, MinWidth: 7},
+			{Header: "DESCRIPTION", Priority: tui.P1, MinWidth: 12},
+		}, rows)
 		return nil
 
 	case "show":
@@ -664,54 +719,64 @@ func (a *App) showProfile(st Styler, ref string) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(a.Stdout, "%s %s\n", st.BoldCyan("Profile:"), st.Bold(p.Source+"/"+p.Name))
-	fmt.Fprintf(a.Stdout, "  File:        %s\n", p.FilePath)
+	th, width, _ := detectRenderContext(a.Stdout)
+	fmt.Fprintf(a.Stdout, "%s %s\n", th.Accent("Profile:"), th.Primary(p.Source+"/"+p.Name))
+	fmt.Fprintln(a.Stdout, tui.Rule(width, th))
+
+	const keyW = 12
+	kv := func(k, v string) {
+		fmt.Fprintln(a.Stdout, tui.KVLine(k, v, keyW, width, th))
+	}
+	kv("File", p.FilePath)
 	if p.Description != "" {
-		fmt.Fprintf(a.Stdout, "  Description: %s\n", p.Description)
+		kv("Description", p.Description)
 	}
 	if p.Image != "" {
-		fmt.Fprintf(a.Stdout, "  Image:       %s\n", p.Image)
+		kv("Image", p.Image)
 	}
 	if p.Network != "" {
-		fmt.Fprintf(a.Stdout, "  Network:     %s\n", p.Network)
+		kv("Network", p.Network)
 	}
 	if p.VPNPath != "" {
-		fmt.Fprintf(a.Stdout, "  VPN Path:    %s\n", p.VPNPath)
+		kv("VPN Path", p.VPNPath)
 	}
 	if p.GUI != nil {
-		fmt.Fprintf(a.Stdout, "  GUI:         %t\n", *p.GUI)
+		kv("GUI", fmt.Sprintf("%t", *p.GUI))
 	}
 	if p.Desktop != nil {
-		fmt.Fprintf(a.Stdout, "  Desktop:     %t\n", *p.Desktop)
+		kv("Desktop", fmt.Sprintf("%t", *p.Desktop))
 	}
 	if p.Shell != "" {
-		fmt.Fprintf(a.Stdout, "  Shell:       %s\n", p.Shell)
+		kv("Shell", p.Shell)
 	}
 	if p.Log != nil {
-		fmt.Fprintf(a.Stdout, "  Log:         %t (%s)\n", *p.Log, p.LogMethod)
+		kv("Log", fmt.Sprintf("%t (%s)", *p.Log, p.LogMethod))
 	}
 	if p.Timezone != "" {
-		fmt.Fprintf(a.Stdout, "  Timezone:    %s\n", p.Timezone)
+		kv("Timezone", p.Timezone)
 	}
 	if len(p.Env) > 0 {
-		fmt.Fprintln(a.Stdout, "  Env:")
 		keys := make([]string, 0, len(p.Env))
 		for k := range p.Env {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
-		for _, k := range keys {
-			fmt.Fprintf(a.Stdout, "    %s=%s\n", k, p.Env[k])
+		for idx, k := range keys {
+			label := ""
+			if idx == 0 {
+				label = "Env"
+			}
+			kv(label, fmt.Sprintf("%s=%s", k, p.Env[k]))
 		}
 	}
 	if len(p.Mounts) > 0 {
-		fmt.Fprintf(a.Stdout, "  Mounts:      %s\n", strings.Join(p.Mounts, ", "))
+		kv("Mounts", strings.Join(p.Mounts, ", "))
 	}
 	if len(p.Devices) > 0 {
-		fmt.Fprintf(a.Stdout, "  Devices:     %s\n", strings.Join(p.Devices, ", "))
+		kv("Devices", strings.Join(p.Devices, ", "))
 	}
 	if len(p.Caps) > 0 {
-		fmt.Fprintf(a.Stdout, "  Caps:        %s\n", strings.Join(p.Caps, ", "))
+		kv("Caps", strings.Join(p.Caps, ", "))
 	}
 	return nil
 }
@@ -783,6 +848,7 @@ func (a *App) printRootHelp(st Styler) {
   %s       Execute a command inside a running container
   %s         Remove a container (optional --wipe-workspace)
   %s         List AITS engagement containers
+  %s         Interactive inline container watch (alias: dash)
   %s       Show detailed container or --profile metadata
 
 %s
@@ -807,6 +873,7 @@ func (a *App) printRootHelp(st Styler) {
 		st.Cyan("exec"),
 		st.Cyan("rm"),
 		st.Cyan("ls"),
+		st.Cyan("ui"),
 		st.Cyan("info"),
 		st.Bold("Management:"),
 		st.Cyan("image"),

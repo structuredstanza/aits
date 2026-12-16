@@ -2,6 +2,7 @@ package kb
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -122,7 +123,7 @@ func assignRuleField(r *Rule, key, val string, curListField *string) error {
 		}
 	case "source":
 		r.Source = unquoteYAML(val)
-	case "aliases", "patterns", "match_all", "exclude_patterns", "mitre_ids", "detections", "safer_alternatives", "tags":
+	case "aliases", "patterns", "match_all", "exclude_patterns", "mitre_ids", "detections", "safer_alternatives", "tags", "telemetry":
 		if val == "" {
 			*curListField = key
 		} else if strings.HasPrefix(val, "[") && strings.HasSuffix(val, "]") {
@@ -158,6 +159,8 @@ func appendRuleListField(r *Rule, field, val string) {
 		r.SaferAlternatives = append(r.SaferAlternatives, val)
 	case "tags":
 		r.Tags = append(r.Tags, val)
+	case "telemetry":
+		r.Telemetry = append(r.Telemetry, val)
 	}
 }
 
@@ -196,6 +199,80 @@ func splitYAMLDocuments(text string) []string {
 	return docs
 }
 
+func isYAMLBlockScalar(val string) (string, bool) {
+	v := strings.TrimSpace(val)
+	switch v {
+	case "|", "|-", "|+", ">", ">-", ">+":
+		return v, true
+	}
+	return "", false
+}
+
+func readYAMLBlockScalar(lines []string, startIdx, parentIndent int, indicator string) (string, int) {
+	folded := strings.HasPrefix(indicator, ">")
+	var blockLines []string
+	blockIndent := -1
+	i := startIdx
+	for i < len(lines) {
+		raw := lines[i]
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			if blockIndent >= 0 {
+				blockLines = append(blockLines, "")
+			}
+			i++
+			continue
+		}
+		indent := countLeadingSpaces(raw)
+		if indent <= parentIndent {
+			break
+		}
+		if blockIndent == -1 {
+			blockIndent = indent
+		}
+		if len(raw) >= blockIndent {
+			blockLines = append(blockLines, raw[blockIndent:])
+		} else {
+			blockLines = append(blockLines, trimmed)
+		}
+		i++
+	}
+	// Trim trailing empty lines for |- / >- or default.
+	for len(blockLines) > 0 && blockLines[len(blockLines)-1] == "" {
+		blockLines = blockLines[:len(blockLines)-1]
+	}
+	if folded {
+		return strings.Join(blockLines, " "), i - 1
+	}
+	return strings.Join(blockLines, "\n"), i - 1
+}
+
+func mapSigmaTelemetry(product, category, service string) []string {
+	var tel []string
+	p := strings.ToLower(strings.TrimSpace(product))
+	c := strings.ToLower(strings.TrimSpace(category))
+	s := strings.ToLower(strings.TrimSpace(service))
+
+	switch p {
+	case "windows":
+		tel = append(tel, TelemetryWindowsSysmon)
+	case "linux":
+		tel = append(tel, TelemetryLinuxAuditd)
+	case "macos":
+		tel = append(tel, TelemetryMacOSES)
+	}
+
+	switch c {
+	case "proxy", "firewall", "dns", "webserver", "network_connection":
+		tel = append(tel, TelemetryNetwork)
+	}
+	switch s {
+	case "proxy", "firewall", "dns", "zeek", "netflow", "suricata", "squid", "apache", "nginx", "iis":
+		tel = append(tel, TelemetryNetwork)
+	}
+	return dedupeStrings(tel)
+}
+
 func parseSingleSigmaDoc(doc, source string) (Rule, bool) {
 	lines := strings.Split(doc, "\n")
 	var (
@@ -215,9 +292,12 @@ func parseSingleSigmaDoc(doc, source string) (Rule, bool) {
 
 	section := ""
 	detSubKey := ""
+	detFieldKey := ""
 	inCondition := false
+	inFilter := false
 
-	for _, raw := range lines {
+	for i := 0; i < len(lines); i++ {
+		raw := lines[i]
 		cleaned := stripYAMLComment(raw)
 		trimmed := strings.TrimSpace(cleaned)
 		if trimmed == "" || trimmed == "..." {
@@ -227,13 +307,20 @@ func parseSingleSigmaDoc(doc, source string) (Rule, bool) {
 
 		if indent == 0 {
 			inCondition = false
+			inFilter = false
 			detSubKey = ""
+			detFieldKey = ""
 			k, v, ok := splitYAMLKV(trimmed)
 			if !ok {
 				continue
 			}
 			kLower := strings.ToLower(k)
 			section = kLower
+			if ind, isBlock := isYAMLBlockScalar(v); isBlock {
+				blockVal, nextIdx := readYAMLBlockScalar(lines, i+1, indent, ind)
+				i = nextIdx
+				v = blockVal
+			}
 			switch kLower {
 			case "id":
 				id = unquoteYAML(v)
@@ -287,12 +374,35 @@ func parseSingleSigmaDoc(doc, source string) (Rule, bool) {
 			}
 		case "detection":
 			if strings.HasPrefix(trimmed, "- ") {
-				if inCondition {
+				if inCondition || inFilter {
 					continue
 				}
-				val := unquoteYAML(strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")))
+				rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
+				if fk, fv, ok := splitYAMLKV(rest); ok {
+					detFieldKey = strings.ToLower(fk)
+					if ind, isBlock := isYAMLBlockScalar(fv); isBlock {
+						blockVal, nextIdx := readYAMLBlockScalar(lines, i+1, indent, ind)
+						i = nextIdx
+						fv = blockVal
+					}
+					if fv != "" {
+						if strings.HasPrefix(fv, "[") && strings.HasSuffix(fv, "]") {
+							for _, item := range parseInlineYAMLList(fv) {
+								addSigmaPattern(detFieldKey, item, &patterns, &tools)
+							}
+						} else {
+							addSigmaPattern(detFieldKey, unquoteYAML(fv), &patterns, &tools)
+						}
+					}
+					continue
+				}
+				val := unquoteYAML(rest)
 				if val != "" {
-					addSigmaPattern(detSubKey, val, &patterns, &tools)
+					fk := detFieldKey
+					if fk == "" {
+						fk = detSubKey
+					}
+					addSigmaPattern(fk, val, &patterns, &tools)
 				}
 				continue
 			}
@@ -300,18 +410,45 @@ func parseSingleSigmaDoc(doc, source string) (Rule, bool) {
 				kLower := strings.ToLower(k)
 				if kLower == "condition" {
 					inCondition = true
+					inFilter = false
 					detSubKey = ""
+					detFieldKey = ""
+					if ind, isBlock := isYAMLBlockScalar(v); isBlock {
+						_, nextIdx := readYAMLBlockScalar(lines, i+1, indent, ind)
+						i = nextIdx
+					}
 					continue
 				}
-				inCondition = false
-				detSubKey = kLower
+				if indent <= 4 && (strings.HasPrefix(kLower, "filter") || strings.HasPrefix(kLower, "falsepositive")) {
+					inFilter = true
+					inCondition = false
+					detSubKey = kLower
+					detFieldKey = ""
+					continue
+				}
+				if indent <= 4 && v == "" {
+					inFilter = false
+					inCondition = false
+					detSubKey = kLower
+					detFieldKey = ""
+					continue
+				}
+				if inCondition || inFilter {
+					continue
+				}
+				detFieldKey = kLower
+				if ind, isBlock := isYAMLBlockScalar(v); isBlock {
+					blockVal, nextIdx := readYAMLBlockScalar(lines, i+1, indent, ind)
+					i = nextIdx
+					v = blockVal
+				}
 				if v != "" {
 					if strings.HasPrefix(v, "[") && strings.HasSuffix(v, "]") {
 						for _, item := range parseInlineYAMLList(v) {
-							addSigmaPattern(detSubKey, item, &patterns, &tools)
+							addSigmaPattern(detFieldKey, item, &patterns, &tools)
 						}
 					} else {
-						addSigmaPattern(detSubKey, unquoteYAML(v), &patterns, &tools)
+						addSigmaPattern(detFieldKey, unquoteYAML(v), &patterns, &tools)
 					}
 				}
 			}
@@ -347,7 +484,11 @@ func parseSingleSigmaDoc(doc, source string) (Rule, bool) {
 	}
 	detections = append(detections, detLabel)
 	if description != "" {
-		detections = append(detections, description)
+		desc := strings.TrimSpace(description)
+		if len(desc) > 200 {
+			desc = desc[:197] + "..."
+		}
+		detections = append(detections, desc)
 	}
 
 	primaryTool := ""
@@ -371,6 +512,7 @@ func parseSingleSigmaDoc(doc, source string) (Rule, bool) {
 		Detections:        detections,
 		SaferAlternatives: saferAlts,
 		Tags:              dedupeStrings(tags),
+		Telemetry:         mapSigmaTelemetry(logProduct, logCategory, logService),
 		Source:            source,
 	}, true
 }
@@ -380,12 +522,23 @@ func addSigmaPattern(fieldKey, val string, patterns, tools *[]string) {
 	if val == "" || val == "*" {
 		return
 	}
+	// Handle |re modifier with RE2 validation.
+	if strings.Contains(fieldKey, "|re") {
+		if _, err := regexp.Compile(val); err == nil {
+			*patterns = append(*patterns, "re:"+val)
+		}
+		return
+	}
 	// Strip leading/trailing wildcards common in Sigma values.
 	cleanVal := strings.Trim(val, "*")
 	if cleanVal == "" {
 		return
 	}
-	if strings.Contains(fieldKey, "image") || strings.Contains(fieldKey, "originalfilename") {
+	baseField := fieldKey
+	if idx := strings.IndexByte(baseField, '|'); idx >= 0 {
+		baseField = baseField[:idx]
+	}
+	if baseField == "image" || baseField == "originalfilename" || strings.HasSuffix(baseField, ".image") {
 		// Normalize Windows/Linux path suffixes like `\psexec.exe` -> `psexec.exe`
 		base := cleanVal
 		if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {

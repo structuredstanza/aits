@@ -7,15 +7,30 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
-	"text/tabwriter"
 
+	"github.com/aits/tui"
 	"github.com/aits/workstation/internal/history"
 )
 
 const maskedSecret = "********"
 
-type selectorFunc func(title string, items []selectorItem) (int, error)
+// ErrSelectionCanceled is returned when the operator cancels interactive selection.
+var ErrSelectionCanceled = tui.ErrCanceled
+
+type selectorFunc func(cfg tui.PickerConfig) (tui.PickerItem, error)
+
+func selectFromTTY(cfg tui.PickerConfig) (tui.PickerItem, error) {
+	chosen, err := tui.NewPicker(cfg).RunTTY()
+	if err != nil {
+		if errors.Is(err, tui.ErrCanceled) {
+			return tui.PickerItem{}, ErrSelectionCanceled
+		}
+		return tui.PickerItem{}, fmt.Errorf("interactive selection requires a TTY (pass an ID explicitly): %w", err)
+	}
+	return chosen, nil
+}
 
 func main() {
 	code := run(os.Args[1:], os.Stdout, os.Stderr, os.Getenv, selectFromTTY)
@@ -68,7 +83,7 @@ dispatch:
 	case "add":
 		err = cmdAdd(store, rest, stdout, stderr)
 	case "ls", "list":
-		err = cmdList(store, rest, stdout, stderr)
+		err = cmdList(store, rest, stdout, stderr, getenv)
 	case "rm", "del", "delete":
 		err = cmdRemove(store, rest, stdout, stderr)
 	case "update", "edit":
@@ -265,7 +280,7 @@ func cmdUpdate(store *history.Store, args []string, stdout, stderr io.Writer) er
 	return nil
 }
 
-func cmdList(store *history.Store, args []string, stdout, stderr io.Writer) error {
+func cmdList(store *history.Store, args []string, stdout, stderr io.Writer, getenv func(string) string) error {
 	var kind string
 	flagArgs := args
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
@@ -310,7 +325,7 @@ func cmdList(store *history.Store, args []string, stdout, stderr io.Writer) erro
 			_, err = stdout.Write(out)
 			return err
 		}
-		renderCredsTable(stdout, creds, reveal)
+		renderCredsTable(stdout, creds, reveal, getenv("AITS_CRED_ID"))
 		return nil
 
 	case "hosts":
@@ -326,7 +341,7 @@ func cmdList(store *history.Store, args []string, stdout, stderr io.Writer) erro
 			_, err = stdout.Write(out)
 			return err
 		}
-		renderHostsTable(stdout, hosts)
+		renderHostsTable(stdout, hosts, getenv("AITS_HOST_ID"))
 		return nil
 
 	default:
@@ -354,10 +369,10 @@ func cmdList(store *history.Store, args []string, stdout, stderr io.Writer) erro
 			return err
 		}
 		fmt.Fprintln(stdout, "CREDENTIALS")
-		renderCredsTable(stdout, creds, reveal)
+		renderCredsTable(stdout, creds, reveal, getenv("AITS_CRED_ID"))
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "HOSTS")
-		renderHostsTable(stdout, hosts)
+		renderHostsTable(stdout, hosts, getenv("AITS_HOST_ID"))
 		return nil
 	}
 }
@@ -376,40 +391,110 @@ func maskCreds(creds []history.Credential, reveal bool) []history.Credential {
 	return out
 }
 
-func renderCredsTable(w io.Writer, creds []history.Credential, reveal bool) {
+func detectRenderContext(w io.Writer) (tui.Theme, int, bool) {
+	if f, ok := w.(*os.File); ok {
+		th := tui.DetectTheme(f)
+		isTTY := tui.IsTTY(f)
+		cols, _ := tui.Size(f.Fd())
+		if cols <= 0 {
+			cols = 80
+		}
+		return th, cols, isTTY
+	}
+	cols := 120
+	if v, err := strconv.Atoi(os.Getenv("COLUMNS")); err == nil && v > 0 {
+		cols = v
+	}
+	return tui.PlainTheme(), cols, false
+}
+
+func renderHistTable(w io.Writer, cols []tui.Column, rows [][]string) {
+	th, width, isTTY := detectRenderContext(w)
+	tbl := tui.Table{
+		Columns: cols,
+		Rows:    rows,
+		Theme:   th,
+		Plain:   !isTTY,
+	}
+	if out := tbl.Render(width); out != "" {
+		fmt.Fprintln(w, out)
+	}
+}
+
+func renderCredsTable(w io.Writer, creds []history.Credential, reveal bool, activeID string) {
 	if len(creds) == 0 {
 		fmt.Fprintln(w, "(no credentials)")
 		return
 	}
-	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tUSERNAME\tPASSWORD\tNT_HASH\tDOMAIN\tSERVICE\tNOTES")
+	th, _, _ := detectRenderContext(w)
+	rows := make([][]string, 0, len(creds))
 	for _, c := range creds {
+		active := ""
+		if activeID != "" && c.ID == activeID {
+			active = th.Accent("*")
+		}
 		pw := ""
 		if c.Password != "" {
 			if reveal {
-				pw = c.Password
+				pw = th.Warn(c.Password)
 			} else {
-				pw = maskedSecret
+				pw = th.Dim(maskedSecret)
 			}
 		}
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s\n",
-			c.ID, c.Username, pw, c.NTHash, c.Domain, c.Service, c.Notes)
+		rows = append(rows, []string{
+			active,
+			th.Primary(c.ID),
+			th.Primary(c.Username),
+			pw,
+			th.Dim(c.NTHash),
+			th.Muted(c.Domain),
+			th.Muted(c.Service),
+			th.Muted(c.Notes),
+		})
 	}
-	_ = tw.Flush()
+	renderHistTable(w, []tui.Column{
+		{Header: "*", Priority: tui.P0, MinWidth: 1, MaxWidth: 1},
+		{Header: "ID", Priority: tui.P0, MinWidth: 3},
+		{Header: "USERNAME", Priority: tui.P0, MinWidth: 8},
+		{Header: "PASSWORD", Priority: tui.P1, MinWidth: 8},
+		{Header: "NT_HASH", Priority: tui.P2, MinWidth: 8},
+		{Header: "DOMAIN", Priority: tui.P1, MinWidth: 6},
+		{Header: "SERVICE", Priority: tui.P2, MinWidth: 7},
+		{Header: "NOTES", Priority: tui.P2, MinWidth: 8},
+	}, rows)
 }
 
-func renderHostsTable(w io.Writer, hosts []history.Host) {
+func renderHostsTable(w io.Writer, hosts []history.Host, activeID string) {
 	if len(hosts) == 0 {
 		fmt.Fprintln(w, "(no hosts)")
 		return
 	}
-	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "ID\tIP\tHOSTNAME\tROLE\tOS\tNOTES")
+	th, _, _ := detectRenderContext(w)
+	rows := make([][]string, 0, len(hosts))
 	for _, h := range hosts {
-		fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\n",
-			h.ID, h.IP, h.Hostname, h.Role, h.OS, h.Notes)
+		active := ""
+		if activeID != "" && h.ID == activeID {
+			active = th.Accent("*")
+		}
+		rows = append(rows, []string{
+			active,
+			th.Primary(h.ID),
+			th.Primary(h.IP),
+			th.Muted(h.Hostname),
+			th.Accent(h.Role),
+			th.Muted(h.OS),
+			th.Muted(h.Notes),
+		})
 	}
-	_ = tw.Flush()
+	renderHistTable(w, []tui.Column{
+		{Header: "*", Priority: tui.P0, MinWidth: 1, MaxWidth: 1},
+		{Header: "ID", Priority: tui.P0, MinWidth: 3},
+		{Header: "IP", Priority: tui.P0, MinWidth: 7},
+		{Header: "HOSTNAME", Priority: tui.P1, MinWidth: 8},
+		{Header: "ROLE", Priority: tui.P1, MinWidth: 4},
+		{Header: "OS", Priority: tui.P2, MinWidth: 6},
+		{Header: "NOTES", Priority: tui.P2, MinWidth: 8},
+	}, rows)
 }
 
 func cmdRemove(store *history.Store, args []string, stdout, _ io.Writer) error {
@@ -463,29 +548,20 @@ func cmdSet(store *history.Store, args []string, stdout, _ io.Writer, selector s
 			if len(creds) == 0 {
 				return errors.New("no credentials stored")
 			}
-			items := make([]selectorItem, len(creds))
-			for i, c := range creds {
-				label := fmt.Sprintf("%-4s %-20s", c.ID, c.Username)
-				if c.Domain != "" {
-					label += " @" + c.Domain
-				}
-				if c.Service != "" {
-					label += " [" + c.Service + "]"
-				}
-				if c.Notes != "" {
-					label += " - " + c.Notes
-				}
-				items[i] = selectorItem{
-					ID:     c.ID,
-					Label:  label,
-					Search: strings.Join([]string{c.ID, c.Username, c.Domain, c.Service, c.Notes}, " "),
-				}
-			}
-			idx, err := selector("Select Credential", items)
+			cfg := buildCredPickerConfig(creds)
+			chosen, err := selector(cfg)
 			if err != nil {
 				return err
 			}
-			cred = creds[idx]
+			for _, c := range creds {
+				if c.ID == chosen.ID {
+					cred = c
+					break
+				}
+			}
+			if cred.ID == "" {
+				return fmt.Errorf("credential %q not found", chosen.ID)
+			}
 		}
 		_, err = io.WriteString(stdout, history.FormatCredEnv(cred))
 		return err
@@ -506,26 +582,20 @@ func cmdSet(store *history.Store, args []string, stdout, _ io.Writer, selector s
 			if len(hosts) == 0 {
 				return errors.New("no hosts stored")
 			}
-			items := make([]selectorItem, len(hosts))
-			for i, h := range hosts {
-				label := fmt.Sprintf("%-4s %-16s %-24s", h.ID, h.IP, h.Hostname)
-				if h.Role != "" {
-					label += " [" + h.Role + "]"
-				}
-				if h.OS != "" {
-					label += " (" + h.OS + ")"
-				}
-				items[i] = selectorItem{
-					ID:     h.ID,
-					Label:  label,
-					Search: strings.Join([]string{h.ID, h.IP, h.Hostname, h.Role, h.OS, h.Notes}, " "),
-				}
-			}
-			idx, err := selector("Select Host", items)
+			cfg := buildHostPickerConfig(hosts)
+			chosen, err := selector(cfg)
 			if err != nil {
 				return err
 			}
-			host = hosts[idx]
+			for _, h := range hosts {
+				if h.ID == chosen.ID {
+					host = h
+					break
+				}
+			}
+			if host.ID == "" {
+				return fmt.Errorf("host %q not found", chosen.ID)
+			}
 		}
 		_, err = io.WriteString(stdout, history.FormatHostEnv(host))
 		return err
@@ -649,27 +719,124 @@ func cmdEnv(args []string, stdout, stderr io.Writer, getenv func(string) string)
 		return err
 	}
 
-	tw := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-	fmt.Fprintln(tw, "VARIABLE\tVALUE")
+	th, _, _ := detectRenderContext(stdout)
 	vars := make([]string, 0, len(history.CredEnvVars)+len(history.HostEnvVars))
 	vars = append(vars, history.CredEnvVars...)
 	vars = append(vars, history.HostEnvVars...)
 
-	anySet := false
+	rows := make([][]string, 0, len(vars))
 	for _, k := range vars {
 		v := getenv(k)
 		if v == "" {
 			continue
 		}
-		anySet = true
+		valStr := th.Primary(v)
 		if k == "PASSWORD" && !reveal {
-			v = maskedSecret
+			valStr = th.Dim(maskedSecret)
 		}
-		fmt.Fprintf(tw, "%s\t%s\n", k, v)
+		rows = append(rows, []string{th.Accent(k), valStr})
 	}
-	if !anySet {
+	if len(rows) == 0 {
 		fmt.Fprintln(stdout, "(no active AITS target environment variables)")
 		return nil
 	}
-	return tw.Flush()
+	renderHistTable(stdout, []tui.Column{
+		{Header: "VARIABLE", Priority: tui.P0, MinWidth: 10},
+		{Header: "VALUE", Priority: tui.P0, MinWidth: 12},
+	}, rows)
+	return nil
+}
+
+func buildCredPickerConfig(creds []history.Credential) tui.PickerConfig {
+	items := make([]tui.PickerItem, len(creds))
+	for i, c := range creds {
+		var cols []string
+		cols = append(cols, c.ID, c.Username)
+		if c.Domain != "" {
+			cols = append(cols, "@"+c.Domain)
+		}
+		if c.Password != "" {
+			cols = append(cols, "pass: "+maskedSecret)
+		} else if c.NTHash != "" {
+			h := c.NTHash
+			if len(h) > 12 {
+				h = h[:8] + "…" + h[len(h)-4:]
+			}
+			cols = append(cols, "hash: "+h)
+		}
+		if c.Service != "" {
+			cols = append(cols, "["+c.Service+"]")
+		}
+		if c.Notes != "" {
+			cols = append(cols, c.Notes)
+		}
+		items[i] = tui.PickerItem{
+			ID:            c.ID,
+			Columns:       cols,
+			Preview:       formatOneLineExport(history.FormatCredEnv(c)),
+			MaskedPreview: formatOneLineExport(history.FormatCredEnv(maskCred(c))),
+			SearchText:    strings.Join([]string{c.ID, c.Username, c.Domain, c.Service, c.Notes}, " "),
+		}
+	}
+	return tui.PickerConfig{
+		Title:       "aih set creds",
+		Items:       items,
+		AllowReveal: true,
+	}
+}
+
+func buildHostPickerConfig(hosts []history.Host) tui.PickerConfig {
+	items := make([]tui.PickerItem, len(hosts))
+	for i, h := range hosts {
+		var cols []string
+		cols = append(cols, h.ID, h.IP)
+		if h.Hostname != "" {
+			cols = append(cols, h.Hostname)
+		}
+		if h.Role != "" {
+			cols = append(cols, "["+h.Role+"]")
+		}
+		if h.OS != "" {
+			cols = append(cols, "("+h.OS+")")
+		}
+		if h.Notes != "" {
+			cols = append(cols, h.Notes)
+		}
+		items[i] = tui.PickerItem{
+			ID:         h.ID,
+			Columns:    cols,
+			Preview:    formatOneLineExport(history.FormatHostEnv(h)),
+			SearchText: strings.Join([]string{h.ID, h.IP, h.Hostname, h.Role, h.OS, h.Notes}, " "),
+		}
+	}
+	return tui.PickerConfig{
+		Title: "aih set hosts",
+		Items: items,
+	}
+}
+
+func maskCred(c history.Credential) history.Credential {
+	if c.Password != "" {
+		c.Password = maskedSecret
+	}
+	return c
+}
+
+func formatOneLineExport(multiLine string) string {
+	lines := strings.Split(strings.TrimSpace(multiLine), "\n")
+	if len(lines) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(lines))
+	for i, ln := range lines {
+		ln = strings.TrimSpace(ln)
+		if ln == "" {
+			continue
+		}
+		if i > 0 {
+			ln = strings.TrimPrefix(ln, "export ")
+		}
+		parts = append(parts, ln)
+	}
+	return strings.Join(parts, " ")
 }

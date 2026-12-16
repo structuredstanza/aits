@@ -19,6 +19,7 @@
     killChain: [],
     pendingApprovals: {},
     customizations: { rules: 0, skills: 0, hasBrief: false, hooks: 0 },
+    oracle: { configured: false, enabled: true, judgeEnabled: false, posture: 'STANDALONE', noiseScore: 0, coverageStatus: 'STANDALONE' },
     atlasResults: [],
     atlasDocument: null,
     notice: ''
@@ -38,6 +39,11 @@
     btnRefresh: /** @type {HTMLButtonElement} */ (document.getElementById('btn-refresh')),
     statusContainers: /** @type {HTMLElement} */ (document.getElementById('status-containers')),
     statusCustomizations: /** @type {HTMLElement} */ (document.getElementById('status-customizations')),
+    oraclePosture: /** @type {HTMLElement | null} */ (document.getElementById('oracle-posture')),
+    oracleNoiseLabel: /** @type {HTMLElement | null} */ (document.getElementById('oracle-noise-label')),
+    oracleNoiseBar: /** @type {HTMLProgressElement | null} */ (document.getElementById('oracle-noise-bar')),
+    oracleCoverage: /** @type {HTMLElement | null} */ (document.getElementById('oracle-coverage')),
+    oracleTier2: /** @type {HTMLElement | null} */ (document.getElementById('oracle-tier2')),
     statusNotice: /** @type {HTMLElement} */ (document.getElementById('status-notice')),
     sessionGrid: /** @type {HTMLElement} */ (document.getElementById('session-grid')),
     killChainPanel: /** @type {HTMLElement} */ (document.getElementById('killchain-panel')),
@@ -118,6 +124,31 @@
     els.statusContainers.textContent = `CONTAINERS: ${containerCount}`;
     const c = appState.customizations || { rules: 0, skills: 0, hasBrief: false, hooks: 0 };
     els.statusCustomizations.textContent = `RULES:${c.rules || 0} SKILLS:${c.skills || 0} HOOKS:${c.hooks || 0}`;
+
+    const o = appState.oracle || {};
+    const posture = o.configured ? (o.enabled === false ? 'OFF' : (o.posture || 'ACTIVE')) : 'STANDALONE';
+    const noise = Math.max(0, Math.min(100, Number(o.noiseScore || 0)));
+    const cov = o.coverageStatus || (o.configured ? 'READY' : 'STANDALONE');
+    const tier2On = Boolean(o.judgeEnabled);
+
+    if (els.oraclePosture) {
+      els.oraclePosture.textContent = `ORACLE: ${String(posture).toUpperCase()}`;
+      els.oraclePosture.className = 'status-pill ' + (o.configured && o.enabled !== false ? 'oracle-badge-on' : 'oracle-badge-off');
+    }
+    if (els.oracleNoiseLabel) {
+      els.oracleNoiseLabel.textContent = `NOISE: ${noise}`;
+    }
+    if (els.oracleNoiseBar) {
+      els.oracleNoiseBar.value = noise;
+    }
+    if (els.oracleCoverage) {
+      els.oracleCoverage.textContent = `COV: ${String(cov).toUpperCase()}`;
+    }
+    if (els.oracleTier2) {
+      els.oracleTier2.textContent = `TIER2: ${tier2On ? 'ON' : 'OFF'}`;
+      els.oracleTier2.className = 'status-pill ' + (tier2On ? 'oracle-badge-on' : 'oracle-badge-off');
+    }
+
     els.statusNotice.textContent = appState.notice || 'READY · ZERO TELEMETRY';
   }
 

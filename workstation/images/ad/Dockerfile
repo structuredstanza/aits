@@ -18,6 +18,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       krb5-user \
       evil-winrm \
       responder \
+      netexec \
       libkrb5-dev \
       gcc \
       python3-dev \
@@ -25,7 +26,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 # Isolated Python AD suites via uv (each tool gets its own virtualenv)
 RUN uv tool install impacket \
-    && uv tool install netexec \
     && uv tool install certipy-ad \
     && uv tool install bloodyad \
     && uv tool install bloodhound \

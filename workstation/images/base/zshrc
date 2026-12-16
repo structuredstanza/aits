@@ -140,7 +140,7 @@ _aits_precmd() {
   _AITS_PROMPT_META=""
 
   if [[ -n "${_AITS_PROMPT_VPN}" ]]; then
-    _AITS_PROMPT_META+=" %F{cyan}[vpn:${_AITS_PROMPT_VPN}]%f"
+    _AITS_PROMPT_META+=" %F{#9ec5a8}[vpn:${_AITS_PROMPT_VPN}]%f"
   fi
 
   local _target_parts=""
@@ -160,19 +160,19 @@ _aits_precmd() {
   fi
 
   if [[ -n "${_target_parts}" ]]; then
-    _AITS_PROMPT_META+=" %F{yellow}[${_target_parts}]%f"
+    _AITS_PROMPT_META+=" %F{#a8a8a8}[%F{#f2f2f2}${_target_parts}%F{#a8a8a8}]%f"
   fi
 
   if [[ "${AITS_LOG_ACTIVE:-0}" == "1" ]]; then
-    _AITS_PROMPT_META+=" %F{red}[REC]%f"
+    _AITS_PROMPT_META+=" %F{#d4b982}[REC]%f"
   fi
 }
 
 autoload -Uz add-zsh-hook
 add-zsh-hook precmd _aits_precmd
 
-PROMPT='%F{magenta}[aits:${_AITS_PROMPT_CONTAINER}]%f${_AITS_PROMPT_META} %F{blue}%~%f
-%(?.%F{green}.%F{red})❯%f '
+PROMPT='%F{#a9b8c6}[aits:${_AITS_PROMPT_CONTAINER}]%f${_AITS_PROMPT_META} %F{#a8a8a8}%~%f
+%(?.%F{#a9b8c6}.%F{#d48a8a})❯%f '
 
 # ---------------------------------------------------------------------------
 # Quality-of-Life Aliases
@@ -185,6 +185,7 @@ alias ws='cd /workspace'
 alias res='cd /opt/resources'
 alias myres='cd /opt/my-resources'
 alias vpnlog='tail -f /var/log/aits/vpn.log'
+alias -- /oracle='aits-oracle session'
 
 # ---------------------------------------------------------------------------
 # User Customizations (/opt/my-resources/zshrc)

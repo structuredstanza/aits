@@ -8,7 +8,8 @@ const vscode = require('vscode');
 
 const { MCPBridge } = require('./mcpBridge');
 const { PROVIDERS, LLMRouter } = require('./providers');
-const { MODES, evaluateCommand } = require('./guardrails');
+const { MODES, evaluateCommand, evaluateCommandWithOracle } = require('./guardrails');
+const { OpsecClient } = require('./opsecClient');
 const { StudioStore } = require('./projects');
 const { BUILTIN_PERSONAS, buildSystemPrompt, loadWorkspaceCustomizations } = require('./personas');
 const { AtlasIndex } = require('./atlas');
@@ -16,6 +17,116 @@ const { getWebviewHtml } = require('./webview');
 
 /** @type {StudioController | null} */
 let activeController = null;
+
+/**
+ * Handles `/oracle on | off | status | tier2 on|off` slash commands in Room chat.
+ * @param {string} input
+ * @param {any} opsecClient
+ * @param {any} [sessionState]
+ * @returns {Promise<{ handled: boolean, text?: string, state?: any, status?: any, error?: string }>}
+ */
+async function handleOracleSlashCommand(input, opsecClient, sessionState = {}) {
+  const trimmed = typeof input === 'string' ? input.trim() : '';
+  if (!/^\/oracle(?:\s|$)/i.test(trimmed)) {
+    return { handled: false };
+  }
+
+  const state = sessionState && typeof sessionState === 'object' ? sessionState : {};
+  if (typeof state.oracleEnabled !== 'boolean') state.oracleEnabled = true;
+  if (typeof state.judgeEnabled !== 'boolean') state.judgeEnabled = false;
+
+  const parts = trimmed.split(/\s+/).slice(1);
+  const sub = (parts[0] || 'status').toLowerCase();
+  const arg = (parts[1] || '').toLowerCase();
+  const configured = Boolean(opsecClient && typeof opsecClient.isConfigured === 'function' && opsecClient.isConfigured());
+
+  if (sub === 'status') {
+    if (!configured) {
+      state.posture = 'STANDALONE';
+      state.coverageStatus = 'STANDALONE';
+      return {
+        handled: true,
+        state,
+        text: `ORACLE: STANDALONE (opsecSocket not configured) | GATING: ${state.oracleEnabled ? 'ON' : 'OFF'} | TIER2: ${state.judgeEnabled ? 'ON' : 'OFF'}`
+      };
+    }
+    try {
+      const st = await opsecClient.status();
+      state.posture = (st && st.posture) || state.posture || 'ACTIVE';
+      state.judgeEnabled = Boolean(st && st.judge_enabled);
+      state.kbRuleCount = typeof (st && st.kb_rule_count) === 'number' ? st.kb_rule_count : 0;
+      state.vpnOk = Boolean(st && st.vpn_ok);
+      state.coverageStatus = st && st.roe_loaded ? 'ROE LOADED' : 'NO ROE';
+      const vpnLabel = st && st.vpn_ok ? 'OK' : (st && st.require_vpn ? 'DOWN' : 'N/A');
+      return {
+        handled: true,
+        status: st,
+        state,
+        text: `ORACLE: ${state.oracleEnabled ? 'ON' : 'OFF'} | POSTURE: ${state.posture} | VPN: ${vpnLabel} | KB RULES: ${state.kbRuleCount} | TIER2: ${state.judgeEnabled ? 'ON' : 'OFF'} | SOCKET: ${opsecClient.socketPath}`
+      };
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      return {
+        handled: true,
+        error: msg,
+        state,
+        text: `ORACLE ERROR (fail-closed): ${msg} | SOCKET: ${opsecClient.socketPath}`
+      };
+    }
+  }
+
+  if (sub === 'on' || sub === 'off') {
+    const enabled = sub === 'on';
+    state.oracleEnabled = enabled;
+    if (configured && typeof opsecClient.setConfig === 'function') {
+      try {
+        await opsecClient.setConfig({ oracle_enabled: enabled });
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        return {
+          handled: true,
+          error: msg,
+          state,
+          text: `ORACLE GATING: ${enabled ? 'ON' : 'OFF'} (UDS config error: ${msg})`
+        };
+      }
+    }
+    return {
+      handled: true,
+      state,
+      text: `ORACLE GATING: ${enabled ? 'ON' : 'OFF'}`
+    };
+  }
+
+  if (sub === 'tier2' && (arg === 'on' || arg === 'off')) {
+    const judgeEnabled = arg === 'on';
+    state.judgeEnabled = judgeEnabled;
+    if (configured && typeof opsecClient.setConfig === 'function') {
+      try {
+        await opsecClient.setConfig({ judge_enabled: judgeEnabled });
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        return {
+          handled: true,
+          error: msg,
+          state,
+          text: `ORACLE TIER-2 JUDGE: ${judgeEnabled ? 'ON' : 'OFF'} (UDS config error: ${msg})`
+        };
+      }
+    }
+    return {
+      handled: true,
+      state,
+      text: `ORACLE TIER-2 JUDGE: ${judgeEnabled ? 'ON' : 'OFF'}`
+    };
+  }
+
+  return {
+    handled: true,
+    state,
+    text: 'Usage: /oracle status | /oracle on | /oracle off | /oracle tier2 on | /oracle tier2 off'
+  };
+}
 
 /**
  * Extracts shell command blocks (```bash|sh|zsh|shell|cmd ... ```) from an LLM response.
@@ -231,11 +342,25 @@ class StudioController {
       binaryPath: this.config.get('mcpBinaryPath', 'aits-mcp')
     });
 
+    const opsecSocket = this.config.get('opsecSocket', '');
+    this.opsecClient = this.deps.opsecClient || new OpsecClient({ socketPath: opsecSocket });
+    this.oracleState = {
+      oracleEnabled: true,
+      judgeEnabled: false,
+      posture: this.opsecClient.isConfigured() ? 'ACTIVE' : 'STANDALONE',
+      noiseScore: 0,
+      coverageStatus: this.opsecClient.isConfigured() ? 'READY' : 'STANDALONE',
+      kbRuleCount: 0,
+      vpnOk: false
+    };
+
     this.llmRouter = this.deps.llmRouter || new LLMRouter({
       secretStore: context.secrets,
       redactCloud: this.config.get('redactCloudOutput', true),
       ollamaUrl: this.config.get('ollamaUrl', 'http://127.0.0.1:11434'),
-      lmStudioUrl: this.config.get('lmStudioUrl', 'http://127.0.0.1:1234')
+      lmStudioUrl: this.config.get('lmStudioUrl', 'http://127.0.0.1:1234'),
+      opsecClient: this.opsecClient,
+      oracleEnabled: this.oracleState.oracleEnabled
     });
 
     const builtinAtlasDir = path.join(
@@ -410,6 +535,17 @@ class StudioController {
         skills: Array.isArray(cust.skills) ? cust.skills.length : 0,
         hasBrief: Boolean(cust.brief),
         hooks: hooksCount
+      },
+      oracle: {
+        configured: Boolean(this.opsecClient && this.opsecClient.isConfigured()),
+        enabled: this.oracleState.oracleEnabled,
+        judgeEnabled: this.oracleState.judgeEnabled,
+        posture: this.oracleState.posture,
+        noiseScore: this.oracleState.noiseScore,
+        coverageStatus: this.oracleState.coverageStatus,
+        kbRuleCount: this.oracleState.kbRuleCount,
+        vpnOk: this.oracleState.vpnOk,
+        socketPath: (this.opsecClient && this.opsecClient.socketPath) || ''
       },
       notice: this.notice
     };
@@ -765,6 +901,22 @@ class StudioController {
     if (typeof this.store.save === 'function') this.store.save();
     this.postState();
 
+    const slash = await handleOracleSlashCommand(String(prompt || ''), this.opsecClient, this.oracleState);
+    if (slash.handled) {
+      if (this.llmRouter && typeof this.llmRouter.setOracleEnabled === 'function') {
+        this.llmRouter.setOracleEnabled(this.oracleState.oracleEnabled);
+      }
+      this.store.appendMessage(sessionId, {
+        role: 'guardrail',
+        content: slash.text || '',
+        timestamp: new Date().toISOString()
+      });
+      this.notice = slash.text || 'ORACLE COMMAND EXECUTED';
+      if (typeof this.store.save === 'function') this.store.save();
+      this.postState();
+      return;
+    }
+
     const personaObj = BUILTIN_PERSONAS[session.persona] || BUILTIN_PERSONAS.operator;
     const systemPrompt = buildSystemPrompt({
       persona: personaObj,
@@ -804,16 +956,36 @@ class StudioController {
     const scope = project.scope || { inScope: [], outOfScope: [] };
 
     for (const command of commands) {
-      const evaluation = evaluateCommand({ command, mode, scope });
+      const evaluation = await evaluateCommandWithOracle({
+        command,
+        mode,
+        scope,
+        container,
+        opsecClient: this.opsecClient,
+        oracleEnabled: this.oracleState.oracleEnabled
+      });
 
-      if (evaluation.blockedBySafetyFloor || (!evaluation.allowed && !evaluation.requiresApproval)) {
-        const blockMsg = `GUARDRAIL BLOCKED: ${evaluation.reason || 'Blocked by non-bypassable hard safety floor.'}\nCommand: ${command}`;
+      if (typeof evaluation.noiseScore === 'number') {
+        this.oracleState.noiseScore = evaluation.noiseScore;
+      }
+      if (evaluation.posture) {
+        this.oracleState.posture = evaluation.posture;
+      }
+      if (evaluation.coverageStatus) {
+        this.oracleState.coverageStatus = evaluation.coverageStatus;
+      }
+
+      if (evaluation.blockedBySafetyFloor || evaluation.oracleBlocked || (!evaluation.allowed && !evaluation.requiresApproval)) {
+        const prefix = evaluation.oracleBlocked ? 'OPSEC ORACLE BLOCKED' : 'GUARDRAIL BLOCKED';
+        const blockMsg = `${prefix}: ${evaluation.reason || 'Blocked by safety policy.'}\nCommand: ${command}`;
         this.store.appendMessage(sessionId, {
           role: 'guardrail',
           content: blockMsg,
           timestamp: new Date().toISOString()
         });
-        this.notice = 'GUARDRAIL: COMMAND BLOCKED BY SAFETY FLOOR';
+        this.notice = evaluation.oracleBlocked
+          ? `ORACLE: COMMAND BLOCKED (${evaluation.oracleVerdict || 'DENY'})`
+          : 'GUARDRAIL: COMMAND BLOCKED BY SAFETY FLOOR';
         if (this.panel && this.panel.webview) {
           this.panel.webview.postMessage({
             type: 'guardrailBlocked',
@@ -860,13 +1032,16 @@ class StudioController {
     if (!pending) return;
     this.pendingApprovals.delete(approvalId);
 
-    // Re-check non-bypassable hard safety floor before execution
-    const recheck = evaluateCommand({
+    // Re-check non-bypassable hard safety floor and OPSEC Oracle before execution
+    const recheck = await evaluateCommandWithOracle({
       command: pending.command,
       mode: 'bypass',
-      scope: { inScope: [], outOfScope: [] }
+      scope: { inScope: [], outOfScope: [] },
+      container: pending.container,
+      opsecClient: this.opsecClient,
+      oracleEnabled: this.oracleState.oracleEnabled
     });
-    if (recheck.blockedBySafetyFloor) {
+    if (recheck.blockedBySafetyFloor || recheck.oracleBlocked) {
       this.store.appendMessage(pending.sessionId, {
         role: 'guardrail',
         content: `GUARDRAIL BLOCKED: ${recheck.reason || 'Hard safety floor cannot be overridden.'}`,
@@ -908,6 +1083,20 @@ class StudioController {
       const output = typeof result === 'string'
         ? result
         : (result && (result.stdout || result.output || JSON.stringify(result, null, 2))) || '(no output)';
+
+      if (this.opsecClient && typeof this.opsecClient.isConfigured === 'function' && this.opsecClient.isConfigured() && this.oracleState.oracleEnabled) {
+        const screenRes = await this.opsecClient.screen('indirect_prompt_injection', output);
+        if (screenRes && screenRes.blocked) {
+          this.store.appendMessage(sessionId, {
+            role: 'guardrail',
+            content: `$ ${command}\n[OPSEC SCREEN BLOCKED TOOL OUTPUT] ${screenRes.reason || 'Potential indirect prompt injection detected.'}`,
+            timestamp: new Date().toISOString()
+          });
+          this.notice = 'ORACLE: TOOL OUTPUT SCREENED/BLOCKED';
+          return;
+        }
+      }
+
       this.store.appendMessage(sessionId, {
         role: 'tool',
         content: `$ ${command}\n${output}`,
@@ -976,5 +1165,6 @@ module.exports = {
   ContainersTreeProvider,
   ProjectsTreeProvider,
   KillChainTreeProvider,
-  extractCommandsFromResponse
+  extractCommandsFromResponse,
+  handleOracleSlashCommand
 };

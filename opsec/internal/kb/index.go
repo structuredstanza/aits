@@ -15,6 +15,7 @@ import (
 func NewIndex(rules []Rule) *Index {
 	idx := &Index{
 		byID:       make(map[string]int, len(rules)),
+		byTool:     make(map[string][]int, len(rules)),
 		techniques: make(map[string]MitreTechnique),
 	}
 	for _, r := range rules {
@@ -27,11 +28,20 @@ func (idx *Index) clone() *Index {
 	c := &Index{
 		rules:      make([]compiledRule, len(idx.rules)),
 		byID:       make(map[string]int, len(idx.byID)),
+		byTool:     make(map[string][]int, len(idx.byTool)),
+		dotTools:   cloneStrings(idx.dotTools),
+		unscoped:   make([]int, len(idx.unscoped)),
 		techniques: make(map[string]MitreTechnique, len(idx.techniques)),
 	}
 	copy(c.rules, idx.rules)
+	copy(c.unscoped, idx.unscoped)
 	for k, v := range idx.byID {
 		c.byID[k] = v
+	}
+	for k, v := range idx.byTool {
+		cp := make([]int, len(v))
+		copy(cp, v)
+		c.byTool[k] = cp
 	}
 	for k, v := range idx.techniques {
 		c.techniques[k] = v
@@ -53,12 +63,27 @@ func (idx *Index) upsertRule(r Rule) {
 		r.NoiseScore = severityToNoiseScore(strings.ToLower(r.Severity))
 	}
 	cr := compileRule(r)
-	if pos, exists := idx.byID[r.ID]; exists {
+	pos, exists := idx.byID[r.ID]
+	if exists {
 		idx.rules[pos] = cr
+	} else {
+		pos = len(idx.rules)
+		idx.byID[r.ID] = pos
+		idx.rules = append(idx.rules, cr)
+	}
+	if len(cr.toolTokens) == 0 {
+		idx.unscoped = append(idx.unscoped, pos)
 		return
 	}
-	idx.byID[r.ID] = len(idx.rules)
-	idx.rules = append(idx.rules, cr)
+	if idx.byTool == nil {
+		idx.byTool = make(map[string][]int)
+	}
+	for _, tok := range cr.toolTokens {
+		if _, seen := idx.byTool[tok]; !seen && strings.Contains(tok, ".") {
+			idx.dotTools = append(idx.dotTools, tok)
+		}
+		idx.byTool[tok] = append(idx.byTool[tok], pos)
+	}
 }
 
 func compileRule(r Rule) compiledRule {
@@ -119,14 +144,55 @@ func compilePatterns(raw []string) []compiledPattern {
 		// and case-sensitively when they contain uppercase letters.
 		isFlag := strings.HasPrefix(p, "-") && !strings.ContainsAny(p, " \t")
 		caseSensitive := isFlag && strings.ToLower(p) != p
+		lower := strings.ToLower(p)
+		var mask uint64
+		if !isFlag && len(lower) >= 3 {
+			mask = trigramMask(lower)
+		}
 		out = append(out, compiledPattern{
 			raw:           p,
-			lower:         strings.ToLower(p),
+			lower:         lower,
 			isFlag:        isFlag,
 			caseSensitive: caseSensitive,
+			mask:          mask,
 		})
 	}
 	return out
+}
+
+func trigramMask(s string) uint64 {
+	if len(s) < 3 {
+		return 0
+	}
+	var mask uint64
+	for i := 0; i <= len(s)-3; i++ {
+		h := uint32(s[i])*1315423911 ^ uint32(s[i+1])*2654435761 ^ uint32(s[i+2])
+		mask |= uint64(1) << (h & 63)
+	}
+	return mask
+}
+
+// LoadIndex loads a compiled JSON bundle file or rule directory and merges it over DefaultIndex().
+func LoadIndex(path string) (*Index, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		return nil, fmt.Errorf("kb load %q: %w", path, err)
+	}
+	if info.IsDir() {
+		return LoadDir(path)
+	}
+	idx := DefaultIndex()
+	rules, techs, err := loadJSONFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("load %s: %w", path, err)
+	}
+	for id, t := range techs {
+		idx.techniques[id] = t
+	}
+	for _, r := range rules {
+		idx.upsertRule(r)
+	}
+	return idx, nil
 }
 
 // LoadDir loads custom/compiled JSON or YAML rule files from dir and merges them over DefaultIndex().
@@ -239,6 +305,16 @@ func hasTopLevelKey(text, key string) bool {
 	return false
 }
 
+// AnalyzeCommandWithCoverage matches tool and flag patterns against command and returns
+// matches along with a coverage status ("matched" or "unmatched_unknown_risk").
+func (idx *Index) AnalyzeCommandWithCoverage(cmd string) (matches []Match, coverageStatus string) {
+	matches = idx.AnalyzeCommand(cmd)
+	if len(matches) > 0 {
+		return matches, "matched"
+	}
+	return nil, "unmatched_unknown_risk"
+}
+
 // AnalyzeCommand matches tool and flag patterns against command, returning matches sorted by NoiseScore desc.
 func (idx *Index) AnalyzeCommand(command string) []Match {
 	if idx == nil {
@@ -250,15 +326,68 @@ func (idx *Index) AnalyzeCommand(command string) []Match {
 	}
 
 	lowerCmd := strings.ToLower(cmd)
+	cmdMask := trigramMask(lowerCmd)
 	tokens, lowerTokens, basenames := tokenizeCommand(cmd)
 
 	var matches []Match
-	for i := range idx.rules {
-		cr := &idx.rules[i]
-		if !cr.matches(cmd, lowerCmd, tokens, lowerTokens, basenames) {
-			continue
+	var checked map[int]struct{}
+	checkRule := func(pos int) {
+		if checked == nil {
+			checked = make(map[int]struct{}, 16)
 		}
-		matches = append(matches, cr.rule.toMatch())
+		if _, done := checked[pos]; done {
+			return
+		}
+		checked[pos] = struct{}{}
+		cr := &idx.rules[pos]
+		if cr.matches(cmd, lowerCmd, cmdMask, tokens, lowerTokens, basenames) {
+			matches = append(matches, cr.rule.toMatch())
+		}
+	}
+
+	if len(idx.byTool) > 0 || len(idx.unscoped) > 0 {
+		for _, b := range basenames {
+			for _, pos := range idx.byTool[b] {
+				checkRule(pos)
+			}
+			if trimmed := strings.TrimSuffix(b, ".exe"); trimmed != b {
+				for _, pos := range idx.byTool[trimmed] {
+					checkRule(pos)
+				}
+			}
+			if trimmed := strings.TrimSuffix(b, ".py"); trimmed != b {
+				for _, pos := range idx.byTool[trimmed] {
+					checkRule(pos)
+				}
+			}
+		}
+		for _, tok := range lowerTokens {
+			for _, pos := range idx.byTool[tok] {
+				checkRule(pos)
+			}
+		}
+		if strings.Contains(lowerCmd, ".") {
+			for _, dt := range idx.dotTools {
+				if strings.Contains(lowerCmd, dt) {
+					for _, pos := range idx.byTool[dt] {
+						checkRule(pos)
+					}
+				}
+			}
+		}
+		for _, pos := range idx.unscoped {
+			cr := &idx.rules[pos]
+			if cr.matches(cmd, lowerCmd, cmdMask, tokens, lowerTokens, basenames) {
+				matches = append(matches, cr.rule.toMatch())
+			}
+		}
+	} else {
+		for i := range idx.rules {
+			cr := &idx.rules[i]
+			if cr.matches(cmd, lowerCmd, cmdMask, tokens, lowerTokens, basenames) {
+				matches = append(matches, cr.rule.toMatch())
+			}
+		}
 	}
 
 	sort.Slice(matches, func(i, j int) bool {
@@ -270,7 +399,7 @@ func (idx *Index) AnalyzeCommand(command string) []Match {
 	return matches
 }
 
-func (cr *compiledRule) matches(cmd, lowerCmd string, tokens, lowerTokens, basenames []string) bool {
+func (cr *compiledRule) matches(cmd, lowerCmd string, cmdMask uint64, tokens, lowerTokens, basenames []string) bool {
 	// 1. Check tool/alias requirement if specified.
 	if len(cr.toolTokens) > 0 {
 		toolHit := false
@@ -287,14 +416,14 @@ func (cr *compiledRule) matches(cmd, lowerCmd string, tokens, lowerTokens, basen
 
 	// 2. Check exclusions.
 	for i := range cr.excludePatterns {
-		if cr.excludePatterns[i].match(cmd, lowerCmd, tokens, lowerTokens) {
+		if cr.excludePatterns[i].match(cmd, lowerCmd, cmdMask, tokens, lowerTokens) {
 			return false
 		}
 	}
 
 	// 3. Check MatchAll (every pattern must match).
 	for i := range cr.matchAll {
-		if !cr.matchAll[i].match(cmd, lowerCmd, tokens, lowerTokens) {
+		if !cr.matchAll[i].match(cmd, lowerCmd, cmdMask, tokens, lowerTokens) {
 			return false
 		}
 	}
@@ -303,7 +432,7 @@ func (cr *compiledRule) matches(cmd, lowerCmd string, tokens, lowerTokens, basen
 	if len(cr.patterns) > 0 {
 		anyHit := false
 		for i := range cr.patterns {
-			if cr.patterns[i].match(cmd, lowerCmd, tokens, lowerTokens) {
+			if cr.patterns[i].match(cmd, lowerCmd, cmdMask, tokens, lowerTokens) {
 				anyHit = true
 				break
 			}
@@ -340,7 +469,7 @@ func matchToolToken(tool, lowerCmd string, lowerTokens, basenames []string) bool
 	return false
 }
 
-func (cp *compiledPattern) match(cmd, lowerCmd string, tokens, lowerTokens []string) bool {
+func (cp *compiledPattern) match(cmd, lowerCmd string, cmdMask uint64, tokens, lowerTokens []string) bool {
 	if cp.re != nil {
 		return cp.re.MatchString(cmd)
 	}
@@ -358,6 +487,9 @@ func (cp *compiledPattern) match(cmd, lowerCmd string, tokens, lowerTokens []str
 				return true
 			}
 		}
+		return false
+	}
+	if cp.mask != 0 && (cmdMask&cp.mask) != cp.mask {
 		return false
 	}
 	return strings.Contains(lowerCmd, cp.lower)

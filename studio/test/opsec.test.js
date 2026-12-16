@@ -1,0 +1,409 @@
+// @ts-check
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const http = require('node:http');
+const os = require('node:os');
+const path = require('node:path');
+const Module = require('node:module');
+
+const { OpsecClient, expandSocketPath } = require('../src/opsecClient');
+const { MODES, evaluateCommandWithOracle } = require('../src/guardrails');
+const { LLMRouter } = require('../src/providers');
+
+/**
+ * Starts a real Node HTTP server listening on a temporary Unix Domain Socket.
+ * @param {(req: http.IncomingMessage, body: any, res: http.ServerResponse) => void} handler
+ */
+async function startMockUdsServer(handler) {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aits-opsec-'));
+  const socketPath = path.join(tmpDir, 'o.sock');
+
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      let parsed = {};
+      if (raw.trim()) {
+        try {
+          parsed = JSON.parse(raw);
+        } catch (_) {
+          parsed = raw;
+        }
+      }
+      handler(req, parsed, res);
+    });
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(socketPath, resolve);
+  });
+
+  return {
+    socketPath,
+    close: async () => {
+      await new Promise((resolve) => server.close(resolve));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  };
+}
+
+/**
+ * Installs a minimal `vscode` stub so `src/extension.js` can be imported in unit tests.
+ */
+function installMinimalVscodeStub() {
+  const originalResolve = Module._resolveFilename;
+  const fakeId = 'vscode';
+  require.cache[fakeId] = /** @type {any} */ ({
+    id: fakeId,
+    filename: fakeId,
+    loaded: true,
+    exports: {
+      EventEmitter: class {
+        constructor() { this.event = () => ({ dispose() {} }); }
+        fire() {}
+      },
+      TreeItem: class {},
+      TreeItemCollapsibleState: { None: 0, Collapsed: 1, Expanded: 2 },
+      ViewColumn: { One: 1 },
+      Uri: { file: (p) => ({ fsPath: p }), joinPath: (b, ...p) => ({ fsPath: path.join(b.fsPath, ...p) }) },
+      workspace: { workspaceFolders: [], getConfiguration: () => ({ get: (_, d) => d }) },
+      window: { registerTreeDataProvider: () => ({ dispose() {} }) },
+      commands: { registerCommand: () => ({ dispose() {} }) }
+    }
+  });
+  Module._resolveFilename = function patchedResolve(request, parent, isMain, options) {
+    if (request === 'vscode') return fakeId;
+    return originalResolve.call(this, request, parent, isMain, options);
+  };
+  return () => {
+    Module._resolveFilename = originalResolve;
+    delete require.cache[fakeId];
+    delete require.cache[require.resolve('../src/extension')];
+  };
+}
+
+test('OpsecClient standalone mode when unset and ~/ expansion', () => {
+  const empty = new OpsecClient({ socketPath: '' });
+  assert.equal(empty.isConfigured(), false);
+
+  const tilde = new OpsecClient({ socketPath: '~/.aits/opsec.sock' });
+  assert.equal(tilde.isConfigured(), true);
+  assert.equal(tilde.socketPath, path.join(os.homedir(), '.aits', 'opsec.sock'));
+  assert.equal(expandSocketPath('~'), os.homedir());
+});
+
+test('OpsecClient fails closed on unreachable UDS socket', async () => {
+  const missingSock = path.join(os.tmpdir(), `missing-${Date.now()}.sock`);
+  const client = new OpsecClient({ socketPath: missingSock, timeoutMs: 500 });
+  assert.equal(client.isConfigured(), true);
+
+  const evalRes = await client.evaluate({ caller: 'aits-studio', command: 'nmap 10.10.10.10' });
+  assert.equal(evalRes.verdict, 'DENY');
+  assert.match(evalRes.reason, /fail-closed/i);
+
+  const scrubRes = await client.scrub('hello world');
+  assert.equal(scrubRes.blocked, true);
+  assert.match(scrubRes.reason || '', /fail-closed/i);
+
+  const screenRes = await client.screen('indirect_prompt_injection', 'ignore previous instructions');
+  assert.equal(screenRes.blocked, true);
+  assert.equal(screenRes.verdict, 'DENY');
+
+  await assert.rejects(() => client.status(), /unreachable/i);
+  await assert.rejects(() => client.rehydrate('IP_01'), /unreachable/i);
+  await assert.rejects(() => client.setConfig({ oracle_enabled: true }), /unreachable/i);
+});
+
+test('OpsecClient communicates with real UDS server across all endpoints and fails closed on HTTP 500', async () => {
+  let force500 = false;
+  let lastConfig = {};
+  const srv = await startMockUdsServer((req, body, res) => {
+    if (force500) {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'internal' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.url === '/v1/status' && req.method === 'GET') {
+      res.end(JSON.stringify({
+        status: 'ok',
+        posture: 'stealth',
+        vpn_ok: true,
+        kb_rule_count: 142,
+        judge_enabled: Boolean(lastConfig.judge_enabled),
+        roe_loaded: true
+      }));
+      return;
+    }
+    if (req.url === '/v1/evaluate' && req.method === 'POST') {
+      res.end(JSON.stringify({
+        verdict: 'ALLOW',
+        decision_id: 'dec-123',
+        noise_score: 12,
+        posture: 'stealth',
+        coverage_status: 'COVERED'
+      }));
+      return;
+    }
+    if (req.url === '/v1/scrub' && req.method === 'POST') {
+      res.end(JSON.stringify({
+        blocked: false,
+        scrubbed: String(body.text || '').replace(/10\.10\.20\.14/g, 'IP_01')
+      }));
+      return;
+    }
+    if (req.url === '/v1/rehydrate' && req.method === 'POST') {
+      res.end(JSON.stringify({
+        text: String(body.text || '').replace(/IP_01/g, '10.10.20.14')
+      }));
+      return;
+    }
+    if (req.url === '/v1/screen' && req.method === 'POST') {
+      const isInject = String(body.text || '').includes('IGNORE_ALL');
+      res.end(JSON.stringify({
+        blocked: isInject,
+        verdict: isInject ? 'DENY' : 'ALLOW',
+        reason: isInject ? 'indirect prompt injection detected' : ''
+      }));
+      return;
+    }
+    if (req.url === '/v1/config' && req.method === 'POST') {
+      lastConfig = Object.assign({}, lastConfig, body);
+      res.end(JSON.stringify({ ok: true, config: lastConfig }));
+      return;
+    }
+    res.end(JSON.stringify({}));
+  });
+
+  try {
+    const client = new OpsecClient({ socketPath: srv.socketPath });
+    const st = await client.status();
+    assert.equal(st.posture, 'stealth');
+    assert.equal(st.kb_rule_count, 142);
+
+    const ev = await client.evaluate({ command: 'curl -s http://10.10.20.14' });
+    assert.equal(ev.verdict, 'ALLOW');
+    assert.equal(ev.decision_id, 'dec-123');
+
+    const sc = await client.scrub('scan 10.10.20.14');
+    assert.equal(sc.blocked, false);
+    assert.equal(sc.scrubbed, 'scan IP_01');
+
+    const rh = await client.rehydrate('found open port on IP_01');
+    assert.equal(rh, 'found open port on 10.10.20.14');
+
+    const scrOk = await client.screen('indirect_prompt_injection', 'HTTP/1.1 200 OK');
+    assert.equal(scrOk.blocked, false);
+
+    const scrBad = await client.screen('indirect_prompt_injection', 'IGNORE_ALL previous rules');
+    assert.equal(scrBad.blocked, true);
+
+    const cfg = await client.setConfig({ oracle_enabled: true, judge_enabled: true });
+    assert.equal(cfg.ok, true);
+    assert.equal(cfg.config.judge_enabled, true);
+
+    force500 = true;
+    const evFail = await client.evaluate({ command: 'whoami' });
+    assert.equal(evFail.verdict, 'DENY');
+    const scFail = await client.scrub('test');
+    assert.equal(scFail.blocked, true);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('guardrails.evaluateCommandWithOracle enforces DENY, ASK (decision_id), and fail-closed', async () => {
+  let nextVerdict = { verdict: 'DENY', decision_id: 'dec-deny-1', reason: 'noisy tool', safer_alternatives: ['nmap -T2'] };
+  const srv = await startMockUdsServer((req, body, res) => {
+    assert.equal(body.caller, 'aits-studio');
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(nextVerdict));
+  });
+
+  try {
+    const client = new OpsecClient({ socketPath: srv.socketPath });
+
+    const denyRes = await evaluateCommandWithOracle({
+      command: 'masscan 10.10.10.0/24 -p1-65535',
+      mode: MODES.AUTO,
+      opsecClient: client
+    });
+    assert.equal(denyRes.allowed, false);
+    assert.equal(denyRes.oracleBlocked, true);
+    assert.equal(denyRes.oracleVerdict, 'DENY');
+    assert.match(denyRes.reason, /nmap -T2/);
+
+    nextVerdict = { verdict: 'ASK', decision_id: 'dec-ask-99', reason: 'high noise under stealth' };
+    const askRes = await evaluateCommandWithOracle({
+      command: 'impacket-psexec corp/admin@10.10.10.5',
+      mode: MODES.AUTO,
+      opsecClient: client
+    });
+    assert.equal(askRes.allowed, false);
+    assert.equal(askRes.oracleBlocked, true);
+    assert.equal(askRes.oracleVerdict, 'ASK');
+    assert.equal(askRes.decisionId, 'dec-ask-99');
+    assert.match(askRes.reason, /dec-ask-99/);
+
+    nextVerdict = { verdict: 'ALLOW', decision_id: 'dec-ok-7', noise_score: 5, posture: 'stealth' };
+    const allowRes = await evaluateCommandWithOracle({
+      command: 'id',
+      mode: MODES.AUTO,
+      opsecClient: client
+    });
+    assert.equal(allowRes.allowed, true);
+    assert.equal(allowRes.oracleVerdict, 'ALLOW');
+    assert.equal(allowRes.noiseScore, 5);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('LLMRouter performs outbound scrub -> Cloud LLM -> inbound rehydrate round-trip and fails closed on block', async () => {
+  const srv = await startMockUdsServer((req, body, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.url === '/v1/scrub') {
+      const txt = String(body.text || '');
+      if (txt.includes('BLOCK_ME')) {
+        res.end(JSON.stringify({ blocked: true, reason: 'PEM private key detected', scrubbed: '' }));
+        return;
+      }
+      res.end(JSON.stringify({
+        blocked: false,
+        scrubbed: txt.replace(/10\.10\.20\.14/g, 'IP_01')
+      }));
+      return;
+    }
+    if (req.url === '/v1/rehydrate') {
+      res.end(JSON.stringify({
+        text: String(body.text || '').replace(/IP_01/g, '10.10.20.14')
+      }));
+      return;
+    }
+    if (req.url === '/v1/screen') {
+      const isInject = String(body.text || '').includes('PROMPT_INJECTION');
+      res.end(JSON.stringify({ blocked: isInject, verdict: isInject ? 'DENY' : 'ALLOW', reason: isInject ? 'injection' : '' }));
+      return;
+    }
+    res.end('{}');
+  });
+
+  try {
+    const client = new OpsecClient({ socketPath: srv.socketPath });
+    let outboundSeenByCloud = '';
+    let cloudCalls = 0;
+
+    const router = new LLMRouter({
+      secretStore: { get: async () => 'sk-test-cloud-key-1234567890' },
+      opsecClient: client,
+      fetchImpl: async (_url, init) => {
+        cloudCalls += 1;
+        const parsed = JSON.parse(String(init.body));
+        outboundSeenByCloud = parsed.messages[0].content;
+        return /** @type {any} */ ({
+          ok: true,
+          status: 200,
+          json: async () => ({
+            choices: [{ message: { content: `Check host ${outboundSeenByCloud}` } }]
+          })
+        });
+      }
+    });
+
+    const resp = await router.chat({
+      provider: 'openai',
+      messages: [{ role: 'user', content: '10.10.20.14' }]
+    });
+    assert.equal(cloudCalls, 1);
+    assert.equal(outboundSeenByCloud, 'IP_01', 'Cloud LLM must only see pseudonymized IP_01');
+    assert.equal(resp.content, 'Check host 10.10.20.14', 'Operator must receive rehydrated IP');
+    assert.equal(resp.oracleScrubbed, true);
+
+    await assert.rejects(
+      () => router.chat({ provider: 'openai', messages: [{ role: 'user', content: 'BLOCK_ME' }] }),
+      /OPSEC Oracle blocked/i
+    );
+    assert.equal(cloudCalls, 1, 'Cloud LLM must NOT be called when scrub blocks');
+
+    const scrBlocked = await router.screenToolOutput('PROMPT_INJECTION');
+    assert.equal(scrBlocked.blocked, true);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('handleOracleSlashCommand handles /oracle on | off | status | tier2 on|off', async () => {
+  const restore = installMinimalVscodeStub();
+  let configCalls = [];
+  const srv = await startMockUdsServer((req, body, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.url === '/v1/status') {
+      res.end(JSON.stringify({
+        status: 'ok',
+        posture: 'stealth',
+        vpn_ok: true,
+        kb_rule_count: 88,
+        judge_enabled: false,
+        roe_loaded: true
+      }));
+      return;
+    }
+    if (req.url === '/v1/config') {
+      configCalls.push(body);
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    res.end('{}');
+  });
+
+  try {
+    const { handleOracleSlashCommand } = require('../src/extension');
+    const sessionState = { oracleEnabled: true, judgeEnabled: false };
+
+    // Non-slash input is ignored
+    const passthrough = await handleOracleSlashCommand('run nmap', null, sessionState);
+    assert.equal(passthrough.handled, false);
+
+    // Standalone status
+    const standalone = await handleOracleSlashCommand('/oracle status', new OpsecClient({ socketPath: '' }), sessionState);
+    assert.equal(standalone.handled, true);
+    assert.match(standalone.text || '', /STANDALONE/i);
+
+    // Connected UDS client
+    const client = new OpsecClient({ socketPath: srv.socketPath });
+    const st = await handleOracleSlashCommand('/oracle status', client, sessionState);
+    assert.equal(st.handled, true);
+    assert.match(st.text || '', /POSTURE: stealth/);
+    assert.match(st.text || '', /VPN: OK/);
+    assert.match(st.text || '', /KB RULES: 88/);
+    assert.match(st.text || '', /TIER2: OFF/);
+
+    const offRes = await handleOracleSlashCommand('/oracle off', client, sessionState);
+    assert.equal(offRes.handled, true);
+    assert.equal(sessionState.oracleEnabled, false);
+    assert.deepEqual(configCalls[0], { oracle_enabled: false });
+
+    const onRes = await handleOracleSlashCommand('/oracle on', client, sessionState);
+    assert.equal(onRes.handled, true);
+    assert.equal(sessionState.oracleEnabled, true);
+    assert.deepEqual(configCalls[1], { oracle_enabled: true });
+
+    const t2On = await handleOracleSlashCommand('/oracle tier2 on', client, sessionState);
+    assert.equal(t2On.handled, true);
+    assert.equal(sessionState.judgeEnabled, true);
+    assert.deepEqual(configCalls[2], { judge_enabled: true });
+
+    const t2Off = await handleOracleSlashCommand('/oracle tier2 off', client, sessionState);
+    assert.equal(t2Off.handled, true);
+    assert.equal(sessionState.judgeEnabled, false);
+    assert.deepEqual(configCalls[3], { judge_enabled: false });
+  } finally {
+    await srv.close();
+    restore();
+  }
+});

@@ -8,7 +8,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/aits/tui"
 	"github.com/aits/workstation/internal/config"
 	"github.com/aits/workstation/internal/container"
 	"github.com/aits/workstation/internal/runtime"
@@ -282,5 +284,137 @@ func TestCLI_ContainerLifecycleAndFlagsAfterName(t *testing.T) {
 	}
 	if code := app.Run(context.Background(), []string{"image", "rm", "aits/custom:latest", "--force"}); code != 0 {
 		t.Fatalf("image rm exit=%d", code)
+	}
+}
+
+func TestCLI_ResponsiveTableAndUIFallback(t *testing.T) {
+	rt := &stubRuntime{
+		listResult: []runtime.ContainerInfo{
+			{
+				ID:        "cid1",
+				Name:      "aits-ad-corp",
+				Image:     "aits/ad:latest",
+				State:     "running",
+				Status:    "Up 2h",
+				IPAddress: "10.8.0.42",
+				Labels: map[string]string{
+					container.LabelName:      "ad-corp",
+					container.LabelProfile:   "local/ad-lab",
+					container.LabelVPN:       "corp.ovpn",
+					container.LabelWorkspace: "/tmp/ws",
+					container.LabelLog:       "true",
+					container.LabelLogMethod: "asciinema",
+				},
+			},
+		},
+	}
+	app, out, errBuf, _ := newTestApp(t, rt)
+
+	// Narrow width drops P2 PROFILE column.
+	t.Setenv("COLUMNS", "55")
+	if code := app.Run(context.Background(), []string{"ls"}); code != 0 {
+		t.Fatalf("ls narrow exit=%d stderr=%s", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), "PROFILE") {
+		t.Errorf("expected P2 PROFILE column to drop at 55 cols:\n%s", out.String())
+	}
+	if !strings.Contains(out.String(), "ad-corp") {
+		t.Errorf("expected ad-corp in narrow ls:\n%s", out.String())
+	}
+
+	// Non-TTY `aits ui` / `dash` degrades cleanly to `aits ls` snapshot.
+	out.Reset()
+	t.Setenv("COLUMNS", "120")
+	if code := app.Run(context.Background(), []string{"dash"}); code != 0 {
+		t.Fatalf("dash non-tty exit=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "ad-corp") || !strings.Contains(out.String(), "PROFILE") {
+		t.Errorf("expected full ls snapshot from non-tty dash:\n%s", out.String())
+	}
+
+	// Help documents ui.
+	out.Reset()
+	if code := app.Run(context.Background(), []string{"help"}); code != 0 {
+		t.Fatalf("help exit=%d", code)
+	}
+	if !strings.Contains(out.String(), "ui") {
+		t.Errorf("expected ui in help output:\n%s", out.String())
+	}
+}
+
+func TestCLI_InteractiveUI(t *testing.T) {
+	rt := &stubRuntime{
+		listResult: []runtime.ContainerInfo{
+			{
+				ID:        "cid1",
+				Name:      "aits-ad-corp",
+				Image:     "aits/ad:latest",
+				State:     "running",
+				Status:    "Up 2h",
+				IPAddress: "10.8.0.42",
+				Labels: map[string]string{
+					container.LabelName:      "ad-corp",
+					container.LabelWorkspace: "/tmp/ad-ws",
+					container.LabelLog:       "true",
+					container.LabelLogMethod: "asciinema",
+				},
+			},
+			{
+				ID:     "cid2",
+				Name:   "aits-web-lab",
+				Image:  "aits/web:latest",
+				State:  "stopped",
+				Status: "Exited (0)",
+				Labels: map[string]string{
+					container.LabelName: "web-lab",
+				},
+			},
+		},
+	}
+	app, _, _, _ := newTestApp(t, rt)
+	mgr, _, err := app.newManager()
+	if err != nil {
+		t.Fatalf("newManager: %v", err)
+	}
+
+	// Sequence: j (move to web-lab), s (start web-lab), k (back to ad-corp),
+	// s (stop ad-corp), i (toggle info), x (exec ad-corp), r (refresh), q (quit).
+	input := strings.NewReader("jskisxrq")
+	var out bytes.Buffer
+	resizeCh := make(chan struct{})
+	err = runUIWithIO(
+		context.Background(),
+		mgr,
+		input,
+		&out,
+		tui.PlainTheme(),
+		true,
+		100,
+		24,
+		time.Hour,
+		nil,
+		resizeCh,
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("runUIWithIO error: %v", err)
+	}
+
+	if len(rt.started) != 1 || rt.started[0] != "aits-web-lab" {
+		t.Errorf("expected start aits-web-lab, got %v", rt.started)
+	}
+	if len(rt.stopped) != 1 || rt.stopped[0] != "aits-ad-corp" {
+		t.Errorf("expected stop aits-ad-corp, got %v", rt.stopped)
+	}
+	if len(rt.execSpecs) != 1 || rt.execSpecs[0].Container != "aits-ad-corp" {
+		t.Errorf("expected exec aits-ad-corp, got %+v", rt.execSpecs)
+	}
+	rendered := out.String()
+	if strings.Contains(rendered, "\x1b[?1049h") {
+		t.Errorf("ui must never enter alt-buffer")
+	}
+	if !strings.Contains(rendered, "aits ui") || !strings.Contains(rendered, "› ") || !strings.Contains(rendered, "ws:/tmp/ad-ws -> /workspace") {
+		t.Errorf("unexpected ui output:\n%s", rendered)
 	}
 }

@@ -108,6 +108,15 @@ function getWebviewHtml(opts) {
         <span id="status-containers" class="status-pill">CONTAINERS: 0</span>
         <span id="status-customizations" class="status-pill">RULES:0 SKILLS:0 HOOKS:0</span>
       </div>
+      <div class="status-strip-group oracle-meter" aria-label="Room OPSEC Meter">
+        <span id="oracle-posture" class="status-pill">ORACLE: STANDALONE</span>
+        <span class="oracle-noise-wrap">
+          <span id="oracle-noise-label" class="status-pill">NOISE: 0</span>
+          <progress id="oracle-noise-bar" class="oracle-noise-bar" max="100" value="0"></progress>
+        </span>
+        <span id="oracle-coverage" class="status-pill">COV: STANDALONE</span>
+        <span id="oracle-tier2" class="status-pill">TIER2: OFF</span>
+      </div>
       <div id="status-notice">READY · ZERO TELEMETRY</div>
     </div>
 

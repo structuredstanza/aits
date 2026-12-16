@@ -135,6 +135,8 @@ function redactSensitive(text) {
  * @property {boolean} [redactCloud]
  * @property {string} [ollamaUrl]
  * @property {string} [lmStudioUrl]
+ * @property {any} [opsecClient]
+ * @property {boolean} [oracleEnabled]
  */
 
 /**
@@ -157,6 +159,42 @@ class LLMRouter {
     this.redactCloud = opts.redactCloud !== undefined ? Boolean(opts.redactCloud) : true;
     this.ollamaUrl = opts.ollamaUrl || PROVIDERS.ollama.baseUrl;
     this.lmStudioUrl = opts.lmStudioUrl || PROVIDERS.lmstudio.baseUrl;
+    this.opsecClient = opts.opsecClient || null;
+    this.oracleEnabled = opts.oracleEnabled !== undefined ? Boolean(opts.oracleEnabled) : true;
+  }
+
+  /**
+   * @param {any} client
+   */
+  setOpsecClient(client) {
+    this.opsecClient = client || null;
+  }
+
+  /**
+   * @param {boolean} enabled
+   */
+  setOracleEnabled(enabled) {
+    this.oracleEnabled = Boolean(enabled);
+  }
+
+  /**
+   * Screens untrusted tool output (e.g. for indirect_prompt_injection) via OPSEC Oracle when configured & enabled.
+   * Fails closed if Oracle blocks or is unreachable.
+   * @param {string} toolOutput
+   * @param {string} [head]
+   * @returns {Promise<{ blocked: boolean, verdict?: string, reason?: string, findings?: any[] }>}
+   */
+  async screenToolOutput(toolOutput, head = 'indirect_prompt_injection') {
+    const useOracle = Boolean(
+      this.oracleEnabled &&
+      this.opsecClient &&
+      typeof this.opsecClient.isConfigured === 'function' &&
+      this.opsecClient.isConfigured()
+    );
+    if (!useOracle) {
+      return { blocked: false, verdict: 'ALLOW', reason: 'standalone' };
+    }
+    return this.opsecClient.screen(head, String(toolOutput || ''));
   }
 
   /**
@@ -208,11 +246,36 @@ class LLMRouter {
       }
     }
 
-    const safeSystem = shouldRedact ? redactSensitive(systemPrompt) : systemPrompt;
+    let safeSystem = shouldRedact ? redactSensitive(systemPrompt) : systemPrompt;
     const safeMessages = messages.map((m) => ({
       role: m.role,
       content: shouldRedact ? redactSensitive(String(m.content || '')) : String(m.content || '')
     }));
+
+    const useOracle = Boolean(
+      !isLocal &&
+      this.oracleEnabled &&
+      this.opsecClient &&
+      typeof this.opsecClient.isConfigured === 'function' &&
+      this.opsecClient.isConfigured()
+    );
+
+    if (useOracle) {
+      if (safeSystem) {
+        const sysScrub = await this.opsecClient.scrub(safeSystem);
+        if (!sysScrub || sysScrub.blocked) {
+          throw new Error(`OPSEC Oracle blocked outbound system prompt: ${(sysScrub && sysScrub.reason) || 'blocked'}`);
+        }
+        safeSystem = sysScrub.scrubbed;
+      }
+      for (let i = 0; i < safeMessages.length; i += 1) {
+        const msgScrub = await this.opsecClient.scrub(safeMessages[i].content);
+        if (!msgScrub || msgScrub.blocked) {
+          throw new Error(`OPSEC Oracle blocked outbound message: ${(msgScrub && msgScrub.reason) || 'blocked'}`);
+        }
+        safeMessages[i].content = msgScrub.scrubbed;
+      }
+    }
 
     let result;
     if (provider === 'anthropic') {
@@ -256,12 +319,18 @@ class LLMRouter {
       });
     }
 
+    let finalContent = result.content;
+    if (useOracle && finalContent) {
+      finalContent = await this.opsecClient.rehydrate(finalContent);
+    }
+
     return {
-      content: result.content,
+      content: finalContent,
       provider,
       model: resolvedModel,
       isLocal,
-      redacted: shouldRedact,
+      redacted: shouldRedact || useOracle,
+      oracleScrubbed: useOracle,
       usage: result.usage
     };
   }

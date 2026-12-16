@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/aits/opsec/internal/eval"
+	"github.com/aits/opsec/internal/judge"
 	"github.com/aits/opsec/internal/kb"
 	"github.com/aits/opsec/internal/scrub"
 )
@@ -62,18 +63,38 @@ type KBSearchResponse struct {
 	Matches []kb.Match `json:"matches"`
 }
 
+// ScreenRequest is accepted by POST /v1/screen.
+type ScreenRequest struct {
+	Head judge.Head `json:"head"`
+	Text string     `json:"text"`
+}
+
+// ConfigRequest is accepted by POST /v1/config.
+type ConfigRequest struct {
+	OracleEnabled *bool `json:"oracle_enabled,omitempty"`
+	JudgeEnabled  *bool `json:"judge_enabled,omitempty"`
+}
+
 // StatusResponse is returned by GET /v1/status.
 type StatusResponse struct {
-	Status         string `json:"status"`
-	Version        string `json:"version"`
-	Socket         string `json:"socket"`
-	RoELoaded      bool   `json:"roe_loaded"`
-	RoEError       string `json:"roe_error,omitempty"`
-	Engagement     string `json:"engagement,omitempty"`
-	Posture        string `json:"posture,omitempty"`
-	RoEHash        string `json:"roe_hash,omitempty"`
-	RequireVPN     bool   `json:"require_vpn"`
-	CloudLLMPolicy string `json:"cloud_llm_policy,omitempty"`
+	Status          string  `json:"status"`
+	Version         string  `json:"version"`
+	Socket          string  `json:"socket"`
+	RoELoaded       bool    `json:"roe_loaded"`
+	RoEError        string  `json:"roe_error,omitempty"`
+	Engagement      string  `json:"engagement,omitempty"`
+	Posture         string  `json:"posture,omitempty"`
+	RoEHash         string  `json:"roe_hash,omitempty"`
+	RequireVPN      bool    `json:"require_vpn"`
+	VPNActiveIface  string  `json:"vpn_active_iface,omitempty"`
+	VPNOK           bool    `json:"vpn_ok"`
+	KBRuleCount     int     `json:"kb_rule_count"`
+	BurstRate1m     int     `json:"burst_rate_1m"`
+	OracleEnabled   bool    `json:"oracle_enabled"`
+	JudgeEnabled    bool    `json:"judge_enabled"`
+	JudgeLatencyMS  int64   `json:"judge_latency_ms,omitempty"`
+	JudgeConfidence float64 `json:"judge_confidence,omitempty"`
+	CloudLLMPolicy  string  `json:"cloud_llm_policy,omitempty"`
 }
 
 // Server is the local-only Unix Domain Socket HTTP/JSON daemon (zero TCP exposure).
@@ -115,6 +136,8 @@ func NewServer(socketPath, version string, ev *eval.Evaluator, sc *scrub.Scrubbe
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/evaluate", s.handleEvaluate)
+	mux.HandleFunc("/v1/screen", s.handleScreen)
+	mux.HandleFunc("/v1/config", s.handleConfig)
 	mux.HandleFunc("/v1/scrub", s.handleScrub)
 	mux.HandleFunc("/v1/rehydrate", s.handleRehydrate)
 	mux.HandleFunc("/v1/kb/search", s.handleKBSearch)
@@ -266,20 +289,74 @@ func (s *Server) handleKBSearch(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, KBSearchResponse{Query: query, Matches: matches})
 }
 
-func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET required"})
+func (s *Server) handleScreen(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
 		return
 	}
-	st := StatusResponse{
-		Status:  "ok",
-		Version: s.Version,
-		Socket:  s.SocketPath,
+	var req ScreenRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, eval.ScreenResult{
+			Verdict: eval.VerdictDeny,
+			Blocked: true,
+			Reason:  fmt.Sprintf("fail-closed: malformed screen request: %v", err),
+		})
+		return
+	}
+	res := s.Evaluator.Screen(r.Context(), req.Head, req.Text)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	var req ConfigRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
 	}
 	if s.Evaluator != nil {
+		if req.OracleEnabled != nil {
+			s.Evaluator.SetOracleEnabled(*req.OracleEnabled)
+		}
+		if req.JudgeEnabled != nil {
+			if s.Evaluator.Judge == nil {
+				if *req.JudgeEnabled {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "tier-2 judge is not configured"})
+					return
+				}
+			} else {
+				s.Evaluator.Judge.SetEnabled(*req.JudgeEnabled)
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, s.currentStatus())
+}
+
+func (s *Server) currentStatus() StatusResponse {
+	st := StatusResponse{
+		Status:        "ok",
+		Version:       s.Version,
+		Socket:        s.SocketPath,
+		OracleEnabled: true,
+	}
+	if s.KB != nil {
+		st.KBRuleCount = len(s.KB.Search("", 0))
+	}
+	if s.Evaluator != nil {
+		st.OracleEnabled = s.Evaluator.IsOracleEnabled()
+		st.BurstRate1m = s.Evaluator.BurstRate1m()
+		if s.Evaluator.Judge != nil {
+			st.JudgeEnabled = s.Evaluator.Judge.Enabled()
+			st.JudgeLatencyMS = s.Evaluator.Judge.LastLatencyMS()
+			st.JudgeConfidence = s.Evaluator.Judge.LastConfidence()
+		}
 		if s.Evaluator.RoEError != nil {
 			st.RoEError = s.Evaluator.RoEError.Error()
 		}
+		var allowedIfaces []string
 		if s.Evaluator.RoE != nil {
 			st.RoELoaded = true
 			st.Engagement = s.Evaluator.RoE.EngagementName
@@ -287,9 +364,26 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 			st.RoEHash = s.Evaluator.RoE.RoEHash
 			st.RequireVPN = s.Evaluator.RoE.RequireVPN
 			st.CloudLLMPolicy = string(s.Evaluator.RoE.CloudLLMPolicy)
+			allowedIfaces = s.Evaluator.RoE.AllowedEgressIfaces
+		}
+		checker := s.Evaluator.VPN
+		if checker == nil {
+			checker = eval.NetVPNChecker{}
+		}
+		if iface, ok, err := checker.CheckVPN(allowedIfaces); err == nil {
+			st.VPNActiveIface = iface
+			st.VPNOK = ok
 		}
 	}
-	writeJSON(w, http.StatusOK, st)
+	return st
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET required"})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.currentStatus())
 }
 
 func decodeJSON(body io.Reader, dst any) error {
@@ -478,6 +572,69 @@ func (c *Client) Status(ctx context.Context) (*StatusResponse, error) {
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("status returned HTTP %d", resp.StatusCode)
+	}
+	var out StatusResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBodyBytes)).Decode(&out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Screen calls POST /v1/screen over UDS. Strictly fails closed (Blocked: true, DENY) on transport/protocol error.
+func (c *Client) Screen(ctx context.Context, head judge.Head, text string) eval.ScreenResult {
+	raw, err := json.Marshal(ScreenRequest{Head: head, Text: text})
+	if err != nil {
+		return eval.ScreenResult{Verdict: eval.VerdictDeny, Blocked: true, Reason: fmt.Sprintf("fail-closed: marshal screen request: %v", err)}
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/v1/screen", bytes.NewReader(raw))
+	if err != nil {
+		return eval.ScreenResult{Verdict: eval.VerdictDeny, Blocked: true, Reason: fmt.Sprintf("fail-closed: build screen request: %v", err)}
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.HTTP.Do(httpReq)
+	if err != nil {
+		return eval.ScreenResult{Verdict: eval.VerdictDeny, Blocked: true, Reason: fmt.Sprintf("fail-closed: aits-opsec unreachable at %s: %v", c.SocketPath, err)}
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return eval.ScreenResult{Verdict: eval.VerdictDeny, Blocked: true, Reason: fmt.Sprintf("fail-closed: aits-opsec screen returned HTTP %d", resp.StatusCode)}
+	}
+	var out eval.ScreenResult
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBodyBytes)).Decode(&out); err != nil {
+		return eval.ScreenResult{Verdict: eval.VerdictDeny, Blocked: true, Reason: fmt.Sprintf("fail-closed: decode screen response: %v", err)}
+	}
+	if out.Verdict == "" {
+		return eval.ScreenResult{Verdict: eval.VerdictDeny, Blocked: true, Reason: "fail-closed: screen returned empty verdict"}
+	}
+	return out
+}
+
+// SetConfig calls POST /v1/config over UDS to toggle oracle_enabled and/or judge_enabled.
+func (c *Client) SetConfig(ctx context.Context, req ConfigRequest) (*StatusResponse, error) {
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/v1/config", bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.HTTP.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("aits-opsec unreachable at %s: %w", c.SocketPath, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		var errBody map[string]string
+		_ = json.NewDecoder(io.LimitReader(resp.Body, maxBodyBytes)).Decode(&errBody)
+		if msg := errBody["error"]; msg != "" {
+			return nil, fmt.Errorf("config returned HTTP %d: %s", resp.StatusCode, msg)
+		}
+		return nil, fmt.Errorf("config returned HTTP %d", resp.StatusCode)
 	}
 	var out StatusResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBodyBytes)).Decode(&out); err != nil {

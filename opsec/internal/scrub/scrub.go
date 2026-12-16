@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"math"
-	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -80,6 +79,7 @@ type Scrubber struct {
 	knownDomains    []string
 	knownClients    []string
 	customRegexes   []*regexp.Regexp
+	dynRegexCache   map[string]*regexp.Regexp
 	redactionSeq    int
 	secretCache     map[string]string // in-memory per-run dedup only, never written to disk
 }
@@ -104,7 +104,8 @@ func New(opts Options) (*Scrubber, error) {
 			Forward:  make(map[string]string),
 			Reverse:  make(map[string]string),
 		},
-		secretCache: make(map[string]string),
+		dynRegexCache: make(map[string]*regexp.Regexp),
+		secretCache:   make(map[string]string),
 	}
 
 	if opts.RoE != nil {
@@ -224,8 +225,30 @@ var secretRules = []secretRule{
 	{name: "db_connection_uri", kind: "secret", re: regexp.MustCompile(`(?i)\b(?:postgres|postgresql|mysql|mongodb|mongodb\+srv|redis|amqp|mssql)://[^\s'"<>]+`)},
 	{name: "bearer_token", kind: "secret", re: regexp.MustCompile(`(?i)\b(?:Bearer|Basic)\s+([A-Za-z0-9\-._~+/=]{12,})`), groupIdx: 1},
 	{name: "generic_secret_kv", kind: "secret", re: regexp.MustCompile(`(?i)\b(?:password|passwd|pwd|secret|api_key|apikey|access_token|auth_token|client_secret|aws_secret_access_key)\s*[:=]\s*['"]?([^\s'",;]{6,})['"]?`), groupIdx: 1},
-	{name: "pii_ssn", kind: "pii", re: regexp.MustCompile(`\b\d{3}-\d{2}-\d{4}\b`)},
-	{name: "pii_email", kind: "pii", re: regexp.MustCompile(`\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b`)},
+}
+
+type validatedPIIRule struct {
+	name     string
+	re       *regexp.Regexp
+	validate func(string) bool
+}
+
+var corePIIRules = []validatedPIIRule{
+	{name: "pii_credit_card", re: reCreditCard, validate: ValidateLuhn},
+	{name: "pii_iban", re: reIBAN, validate: ValidateIBAN},
+	{name: "pii_ssn", re: reUSSSN, validate: ValidateUSSSN},
+	{name: "pii_email", re: reEmail, validate: ValidateEmail},
+	{name: "pii_mac", re: reMAC, validate: ValidateMAC},
+	{name: "pii_phone", re: rePhone, validate: ValidatePhone},
+}
+
+var skipPresidioEntities = map[string]bool{
+	"DATE_TIME":     true,
+	"UUID":          true,
+	"IP_ADDRESS":    true,
+	"EMAIL_ADDRESS": true,
+	"MAC_ADDRESS":   true,
+	"US_SSN":        true,
 }
 
 var (
@@ -306,7 +329,7 @@ func (s *Scrubber) Scrub(text string) Result {
 		})
 	}
 
-	// 3. Built-in Gitleaks/TruffleHog-style secret & PII regexes
+	// 3. Built-in Gitleaks/TruffleHog-style secret regexes
 	for _, rule := range secretRules {
 		if rule.groupIdx == 0 {
 			out = rule.re.ReplaceAllStringFunc(out, func(m string) string {
@@ -328,6 +351,113 @@ func (s *Scrubber) Scrub(text string) Result {
 				findings = append(findings, Finding{Type: rule.kind, Rule: rule.name, Replacement: ph})
 				return ph
 			})
+		}
+	}
+
+	// 3a. Core PII patterns with pure-Go checksum/format validators
+	for _, rule := range corePIIRules {
+		if rule.name == "pii_phone" {
+			// Avoid partial matches inside longer hyphen/space-separated numbers (e.g. CC or IBAN).
+			idxs := rule.re.FindAllStringIndex(out, -1)
+			if len(idxs) > 0 {
+				var b strings.Builder
+				last := 0
+				for _, loc := range idxs {
+					start, end := loc[0], loc[1]
+					if start < last {
+						continue
+					}
+					if start > 0 && (out[start-1] == '-' || (out[start-1] >= '0' && out[start-1] <= '9')) {
+						continue
+					}
+					if end < len(out) && (out[end] == '-' || (out[end] >= '0' && out[end] <= '9')) {
+						continue
+					}
+					m := out[start:end]
+					if isAlreadyScrubbed(m) || (rule.validate != nil && !rule.validate(m)) {
+						continue
+					}
+					ph := nextSecretPlaceholder(m)
+					redactions++
+					findings = append(findings, Finding{Type: "pii", Rule: rule.name, Replacement: ph})
+					b.WriteString(out[last:start])
+					b.WriteString(ph)
+					last = end
+				}
+				if last > 0 {
+					b.WriteString(out[last:])
+					out = b.String()
+				}
+			}
+			continue
+		}
+		out = rule.re.ReplaceAllStringFunc(out, func(m string) string {
+			if isAlreadyScrubbed(m) {
+				return m
+			}
+			if rule.validate != nil && !rule.validate(m) {
+				return m
+			}
+			ph := nextSecretPlaceholder(m)
+			redactions++
+			findings = append(findings, Finding{Type: "pii", Rule: rule.name, Replacement: ph})
+			return ph
+		})
+	}
+
+	// 3b. Generated 222 Gitleaks rules with fast keyword pre-filtering + entropy threshold
+	lowerOut := strings.ToLower(out)
+	for _, rule := range gitleaksRules {
+		if rule.Regex == nil {
+			continue
+		}
+		if len(rule.Keywords) > 0 && !containsAnyKeyword(lowerOut, rule.Keywords) {
+			continue
+		}
+		changed := false
+		out = replaceSubmatch(out, rule.Regex, rule.SecretGroup, func(m string) string {
+			if isAlreadyScrubbed(m) {
+				return m
+			}
+			if rule.Entropy > 0 && ShannonEntropy(m) < rule.Entropy {
+				return m
+			}
+			ph := nextSecretPlaceholder(m)
+			redactions++
+			changed = true
+			findings = append(findings, Finding{Type: "secret", Rule: "gitleaks:" + rule.ID, Replacement: ph})
+			return ph
+		})
+		if changed {
+			lowerOut = strings.ToLower(out)
+		}
+	}
+
+	// 3c. Generated RE2-safe Presidio patterns with fast context pre-filtering
+	for _, p := range presidioPatterns {
+		if skipPresidioEntities[p.Entity] || p.Regex == nil {
+			continue
+		}
+		if len(p.Context) > 0 {
+			if !containsAnyKeyword(lowerOut, p.Context) {
+				continue
+			}
+		} else if p.Score < 0.5 {
+			continue
+		}
+		changed := false
+		out = p.Regex.ReplaceAllStringFunc(out, func(m string) string {
+			if isAlreadyScrubbed(m) {
+				return m
+			}
+			ph := nextSecretPlaceholder(m)
+			redactions++
+			changed = true
+			findings = append(findings, Finding{Type: "pii", Rule: "presidio:" + strings.ToLower(p.Entity), Replacement: ph})
+			return ph
+		})
+		if changed {
+			lowerOut = strings.ToLower(out)
 		}
 	}
 
@@ -355,7 +485,7 @@ func (s *Scrubber) Scrub(text string) Result {
 			if strings.TrimSpace(client) == "" {
 				continue
 			}
-			re := regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(client) + `\b`)
+			re := s.compiledDynRegex(`(?i)\b` + regexp.QuoteMeta(client) + `\b`)
 			out = re.ReplaceAllStringFunc(out, func(m string) string {
 				alias := s.aliasUnlocked("CLIENT", strings.ToLower(client), client)
 				mapDirty = true
@@ -373,7 +503,7 @@ func (s *Scrubber) Scrub(text string) Result {
 			if d == "" {
 				continue
 			}
-			reHost := regexp.MustCompile(`(?i)\b([a-z0-9][a-z0-9\-]*(?:\.[a-z0-9][a-z0-9\-]*)*\.` + regexp.QuoteMeta(d) + `)\b`)
+			reHost := s.compiledDynRegex(`(?i)\b([a-z0-9][a-z0-9\-]*(?:\.[a-z0-9][a-z0-9\-]*)*\.` + regexp.QuoteMeta(d) + `)\b`)
 			out = reHost.ReplaceAllStringFunc(out, func(m string) string {
 				alias := s.aliasUnlocked("HOST", strings.ToLower(m), m)
 				mapDirty = true
@@ -390,7 +520,7 @@ func (s *Scrubber) Scrub(text string) Result {
 			if strings.TrimSpace(host) == "" {
 				continue
 			}
-			re := regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(host) + `\b`)
+			re := s.compiledDynRegex(`(?i)\b` + regexp.QuoteMeta(host) + `\b`)
 			out = re.ReplaceAllStringFunc(out, func(m string) string {
 				alias := s.aliasUnlocked("HOST", strings.ToLower(host), m)
 				mapDirty = true
@@ -406,7 +536,7 @@ func (s *Scrubber) Scrub(text string) Result {
 			if d == "" {
 				continue
 			}
-			re := regexp.MustCompile(`(?i)\b` + regexp.QuoteMeta(d) + `\b`)
+			re := s.compiledDynRegex(`(?i)\b` + regexp.QuoteMeta(d) + `\b`)
 			out = re.ReplaceAllStringFunc(out, func(m string) string {
 				alias := s.aliasUnlocked("DOMAIN", strings.ToLower(d), d)
 				mapDirty = true
@@ -416,13 +546,22 @@ func (s *Scrubber) Scrub(text string) Result {
 			})
 		}
 
-		// 5e. IPv4 addresses (excluding 127.0.0.1 and 0.0.0.0)
+		// 5e. IPv4 and IPv6 addresses (excluding loopback and unspecified)
 		out = reIPv4.ReplaceAllStringFunc(out, func(ipStr string) string {
-			ip := net.ParseIP(ipStr)
-			if ip == nil || ip.IsLoopback() || ip.IsUnspecified() {
+			if !ValidateIPv4(ipStr) {
 				return ipStr
 			}
 			alias := s.aliasUnlocked("IP", ipStr, ipStr)
+			mapDirty = true
+			pseudonyms++
+			findings = append(findings, Finding{Type: "pseudonym", Rule: "ip", Replacement: alias})
+			return alias
+		})
+		out = reIPv6.ReplaceAllStringFunc(out, func(ipStr string) string {
+			if !ValidateIPv6(ipStr) {
+				return ipStr
+			}
+			alias := s.aliasUnlocked("IP", strings.ToLower(ipStr), ipStr)
 			mapDirty = true
 			pseudonyms++
 			findings = append(findings, Finding{Type: "pseudonym", Rule: "ip", Replacement: alias})
@@ -436,7 +575,7 @@ func (s *Scrubber) Scrub(text string) Result {
 			if strings.TrimSpace(user) == "" {
 				continue
 			}
-			re := regexp.MustCompile(`\b` + regexp.QuoteMeta(user) + `\b`)
+			re := s.compiledDynRegex(`\b` + regexp.QuoteMeta(user) + `\b`)
 			out = re.ReplaceAllStringFunc(out, func(m string) string {
 				alias := s.aliasUnlocked("USER", strings.ToLower(user), user)
 				mapDirty = true
@@ -651,7 +790,16 @@ func shouldSkipEntropy(tok string) bool {
 }
 
 func isAlreadyScrubbed(s string) bool {
-	return rePlaceholder.MatchString(s) || strings.Contains(s, "[REDACTED_SECRET_")
+	return rePlaceholder.MatchString(s) || strings.Contains(s, "[REDACTED_SECRET_") || strings.Contains(s, "REDACTED_SECRET_")
+}
+
+func containsAnyKeyword(lowerText string, keywords []string) bool {
+	for _, kw := range keywords {
+		if kw != "" && strings.Contains(lowerText, kw) {
+			return true
+		}
+	}
+	return false
 }
 
 func replaceSubmatch(src string, re *regexp.Regexp, groupIdx int, repl func(string) string) string {
@@ -675,6 +823,15 @@ func replaceSubmatch(src string, re *regexp.Regexp, groupIdx int, repl func(stri
 	}
 	b.WriteString(src[last:])
 	return b.String()
+}
+
+func (s *Scrubber) compiledDynRegex(pattern string) *regexp.Regexp {
+	if re, ok := s.dynRegexCache[pattern]; ok {
+		return re
+	}
+	re := regexp.MustCompile(pattern)
+	s.dynRegexCache[pattern] = re
+	return re
 }
 
 func appendUnique(slice []string, val string) []string {

@@ -11,13 +11,14 @@ MCP_DIR           := $(CURDIR)/mcp
 SENTINEL_DIR      := $(CURDIR)/sentinel
 STUDIO_DIR        := $(CURDIR)/studio
 OPSEC_DIR         := $(CURDIR)/opsec
+TUI_DIR           := $(CURDIR)/pkg/tui
 CONTAINER_RUNTIME ?= $(shell command -v podman 2>/dev/null || command -v docker 2>/dev/null || echo podman)
 IMAGE_PREFIX      ?= aits
 IMAGE_TAG         ?= latest
 INSTALL_DESKTOP   ?= false
 BASE_IMAGE        ?= $(IMAGE_PREFIX)/base:$(IMAGE_TAG)
 
-.PHONY: help build build-mcp build-sentinel build-trace build-opsec build-oracle test test-mcp test-sentinel test-opsec test-studio vet vet-mcp vet-sentinel vet-opsec install clean \
+.PHONY: help build build-mcp build-sentinel build-trace build-opsec build-oracle test test-tui test-mcp test-sentinel test-opsec test-studio vet vet-tui vet-mcp vet-sentinel vet-opsec install clean \
         image-base image-web image-ad image-osint image-full \
         lint-scripts lint-studio
 
@@ -49,8 +50,11 @@ build-opsec: ## Build AITS Oracle (aits-oracle) binary into ./bin
 	cd "$(OPSEC_DIR)" && go build -trimpath -ldflags="-s -w" -o "$(BIN_DIR)/aits-oracle" ./cmd/aits-opsec
 	@echo "Built $(BIN_DIR)/aits-oracle"
 
-test: test-mcp test-sentinel test-opsec test-studio ## Run all Go and Studio Node.js unit tests
+test: test-tui test-mcp test-sentinel test-opsec test-studio ## Run all Go and Studio Node.js unit tests
 	cd "$(WORKSTATION_DIR)" && go test -race -v ./...
+
+test-tui: ## Run shared AITS TUI Go unit tests with race detector
+	cd "$(TUI_DIR)" && go test -race -v ./...
 
 test-mcp: ## Run AITS MCP Go unit tests with race detector
 	cd "$(MCP_DIR)" && go test -race -v ./...
@@ -64,8 +68,11 @@ test-opsec: ## Run AITS OPSEC Oracle Go unit tests with race detector
 test-studio: ## Run AITS Studio Node.js unit tests (zero external deps)
 	cd "$(STUDIO_DIR)" && node --test test/*.test.js
 
-vet: vet-mcp vet-sentinel vet-opsec ## Run go vet on all Workstation, MCP, Sentinel, and OPSEC packages
+vet: vet-tui vet-mcp vet-sentinel vet-opsec ## Run go vet on all TUI, Workstation, MCP, Sentinel, and OPSEC packages
 	cd "$(WORKSTATION_DIR)" && go vet ./...
+
+vet-tui: ## Run go vet on shared AITS TUI package
+	cd "$(TUI_DIR)" && go vet ./...
 
 vet-mcp: ## Run go vet on all AITS MCP packages
 	cd "$(MCP_DIR)" && go vet ./...

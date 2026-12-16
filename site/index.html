@@ -173,9 +173,9 @@
           </div>
           <h2>Built for live operator speed</h2>
           <p>
-            High-signal prompts with live VPN IP and <code>[REC]</code> badges, interactive
-            <code>aih</code> shell exports (<code>$IP</code>, <code>$USER</code>, <code>$DC_IP</code>),
-            declarative YAML profiles, and native Wayland/X11 or noVNC desktop mode.
+            High-signal <code>zsh</code>/<code>tmux</code> HUD with live VPN IP and <code>[REC]</code> badges,
+            pipe-safe <code>pkg/tui</code> inline watch views, inline <code>/dev/tty</code> <code>aih set</code>
+            exports (<code>$IP</code>, <code>$USER</code>, <code>$DC_IP</code>), and declarative YAML profiles.
           </p>
         </article>
       </div>
@@ -201,7 +201,7 @@
               <span class="iso-meta"><code>~/.aits/</code> only</span>
             </div>
             <ul class="iso-list">
-              <li><strong>CLI &amp; Config:</strong> <code>aits</code> over Podman (rootless OCI) · <code>~/.aits/config.yml</code></li>
+              <li><strong>CLI &amp; Config:</strong> <code>aits</code> over rootless Podman (Docker-compatible) · <code>~/.aits/config.yml</code></li>
               <li><strong>Host Network:</strong> Routing table &amp; DNS remain completely untouched</li>
               <li><strong>Display (Opt-In):</strong> Wayland/X11 socket or localhost noVNC <code>:6080</code></li>
               <li><strong>OPSEC &amp; Profiles:</strong> <code>opsec.sock</code> (<code>0600</code>) · Git-safe YAML profiles</li>
@@ -257,27 +257,27 @@
           <button type="button" class="product-tab is-active" role="tab" aria-selected="true" data-product-tab="workstation">
             <span class="mono product-tab-num">01 · AVAILABLE NOW</span>
             <span class="product-tab-name">AITS Core</span>
-            <span class="product-tab-desc">CLI, layered Kali images, VPN netns &amp; <code>aits-hist</code></span>
+            <span class="product-tab-desc">CLI, layered Kali images, <code>aits ui</code> &amp; <code>aits-hist</code></span>
           </button>
           <button type="button" class="product-tab" role="tab" aria-selected="false" data-product-tab="mcp">
             <span class="mono product-tab-num">02 · AVAILABLE NOW</span>
             <span class="product-tab-name">AITS MCP</span>
-            <span class="product-tab-desc">Sandboxed MCP server, YAML workflows &amp; parsers</span>
+            <span class="product-tab-desc">Sandboxed MCP server, <code>--opsec-socket</code> &amp; parsers</span>
           </button>
           <button type="button" class="product-tab" role="tab" aria-selected="false" data-product-tab="sentinel">
             <span class="mono product-tab-num">03 · AVAILABLE NOW</span>
             <span class="product-tab-name">AITS Trace</span>
-            <span class="product-tab-desc">Sub-10ms NDJSON auditing, triggers &amp; SIEM</span>
+            <span class="product-tab-desc">Sub-10ms NDJSON auditing, <code>aits-trace tui</code> &amp; SIEM</span>
           </button>
           <button type="button" class="product-tab" role="tab" aria-selected="false" data-product-tab="studio">
             <span class="mono product-tab-num">04 · AVAILABLE NOW</span>
             <span class="product-tab-name">AITS Bench</span>
-            <span class="product-tab-desc">VS Code / Cursor cockpit, Rooms, Ollama &amp; Atlas</span>
+            <span class="product-tab-desc">VS Code / Cursor cockpit, Rooms, OPSEC meter &amp; Atlas</span>
           </button>
           <button type="button" class="product-tab" role="tab" aria-selected="false" data-product-tab="opsec">
             <span class="mono product-tab-num">05 · AVAILABLE NOW</span>
             <span class="product-tab-name">AITS Oracle</span>
-            <span class="product-tab-desc">Fail-closed RoE UDS daemon, MITRE/Sigma KB &amp; LLM scrub</span>
+            <span class="product-tab-desc">7,265-rule offline KB, RE2 scrub &amp; ONNX Tier-2 UDS</span>
           </button>
         </div>
 
@@ -329,7 +329,7 @@
                 <ul class="cmd-list">
                   <li><code>aits start &lt;name&gt; --image ad --vpn lab.ovpn --log</code><span>Launch isolated container + VPN + recording</span></li>
                   <li><code>aits exec &lt;name&gt;</code><span>Attach interactive zsh/tmux shell</span></li>
-                  <li><code>aits ls</code><span>List all AITS-managed engagement containers</span></li>
+                  <li><code>aits ls</code> / <code>aits ui &lt;name&gt;</code><span>List containers or launch inline pipe-safe <code>pkg/tui</code> watch view</span></li>
                   <li><code>aits info &lt;name&gt;</code><span>Inspect workspace, VPN IP, and noVNC credentials</span></li>
                   <li><code>aits stop &lt;name&gt;</code> / <code>aits rm &lt;name&gt; --wipe-workspace</code><span>Graceful stop or clean teardown</span></li>
                 </ul>
@@ -339,7 +339,7 @@
                 <ul class="cmd-list">
                   <li><code>aih add hosts --ip 10.10.10.10 -n dc01.acme.local -r dc</code><span>Record target host in 0600 workspace store</span></li>
                   <li><code>aih add creds -u jdoe -p 'Winter2026!' -d acme.local</code><span>Store engagement credential (flock-safe)</span></li>
-                  <li><code>aih set creds</code> / <code>aih set hosts</code><span>Interactive TUI selector exporting live shell vars</span></li>
+                  <li><code>aih set creds</code> / <code>aih set hosts</code><span>Inline <code>/dev/tty</code> TUI picker exporting live shell vars</span></li>
                   <li><code>aih ls creds [--reveal] [--filter acme]</code><span>Masked table by default; reveal on demand</span></li>
                   <li><code>aih export hosts --etc-hosts</code><span>Generate clean /etc/hosts entries</span></li>
                 </ul>
@@ -371,7 +371,7 @@
               <div class="spec-matrix">
                 <div class="spec-row">
                   <code class="spec-key">Isolation</code>
-                  <span class="spec-val">Container allowlist (<code>--allow-containers</code>), hard escape denylist (<code>nsenter</code>, <code>docker.sock</code>, <code>--privileged</code>), optional <code>--redact</code> PII scrubber &amp; JSON <code>--audit-log</code></span>
+                  <span class="spec-val">Container allowlist (<code>--allow-containers</code>), hard escape denylist (<code>nsenter</code>, <code>docker.sock</code>, <code>--privileged</code>), fail-closed <code>--opsec-socket</code> UDS wiring, indirect prompt-injection quarantine, and transparent <code>scrub</code> &#8596; <code>rehydrate</code></span>
                 </div>
                 <div class="spec-row">
                   <code class="spec-key">Execution</code>
@@ -404,6 +404,7 @@
       "args": [
         "--transport", "stdio",
         "--allow-containers", "client-acme",
+        "--opsec-socket", "~/.aits/opsec.sock",
         "--workflows-dir", "~/.aits/workflows",
         "--redact",
         "--audit-log", "~/.aits/mcp-audit.jsonl"
@@ -440,7 +441,7 @@
                 </div>
                 <div class="spec-row">
                   <code class="spec-key">Integrity</code>
-                  <span class="spec-val"><code>aits-trace verify</code> validates NDJSON schema, unique IDs, and SHA-256 hash-chain continuity to detect tampering, deletion, or reordering</span>
+                  <span class="spec-val">Inline <code>aits-trace tui</code> watch view (zero alt-buffer, <code>NO_COLOR</code>, <code>TIOCGWINSZ</code>/<code>SIGWINCH</code>) plus <code>aits-trace verify</code> SHA-256 hash-chain validation</span>
                 </div>
               </div>
             </div>
@@ -489,11 +490,11 @@
                 </div>
                 <div class="spec-row">
                   <code class="spec-key">LLM OpSec</code>
-                  <span class="spec-val">Cloud providers + local <code>Ollama</code> &amp; <code>LM Studio</code> with OS keychain <code>SecretStorage</code>, automatic cloud redaction, and explicit <code>LOCAL</code> vs <code>CLOUD</code> badge</span>
+                  <span class="spec-val">Cloud + local <code>Ollama</code> / <code>LM Studio</code> with <code>SecretStorage</code>, Room OPSEC meter, transparent <code>scrub</code> &#8596; <code>rehydrate</code>, and <code>/oracle on|off|status|tier2 on|off</code></span>
                 </div>
                 <div class="spec-row">
                   <code class="spec-key">Guardrails</code>
-                  <span class="spec-val">Non-bypassable host-escape safety floor (even in <code>Bypass</code> mode) plus CIDR/domain scope checks against engagement boundaries</span>
+                  <span class="spec-val">Non-bypassable host-escape safety floor, indirect prompt-injection quarantine, and fail-closed <code>opsec.sock</code> CIDR/domain scope checks</span>
                 </div>
                 <div class="spec-row">
                   <code class="spec-key">Atlas &amp; KC</code>
@@ -530,7 +531,8 @@
               <h3 class="stage-title">Fail-Closed OPSEC &amp; Cloud LLM Safety Layer</h3>
               <p class="stage-sub">
                 Shared stdlib-only Go daemon (<code>aits-oracle</code>) listening strictly on a local Unix Domain Socket
-                (<code>~/.aits/opsec.sock</code>, <code>0600</code> perms, zero TCP exposure) with signed SHA-256 decision receipts.
+                (<code>~/.aits/opsec.sock</code>, <code>0600</code> perms, zero TCP listeners) with signed SHA-256 decision receipts,
+                <code>aits-oracle tui</code> watch view, and <code>/oracle</code> cross-suite wiring.
               </p>
 
               <div class="spec-matrix">
@@ -544,11 +546,11 @@
                 </div>
                 <div class="spec-row">
                   <code class="spec-key">Offline KB</code>
-                  <span class="spec-val">Compiled-in MITRE ATT&amp;CK + SigmaHQ + flag-level tool noise profiles (<code>nmap</code>, <code>impacket</code>, <code>bloodhound</code>, <code>certipy</code>, <code>netexec</code>) with safer tradecraft alternatives</span>
+                  <span class="spec-val">7,265 compiled offline detection rules (SigmaHQ, Atomic Red Team, Elastic, LOLBAS, GTFOBins, WADComs, HijackLibs) + 706 active MITRE ATT&amp;CK techniques (&lt;1 ms eval), OS telemetry (Sysmon / auditd / macOS ES), and SARIF v2.1.0 linter</span>
                 </div>
                 <div class="spec-row">
                   <code class="spec-key">LLM Scrub</code>
-                  <span class="spec-val">Reversible <code>IP_01</code>/<code>HOST_01</code>/<code>DOMAIN_01</code>/<code>USER_01</code> pseudonymization (<code>0600</code> map) + Gitleaks/entropy secret redaction + raw dump hard-blocking (<code>ntds.dit</code>, PEM, LSASS)</span>
+                  <span class="spec-val">222 Gitleaks + 126 Presidio RE2 secret/PII scrubber (0.66 ms) with reversible pseudonymization + opt-in pure ONNX INT8 <code>0600</code> UDS Tier-2 judge (ModernBERT-base + DeBERTa-v3 Conformal Risk Control, zero TCP listeners)</span>
                 </div>
               </div>
             </div>

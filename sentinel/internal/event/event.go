@@ -46,6 +46,9 @@ type Event struct {
 	ReferencedEnvVars map[string]string `json:"referenced_env_vars,omitempty"`
 	ExitCode          int               `json:"exit_code"`
 	ArtifactID        string            `json:"artifact_id,omitempty"`
+	OpsecDecisionID   string            `json:"opsec_decision_id,omitempty"`
+	OpsecNoiseScore   int               `json:"opsec_noise_score,omitempty"`
+	OpsecContextHash  string            `json:"opsec_context_hash,omitempty"`
 	PrevEventHash     string            `json:"prev_event_hash,omitempty"`
 	EventHash         string            `json:"event_hash,omitempty"`
 }
