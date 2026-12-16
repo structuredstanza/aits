@@ -101,7 +101,7 @@ image-base: ## Build aits/base image (set INSTALL_DESKTOP=true for XFCE+noVNC)
 		--build-arg INSTALL_DESKTOP=$(INSTALL_DESKTOP) \
 		-t "$(IMAGE_PREFIX)/base:$(IMAGE_TAG)" \
 		-f "$(WORKSTATION_DIR)/images/base/Dockerfile" \
-		"$(WORKSTATION_DIR)"
+		"$(CURDIR)"
 
 image-web: ## Build aits/web image layered on $(BASE_IMAGE)
 	$(CONTAINER_RUNTIME) build \

@@ -1,0 +1,13 @@
+.git
+.github
+.wrangler
+bin
+site
+studio/node_modules
+**/node_modules
+**/__pycache__
+*.vsix
+*.log
+*.sock
+.DS_Store
+.vscode-test

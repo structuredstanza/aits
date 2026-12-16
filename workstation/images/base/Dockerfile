@@ -1,6 +1,6 @@
 # AITS Core — Base Image (Podman / OCI Containerfile)
 # Multi-stage build: compiles aits-hist (Go stdlib-only) and layers on kalilinux/kali-rolling.
-# Build context: /home/obscurity/aits/workstation
+# Build context: repo root (.)
 
 ARG GO_VERSION=1.24
 ARG INSTALL_DESKTOP=false
@@ -13,10 +13,11 @@ FROM docker.io/library/golang:${GO_VERSION}-bookworm AS hist-builder
 ARG TARGETOS
 ARG TARGETARCH
 
-WORKDIR /src
-COPY go.mod ./
-COPY internal/history ./internal/history
-COPY cmd/aits-hist ./cmd/aits-hist
+WORKDIR /build/workstation
+COPY pkg/tui /build/pkg/tui
+COPY workstation/go.mod ./
+COPY workstation/internal/history ./internal/history
+COPY workstation/cmd/aits-hist ./cmd/aits-hist
 
 RUN CGO_ENABLED=0 GOOS="${TARGETOS:-linux}" GOARCH="${TARGETARCH:-$(go env GOARCH)}" \
     go build -trimpath -ldflags="-s -w" -o /out/aits-hist ./cmd/aits-hist
@@ -131,9 +132,9 @@ RUN mkdir -p \
     && chmod 0755 /opt/tools/bin /var/log/aits /var/lib/aits /var/run/aits
 
 # Install entrypoint and operator shell configs
-COPY images/base/entrypoint.sh /usr/local/bin/aits-entrypoint.sh
-COPY images/base/zshrc /etc/aits/zshrc
-COPY images/base/tmux.conf /etc/aits/tmux.conf
+COPY workstation/images/base/entrypoint.sh /usr/local/bin/aits-entrypoint.sh
+COPY workstation/images/base/zshrc /etc/aits/zshrc
+COPY workstation/images/base/tmux.conf /etc/aits/tmux.conf
 
 RUN chmod 0755 /usr/local/bin/aits-entrypoint.sh \
     && cp /etc/aits/zshrc /root/.zshrc \

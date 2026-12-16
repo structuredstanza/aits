@@ -85,7 +85,7 @@ jobs:
             --build-arg "INSTALL_DESKTOP=${{ github.event.inputs.install_desktop || 'false' }}" \
             -t aits/base:smoke \
             -f workstation/images/base/Dockerfile \
-            workstation
+            .
 
       - name: Smoke-test base image with Podman
         env:
@@ -103,7 +103,7 @@ jobs:
             --manifest "${MANIFEST}" \
             --build-arg "INSTALL_DESKTOP=${{ github.event.inputs.install_desktop || 'false' }}" \
             -f workstation/images/base/Dockerfile \
-            workstation
+            .
           podman manifest push --all "${MANIFEST}" "docker://${MANIFEST}"
           podman manifest push --all "${MANIFEST}" "docker://${SHA_REF}"
 
