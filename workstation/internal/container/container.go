@@ -35,7 +35,8 @@ const (
 	LabelShell       = "aits.shell"
 	LabelEphemeral   = "aits.ephemeral"
 
-	DefaultDesktopPort = 6080
+	DefaultDesktopPort   = 6080
+	DefaultGHCRPrefix    = "ghcr.io/structuredstanza/aits-"
 )
 
 var knownImageAliases = map[string]bool{
@@ -583,29 +584,72 @@ func (m *Manager) detectGUI() (string, []runtime.MountSpec, map[string]string, e
 	return "", nil, nil, errors.New("--gui requested but neither Wayland (WAYLAND_DISPLAY+XDG_RUNTIME_DIR) nor X11 (DISPLAY) session was detected")
 }
 
-// EnsureImage checks whether image exists locally and automatically pulls it if missing.
-func (m *Manager) EnsureImage(ctx context.Context, image string, onPull func(string)) error {
+// RemoteImageRef maps unqualified local AITS short names ("aits/full:latest")
+// to their fully-qualified GHCR image reference ("ghcr.io/structuredstanza/aits-full:latest")
+// so Podman can pull without requiring /etc/containers/registries.conf short-name aliases.
+func RemoteImageRef(image string) string {
+	s := strings.TrimSpace(image)
+	if s == "" {
+		return ""
+	}
+	// Already has an explicit registry host (e.g. ghcr.io/..., docker.io/..., localhost/...)
+	if firstSlash := strings.IndexByte(s, '/'); firstSlash > 0 {
+		host := s[:firstSlash]
+		if strings.Contains(host, ".") || strings.Contains(host, ":") || host == "localhost" {
+			return s
+		}
+	}
+	repo, tag := splitImageRef(s)
+	if strings.HasPrefix(repo, "aits/") {
+		prof := strings.TrimPrefix(repo, "aits/")
+		if prof != "" && !strings.Contains(prof, "/") {
+			return DefaultGHCRPrefix + prof + ":" + tag
+		}
+	}
+	return s
+}
+
+// EnsureImage checks whether image (or its local localhost/ / GHCR equivalent) exists
+// locally and automatically pulls the fully-qualified GHCR reference if missing.
+// Returns the concrete image reference to pass to Runtime.Run.
+func (m *Manager) EnsureImage(ctx context.Context, image string, onPull func(string)) (string, error) {
 	target := strings.TrimSpace(image)
 	if target == "" {
-		return nil
+		return "", nil
 	}
+	remote := RemoteImageRef(target)
 	imgs, err := m.Runtime.Images(ctx, "")
 	if err != nil {
 		// If listing images fails on a constrained runtime, fall through and let Run decide.
-		return nil
+		return target, nil
 	}
+	// 1. Prefer freshly built localhost/aits/<profile> if present locally.
 	for _, img := range imgs {
-		if imageMatches(img, target) {
-			return nil
+		if strings.HasPrefix(strings.ToLower(img.Repository), "localhost/") && imageMatches(img, target) {
+			return img.Repository + ":" + effectiveTag(img.Tag), nil
 		}
 	}
+	// 2. Next accept any local match for target or its GHCR equivalent.
+	for _, img := range imgs {
+		if imageMatches(img, target) || (remote != target && imageMatches(img, remote)) {
+			return img.Repository + ":" + effectiveTag(img.Tag), nil
+		}
+	}
+	// 3. Not found locally: pull the fully-qualified remote ref so Podman resolves cleanly.
 	if onPull != nil {
-		onPull(target)
+		onPull(remote)
 	}
-	if err := m.Runtime.Pull(ctx, target); err != nil {
-		return fmt.Errorf("auto-pull image %s: %w", target, err)
+	if err := m.Runtime.Pull(ctx, remote); err != nil {
+		return "", fmt.Errorf("auto-pull image %s: %w", remote, err)
 	}
-	return nil
+	return remote, nil
+}
+
+func effectiveTag(tag string) string {
+	if tag == "" || tag == "<none>" {
+		return "latest"
+	}
+	return tag
 }
 
 func imageMatches(img runtime.ImageInfo, target string) bool {
@@ -690,8 +734,13 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (*EngagementMeta
 	}
 	autoPull := opts.AutoPull == nil || *opts.AutoPull
 	if autoPull {
-		if err := m.EnsureImage(ctx, spec.Image, opts.OnPull); err != nil {
+		resolvedImg, err := m.EnsureImage(ctx, spec.Image, opts.OnPull)
+		if err != nil {
 			return nil, err
+		}
+		if resolvedImg != "" {
+			spec.Image = resolvedImg
+			meta.Image = resolvedImg
 		}
 	}
 	if _, err := m.Runtime.Run(ctx, *spec); err != nil {

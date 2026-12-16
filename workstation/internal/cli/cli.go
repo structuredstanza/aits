@@ -262,10 +262,14 @@ func (a *App) cmdStart(ctx context.Context, st Styler, args []string) error {
 		}
 	} else if needsNamePrompt {
 		// Ensure image is present first (auto-pull if missing), then prompt for container name on TTY.
-		if err := mgr.EnsureImage(ctx, resolvedImage, func(img string) {
+		pulledImg, err := mgr.EnsureImage(ctx, resolvedImage, func(img string) {
 			fmt.Fprintf(a.Stderr, "%s Pulling %s...\n", st.Dim("▸"), img)
-		}); err != nil {
+		})
+		if err != nil {
 			return err
+		}
+		if pulledImg != "" {
+			image = pulledImg
 		}
 		defName := container.DefaultEngagementName(resolvedImage, time.Now())
 		name = a.promptContainerName(st, defName)
@@ -648,7 +652,7 @@ func (a *App) cmdImage(ctx context.Context, st Styler, args []string) error {
 		if len(rest) < 1 {
 			return errors.New("usage: aits image pull <image|alias>")
 		}
-		target := container.ResolveImageAlias(rest[0], cfg.DefaultImage)
+		target := container.RemoteImageRef(container.ResolveImageAlias(rest[0], cfg.DefaultImage))
 		return rt.Pull(ctx, target)
 
 	case "build":

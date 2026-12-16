@@ -426,7 +426,7 @@ func TestCLI_StartShorthandEphemeralAndNamePrompt(t *testing.T) {
 	if code := app1.Run(context.Background(), []string{"start", "ad", "--rm"}); code != 0 {
 		t.Fatalf("aits start ad --rm exited %d: %s", code, err1.String())
 	}
-	if len(rt1.runSpecs) != 1 || rt1.runSpecs[0].Name != "aits-ad-temp" || rt1.runSpecs[0].Image != "aits/ad:latest" {
+	if len(rt1.runSpecs) != 1 || rt1.runSpecs[0].Name != "aits-ad-temp" || rt1.runSpecs[0].Image != "ghcr.io/structuredstanza/aits-ad:latest" {
 		t.Fatalf("unexpected ephemeral run spec: %+v", rt1.runSpecs)
 	}
 	if len(rt1.removed) != 1 || rt1.removed[0] != "aits-ad-temp" {
@@ -443,8 +443,8 @@ func TestCLI_StartShorthandEphemeralAndNamePrompt(t *testing.T) {
 	if code := app2.Run(context.Background(), []string{"start", "web", "--detach"}); code != 0 {
 		t.Fatalf("aits start web --detach exited %d: %s", code, err2.String())
 	}
-	if len(rt2.runSpecs) != 1 || rt2.runSpecs[0].Name != "aits-client-web" || rt2.runSpecs[0].Image != "aits/web:latest" {
-		t.Fatalf("expected prompted name aits-client-web with aits/web:latest, got %+v", rt2.runSpecs)
+	if len(rt2.runSpecs) != 1 || rt2.runSpecs[0].Name != "aits-client-web" || rt2.runSpecs[0].Image != "ghcr.io/structuredstanza/aits-web:latest" {
+		t.Fatalf("expected prompted name aits-client-web with ghcr.io/structuredstanza/aits-web:latest, got %+v", rt2.runSpecs)
 	}
 
 	// 3. Explicit positional name + image alias (`aits start acme full --detach`): no prompt.
@@ -453,7 +453,7 @@ func TestCLI_StartShorthandEphemeralAndNamePrompt(t *testing.T) {
 	if code := app3.Run(context.Background(), []string{"start", "acme", "full", "--detach"}); code != 0 {
 		t.Fatalf("aits start acme full --detach exited %d: %s", code, err3.String())
 	}
-	if len(rt3.runSpecs) != 1 || rt3.runSpecs[0].Name != "aits-acme" || rt3.runSpecs[0].Image != "aits/full:latest" {
-		t.Fatalf("expected aits-acme with aits/full:latest, got %+v", rt3.runSpecs)
+	if len(rt3.runSpecs) != 1 || rt3.runSpecs[0].Name != "aits-acme" || rt3.runSpecs[0].Image != "ghcr.io/structuredstanza/aits-full:latest" {
+		t.Fatalf("expected aits-acme with ghcr.io/structuredstanza/aits-full:latest, got %+v", rt3.runSpecs)
 	}
 }

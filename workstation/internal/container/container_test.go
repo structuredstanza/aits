@@ -302,8 +302,8 @@ func TestStart_EphemeralAutoPullAndCleanup(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ephemeral Start failed: %v", err)
 	}
-	if len(fr.pullCalls) != 1 || fr.pullCalls[0] != "aits/ad:latest" {
-		t.Errorf("expected auto-pull of aits/ad:latest, got %v", fr.pullCalls)
+	if len(fr.pullCalls) != 1 || fr.pullCalls[0] != "ghcr.io/structuredstanza/aits-ad:latest" {
+		t.Errorf("expected auto-pull of ghcr.io/structuredstanza/aits-ad:latest, got %v", fr.pullCalls)
 	}
 	if !meta.EphemeralRemoved || len(fr.removeCalls) != 1 || fr.removeCalls[0] != "aits-ad-temp" {
 		t.Errorf("expected ephemeral container to be auto-removed on exit, meta=%+v removeCalls=%v", meta, fr.removeCalls)
@@ -313,11 +313,18 @@ func TestStart_EphemeralAutoPullAndCleanup(t *testing.T) {
 		t.Errorf("expected ephemeral workspace %s to be wiped on exit", ws)
 	}
 
-	// Present locally (with localhost/ Podman prefix): must skip Pull.
+	// Present locally (with localhost/ Podman prefix): must skip Pull and prefer localhost/.
 	fr.pullCalls = nil
-	fr.imagesReply = []runtime.ImageInfo{{Repository: "localhost/aits/web", Tag: "latest"}}
-	if err := mgr.EnsureImage(context.Background(), "aits/web:latest", nil); err != nil {
+	fr.imagesReply = []runtime.ImageInfo{
+		{Repository: "docker.io/aits/web", Tag: "latest"},
+		{Repository: "localhost/aits/web", Tag: "latest"},
+	}
+	gotRef, err := mgr.EnsureImage(context.Background(), "aits/web:latest", nil)
+	if err != nil {
 		t.Fatalf("EnsureImage failed: %v", err)
+	}
+	if gotRef != "localhost/aits/web:latest" {
+		t.Errorf("expected localhost/aits/web:latest, got %q", gotRef)
 	}
 	if len(fr.pullCalls) != 0 {
 		t.Errorf("expected no pull when image already present locally, got %v", fr.pullCalls)
