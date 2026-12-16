@@ -380,3 +380,257 @@ func BenchmarkScrub(b *testing.B) {
 		_ = sc.Scrub(prompt)
 	}
 }
+
+func TestScrub_Tier1Regression_IntegrityHashesAndPublicDigests(t *testing.T) {
+	dir := t.TempDir()
+	histPath := filepath.Join(dir, ".aits-history.json")
+	histJSON := `{"version":1,"creds":[{"username":"backup_op","nt_hash":"8846f7eaee8fb117ad06bdd830b7586c"}]}`
+	if err := os.WriteFile(histPath, []byte(histJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sc, err := New(Options{Policy: roe.CloudPolicyRedactOnly, HistoryPath: histPath})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	benignCases := []struct {
+		name  string
+		input string
+	}{
+		{
+			name: "git log SHA-1",
+			input: "commit 7a8b9c0d1e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b (HEAD -> main)\n" +
+				"Author: Release Bot <release-bot@localhost>\n\n" +
+				"commit 3f4e5d6c7b8a90123456789abcdef0123456789a",
+		},
+		{
+			name: "sha256sum output",
+			input: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  empty.txt\n" +
+				"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824  app-linux-amd64.tar.gz",
+		},
+		{
+			name: "md5sum output",
+			input: "098f6bcd4621d373cade4e832627b4f6  /usr/bin/env\n" +
+				"5d41402abc4b2a76b9719d911017c592  /usr/bin/id",
+		},
+		{
+			name: "ssh-hostkey SHA256 fingerprint",
+			input: "| ssh-hostkey:\n" +
+				"|   256 SHA256:nThbg6kXUpJWGl7E1IGOCspRomTxdCARLviKw6E5SY8 (ECDSA)\n" +
+				"|_  256 SHA256:p2QAMXNIC1TJYWeIOttrVc98/R1BUFWu3/LiyKgUfQM (ED25519)",
+		},
+		{
+			name: "CSP sha256 and nonce",
+			input: "Content-Security-Policy: default-src 'self'; script-src 'self' " +
+				"'nonce-rAnd0mN0nc3Valu3Base64==' 'sha256-B2yPHKaXnvFWtRChIbabYmUBFZdVfKKXHbWtWidDVF8='",
+		},
+		{
+			name: "CloudFront and CDN trace headers",
+			input: "HTTP/2 200\ncontent-type: application/javascript\n" +
+				"etag: \"d41d8cd98f00b204e9800998ecf8427e\"\n" +
+				"via: 1.1 9a4f7c2e1b8d3e6f5a0c1d2e3f4a5b6c.cloudfront.net (CloudFront)\n" +
+				"x-amz-cf-pop: FRA56-P2\n" +
+				"x-amz-cf-id: K9mN3pQ7rS2tU5vW8xY1zA4bC6dE9fG2hI5jK8lM1nO4pQ7rS0tU==\n" +
+				"cf-ray: 8742a9bc1f20e4a1-LHR",
+		},
+		{
+			name: "DNSSEC RRSIG and DS",
+			input: "example.org.\t3600\tIN\tRRSIG\tA 13 2 3600 20260501000000 20260401000000 41203 example.org. m9K2pL4qR7sT0vW3xY6zA8bC1dE4fG7hI0jK3lM6nO9pQ2rS5tU8vW==\n" +
+				"example.org.\t3600\tIN\tDS\t41203 13 2 8A3F1C2D4E5B6A7C8D9E0F1A2B3C4D5E6F7A8B9C0D1E2F3A4B5C6D7E8F9A0B1C",
+		},
+	}
+
+	for _, tc := range benignCases {
+		t.Run("preserve/"+tc.name, func(t *testing.T) {
+			res := sc.Scrub(tc.input)
+			if res.Blocked {
+				t.Fatalf("unexpected block: %s", res.Reason)
+			}
+			if res.RedactionsCount != 0 {
+				t.Fatalf("expected 0 redactions for %s, got %d (findings=%+v)\nscrubbed:\n%s", tc.name, res.RedactionsCount, res.Findings, res.Scrubbed)
+			}
+		})
+	}
+
+	// Ensure aits-hist NT hash and labeled secret hex are STILL redacted.
+	secretInput := "nxc smb -H 8846f7eaee8fb117ad06bdd830b7586c\n" +
+		"SIGNING_SECRET=e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\n" +
+		`{"x_custom_sig": "Zx9Km2Pq7Rs4Tu8Vw1Xy6Za3Bc5De9Fg2Hi4"}`
+	res := sc.Scrub(secretInput)
+	for _, secret := range []string{
+		"8846f7eaee8fb117ad06bdd830b7586c",
+		"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		"Zx9Km2Pq7Rs4Tu8Vw1Xy6Za3Bc5De9Fg2Hi4",
+	} {
+		if strings.Contains(res.Scrubbed, secret) {
+			t.Errorf("expected secret %q to be redacted, got:\n%s", secret, res.Scrubbed)
+		}
+	}
+}
+
+func TestScrub_Tier1Regression_PresidioDriverLicenseContextAndGuards(t *testing.T) {
+	sc, err := New(Options{Policy: roe.CloudPolicyRedactOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	httpPayload := strings.Join([]string{
+		"HTTP/2 200",
+		"date: Sun, 12 Apr 2026 10:22:09 GMT",
+		"content-type: application/json; charset=utf-8",
+		`etag: W/"661a2b3c-14f8"`,
+		"x-request-id: 550e8400-e29b-41d4-a716-446655440000",
+		"x-correlation-id: f47ac10b-58cc-4372-a567-0e02b2c3d479",
+		"cf-ray: 8742a9bc1f20e4a1-LHR",
+		"x-amz-cf-pop: FRA56-P2",
+		"strict-transport-security: max-age=31536000; includeSubDomains",
+		`{"status":"healthy","version":"2.14.3","uptime_sec":842191}`,
+	}, "\n")
+
+	res := sc.Scrub(httpPayload)
+	if res.Blocked || res.RedactionsCount != 0 {
+		t.Fatalf("expected 0 redactions on benign HTTP headers, got blocked=%v count=%d findings=%+v\n%s",
+			res.Blocked, res.RedactionsCount, res.Findings, res.Scrubbed)
+	}
+
+	// Even when explicit license context is present, UUIDs and max-age/uptime_sec must remain intact,
+	// while a genuine driver license number is redacted.
+	mixed := "Driver license: D1234567; request_id=550e8400-e29b-41d4-a716-446655440000; max-age=31536000; uptime_sec=842191"
+	resMixed := sc.Scrub(mixed)
+	if strings.Contains(resMixed.Scrubbed, "D1234567") {
+		t.Errorf("expected real driver license D1234567 to be redacted, got: %s", resMixed.Scrubbed)
+	}
+	for _, keep := range []string{"550e8400-e29b-41d4-a716-446655440000", "max-age=31536000", "uptime_sec=842191"} {
+		if !strings.Contains(resMixed.Scrubbed, keep) {
+			t.Errorf("expected %q to be preserved, got: %s", keep, resMixed.Scrubbed)
+		}
+	}
+}
+
+func TestScrub_Tier1Regression_MACVsX509Thumbprints(t *testing.T) {
+	sc, err := New(Options{Policy: roe.CloudPolicyRedactOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	certOutput := strings.Join([]string{
+		"Serial Number:",
+		"    4a:1c:9e:03:b7:22:8f:41:d0:6e:55:19:c8:3b:a2:74",
+		"X509v3 Subject Key Identifier:",
+		"    7B:41:2E:8F:90:1A:3C:5D:6E:7F:80:91:A2:B3:C4:D5:E6:F7:08:19",
+		"SHA1 Fingerprint=A1:B2:C3:D4:E5:F6:07:18:29:3A:4B:5C:6D:7E:8F:90:11:22:33:44",
+	}, "\n")
+	resCert := sc.Scrub(certOutput)
+	if resCert.RedactionsCount != 0 {
+		t.Fatalf("expected X.509 serial/thumbprint to have 0 redactions, got %d (findings=%+v)\n%s",
+			resCert.RedactionsCount, resCert.Findings, resCert.Scrubbed)
+	}
+
+	macOutput := "hostA=00:1A:2B:3C:4D:5E hostB=aa-bb-cc-11-22-33"
+	resMAC := sc.Scrub(macOutput)
+	if resMAC.RedactionsCount != 2 {
+		t.Fatalf("expected 2 MAC redactions, got %d (%s)", resMAC.RedactionsCount, resMAC.Scrubbed)
+	}
+	if strings.Contains(resMAC.Scrubbed, "00:1A:2B:3C:4D:5E") || strings.Contains(resMAC.Scrubbed, "aa-bb-cc-11-22-33") {
+		t.Fatalf("standalone MAC leaked: %s", resMAC.Scrubbed)
+	}
+}
+
+func TestScrub_Tier1Regression_EnvSecretKeysAndHashChar(t *testing.T) {
+	sc, err := New(Options{Policy: roe.CloudPolicyRedactOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	input := strings.Join([]string{
+		"APP_ENV=production",
+		"APP_SECRET=Sup3rS3cretAppKey#2026Eval",
+		"JWT_SECRET=MyJwtS3cret#998877",
+		"API_KEY=liveKey#44556677",
+		"DB_PASSWORD=DbPass#2026Prod",
+	}, "\n")
+	res := sc.Scrub(input)
+	if res.Blocked {
+		t.Fatalf("unexpected block: %s", res.Reason)
+	}
+	for _, secret := range []string{
+		"Sup3rS3cretAppKey#2026Eval",
+		"MyJwtS3cret#998877",
+		"liveKey#44556677",
+		"DbPass#2026Prod",
+	} {
+		if strings.Contains(res.Scrubbed, secret) {
+			t.Errorf("expected env secret %q to be redacted, got:\n%s", secret, res.Scrubbed)
+		}
+	}
+	if !strings.Contains(res.Scrubbed, "APP_ENV=production") {
+		t.Errorf("expected APP_ENV=production to be preserved, got:\n%s", res.Scrubbed)
+	}
+}
+
+func TestScrub_Tier1Regression_PGPBlockAndMultilineCCacheHardBlocks(t *testing.T) {
+	sc, err := New(Options{RoE: testRoE(t)})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name     string
+		input    string
+		wantRule string
+	}{
+		{
+			name: "PGP armored private key block",
+			input: "$ gpg --export-secret-keys --armor ops@example.org\n" +
+				"-----BEGIN PGP PRIVATE KEY BLOCK-----\n" +
+				"Version: GnuPG v2\n\n" +
+				"lQOYBGSyntheticGnuPGArmoredPrivateKeyBlockTestOnly0123456789==\n" +
+				"-----END PGP PRIVATE KEY BLOCK-----",
+			wantRule: "pem_private_key",
+		},
+		{
+			name: "multi-line ccache base64",
+			input: "# Exported TGT (KRB5CCNAME=administrator.ccache):\n" +
+				"BQQAAgAMAAgABAAAAAAAAAABAAlDT1JQLkFDTUUAAQ1hZG1pbmlzdHJhdG9yAAAACQ==",
+			wantRule: "ccache_base64",
+		},
+		{
+			name: "multi-line kirbi krbtgt base64",
+			input: "# kirbi krbtgt ticket:\n" +
+				"doIFRjCCBUKgAwIBBaEDAgEWooIEVDCCBFBhggRMMIIESKADAgEFoQ4bDENPUlAuQUNNRS5MT0NBTA==",
+			wantRule: "ccache_base64",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := sc.Scrub(tc.input)
+			if !res.Blocked {
+				t.Fatalf("expected %s to be hard-blocked, got Scrubbed=%q", tc.name, res.Scrubbed)
+			}
+			if len(res.Findings) == 0 || res.Findings[0].Rule != tc.wantRule {
+				t.Fatalf("expected rule %q, got findings=%+v", tc.wantRule, res.Findings)
+			}
+		})
+	}
+}
+
+func TestScrub_Tier1Regression_Amex465CreditCard(t *testing.T) {
+	sc, err := New(Options{Policy: roe.CloudPolicyRedactOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	input := "ValidAmexDash=3782-822463-10005 ValidAmexSpace=3782 822463 10005 InvalidAmex=3782-822463-10006"
+	res := sc.Scrub(input)
+	if res.Blocked {
+		t.Fatalf("unexpected block: %s", res.Reason)
+	}
+	if strings.Contains(res.Scrubbed, "3782-822463-10005") || strings.Contains(res.Scrubbed, "3782 822463 10005") {
+		t.Fatalf("expected valid 4-6-5 AmEx cards to be redacted, got: %s", res.Scrubbed)
+	}
+	if !strings.Contains(res.Scrubbed, "3782-822463-10006") {
+		t.Fatalf("expected invalid Luhn 4-6-5 AmEx to be preserved, got: %s", res.Scrubbed)
+	}
+}

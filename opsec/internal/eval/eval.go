@@ -573,9 +573,11 @@ var (
 // Common file extensions that should not be mistaken for target domain names in free-form CLI commands.
 var ignoredFileExts = map[string]bool{
 	"sh": true, "py": true, "go": true, "js": true, "ts": true, "rb": true, "pl": true, "ps1": true,
-	"txt": true, "log": true, "json": true, "jsonl": true, "yml": true, "yaml": true, "toml": true, "xml": true, "csv": true, "md": true, "html": true, "css": true,
+	"txt": true, "log": true, "json": true, "jsonl": true, "ndjson": true, "yml": true, "yaml": true, "toml": true, "xml": true, "csv": true, "md": true, "html": true, "css": true,
 	"exe": true, "dll": true, "so": true, "bin": true, "elf": true, "msi": true, "cab": true, "zip": true, "tar": true, "gz": true, "7z": true, "rar": true,
-	"dit": true, "dmp": true, "ccache": true, "kirbi": true, "pfx": true, "pem": true, "key": true, "crt": true, "cer": true, "der": true,
+	"dit": true, "dmp": true, "ccache": true, "kirbi": true, "pfx": true, "pem": true, "pub": true, "asc": true, "gpg": true, "ovpn": true, "key": true, "crt": true, "cer": true, "der": true,
+	"hive": true, "ntds": true, "sam": true, "hta": true, "sct": true, "bak": true, "tmp": true, "out": true, "lock": true, "mod": true, "sum": true,
+	"pdf": true, "docx": true, "png": true, "jpg": true, "cast": true,
 	"sock": true, "pid": true, "conf": true, "cfg": true, "ini": true, "db": true, "sqlite": true, "nmap": true, "gnmap": true, "pcap": true, "pcapng": true,
 }
 

@@ -57,9 +57,8 @@ func parseElasticTOML(data []byte, source string) ([]Rule, error) {
 	tags := toStringSlice(doc.rule["tags"])
 	indices := toStringSlice(doc.rule["index"])
 	telemetry := mapElasticTelemetry(tags, indices, query)
-	tools, patterns := extractElasticIndicators(query)
-
-	if len(tools) == 0 && len(patterns) == 0 {
+	tools, patterns, matchAll, ok := extractElasticIndicators(query)
+	if !ok {
 		return nil, nil
 	}
 
@@ -88,7 +87,7 @@ func parseElasticTOML(data []byte, source string) ([]Rule, error) {
 		source = "elastic:" + filepath.Base(ruleID)
 	}
 
-	return []Rule{{
+	rule := Rule{
 		ID:         id,
 		Name:       name,
 		Tool:       primaryTool,
@@ -96,12 +95,18 @@ func parseElasticTOML(data []byte, source string) ([]Rule, error) {
 		Severity:   severity,
 		NoiseScore: riskScore,
 		Patterns:   dedupeStrings(patterns),
+		MatchAll:   dedupeStrings(matchAll),
 		MitreIDs:   dedupeStrings(doc.techniques),
 		Detections: detections,
 		Tags:       dedupeStrings(tags),
 		Telemetry:  telemetry,
 		Source:     source,
-	}}, nil
+	}
+	sanitized, keep := sanitizeExternalRule(rule)
+	if !keep {
+		return nil, nil
+	}
+	return []Rule{sanitized}, nil
 }
 
 func mapElasticTelemetry(tags, indices []string, query string) []string {
@@ -144,14 +149,116 @@ func mapElasticTelemetry(tags, indices []string, query string) []string {
 }
 
 var (
-	elasticProcFieldRe = regexp.MustCompile(`(?i)\b(?:process\.name|process\.pe\.original_file_name|winlog\.event_data\.OriginalFileName)\s*(?::|==|in)\s*(?:\(([^)]+)\)|"([^"]+)"|'([^']+)')`)
-	elasticCmdFieldRe  = regexp.MustCompile(`(?i)\b(?:process\.command_line|process\.args|process\.executable)\s*(?::|==|in)\s*(?:\(([^)]+)\)|"([^"]+)"|'([^']+)')`)
+	elasticProcFieldRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_.])(?:process\.name|process\.pe\.original_file_name|winlog\.event_data\.OriginalFileName)\s*(?::|==|in)\s*(?:\(([^)]+)\)|"([^"]+)"|'([^']+)')`)
+	elasticCmdFieldRe  = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_.])(?:process\.command_line|process\.args)\s*(?::|==|in|like~?)\s*(?:\(([^)]+)\)|"([^"]+)"|'([^']+)')`)
 	elasticQuotedRe    = regexp.MustCompile(`"([^"]{2,120})"|'([^']{2,120})'`)
+	elasticNonProcRe   = regexp.MustCompile(`(?i)^\s*(?:file|registry|network|dns|library|authentication|api)\s+where\b`)
 )
 
-func extractElasticIndicators(query string) (tools, patterns []string) {
-	// Extract explicit process names.
-	for _, m := range elasticProcFieldRe.FindAllStringSubmatch(query, -1) {
+// stripElasticNotClauses removes `not (...)` and `not <field> <op> <val>` exclusion
+// blocks so excluded benign binaries (e.g., `and not (process.name in ("ls", "find"))`)
+// are never extracted as positive detection indicators.
+func stripElasticNotClauses(q string) string {
+	lower := strings.ToLower(q)
+	var b strings.Builder
+	b.Grow(len(q))
+	n := len(q)
+	i := 0
+	inSingle := false
+	inDouble := false
+
+	for i < n {
+		c := q[i]
+		if c == '\'' && !inDouble {
+			inSingle = !inSingle
+			b.WriteByte(c)
+			i++
+			continue
+		}
+		if c == '"' && !inSingle && (i == 0 || q[i-1] != '\\') {
+			inDouble = !inDouble
+			b.WriteByte(c)
+			i++
+			continue
+		}
+		if !inSingle && !inDouble {
+			// Check word boundary before "not"
+			prevOK := i == 0 || !(isIdentChar(lower[i-1]))
+			if prevOK && strings.HasPrefix(lower[i:], "not") && (i+3 == n || !isIdentChar(lower[i+3])) {
+				j := i + 3
+				for j < n && (q[j] == ' ' || q[j] == '\t' || q[j] == '\n' || q[j] == '\r') {
+					j++
+				}
+				if j < n && q[j] == '(' {
+					// Skip balanced parenthesized exclusion block.
+					depth := 1
+					j++
+					sIn, dIn := false, false
+					for j < n && depth > 0 {
+						ch := q[j]
+						if ch == '\'' && !dIn {
+							sIn = !sIn
+						} else if ch == '"' && !sIn && (j == 0 || q[j-1] != '\\') {
+							dIn = !dIn
+						} else if !sIn && !dIn {
+							if ch == '(' {
+								depth++
+							} else if ch == ')' {
+								depth--
+							}
+						}
+						j++
+					}
+					b.WriteByte(' ')
+					i = j
+					continue
+				}
+				// Skip single negated predicate up to next top-level `and`/`or`/`)`/`]`/newline.
+				sIn, dIn := false, false
+				depth := 0
+				for j < n {
+					ch := q[j]
+					if ch == '\'' && !dIn {
+						sIn = !sIn
+					} else if ch == '"' && !sIn && (j == 0 || q[j-1] != '\\') {
+						dIn = !dIn
+					} else if !sIn && !dIn {
+						if ch == '(' {
+							depth++
+						} else if ch == ')' {
+							if depth == 0 {
+								break
+							}
+							depth--
+						} else if ch == ']' && depth == 0 {
+							break
+						} else if depth == 0 && (strings.HasPrefix(lower[j:], " and ") || strings.HasPrefix(lower[j:], " or ")) {
+							break
+						}
+					}
+					j++
+				}
+				b.WriteByte(' ')
+				i = j
+				continue
+			}
+		}
+		b.WriteByte(c)
+		i++
+	}
+	return b.String()
+}
+
+func isIdentChar(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.'
+}
+
+func extractElasticIndicators(query string) (tools, patterns, matchAll []string, ok bool) {
+	cleaned := stripElasticNotClauses(query)
+	lowerClean := strings.ToLower(cleaned)
+
+	// Extract explicit process names (ONLY into tools, NEVER into patterns).
+	for _, m := range elasticProcFieldRe.FindAllStringSubmatch(cleaned, -1) {
 		group := m[1]
 		if group == "" {
 			group = m[2]
@@ -161,39 +268,118 @@ func extractElasticIndicators(query string) (tools, patterns []string) {
 		}
 		for _, tok := range extractQuotedOrBareTokens(group) {
 			tok = strings.Trim(tok, "*?")
-			if tok == "" || len(tok) < 2 {
+			if tok == "" || len(tok) < 2 || strings.ContainsAny(tok, "*?") {
 				continue
 			}
 			base := tok
 			if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {
 				base = base[idx+1:]
 			}
-			if base != "" {
-				tools = append(tools, strings.ToLower(base))
-				patterns = append(patterns, base)
+			base = strings.ToLower(strings.TrimSpace(base))
+			if base != "" && !strings.HasSuffix(base, ".") {
+				tools = append(tools, base)
 			}
 		}
 	}
 
-	// Extract command line / args / executable patterns.
-	for _, m := range elasticCmdFieldRe.FindAllStringSubmatch(query, -1) {
-		group := m[1]
-		if group == "" {
-			group = m[2]
+	// Extract concrete process.command_line / process.args patterns while preserving AND/OR groups.
+	var orGroups [][]string
+	for _, m := range elasticCmdFieldRe.FindAllStringSubmatch(cleaned, -1) {
+		isGroup := m[1] != ""
+		raw := m[1]
+		if raw == "" {
+			raw = m[2]
 		}
-		if group == "" {
-			group = m[3]
+		if raw == "" {
+			raw = m[3]
 		}
-		for _, tok := range extractQuotedOrBareTokens(group) {
-			tok = strings.Trim(tok, "*?")
-			if tok == "" || len(tok) < 3 {
+		var vals []string
+		for _, tok := range extractQuotedOrBareTokens(raw) {
+			tok = strings.TrimSpace(strings.Trim(tok, "*?"))
+			// Skip patterns containing internal wildcards like "*-*d*" or "/proc/*/maps"
+			if tok == "" || len(tok) < 3 || strings.ContainsAny(tok, "*?") {
 				continue
 			}
-			patterns = append(patterns, tok)
+			vals = append(vals, tok)
+		}
+		vals = dedupeStrings(vals)
+		if len(vals) == 0 {
+			continue
+		}
+		if !isGroup && len(vals) == 1 {
+			matchAll = append(matchAll, vals[0])
+		} else {
+			orGroups = append(orGroups, vals)
 		}
 	}
 
-	return dedupeStrings(tools), dedupeStrings(patterns)
+	tools = dedupeStrings(tools)
+	matchAll = dedupeStrings(matchAll)
+
+	// Skip non-process event queries (file/registry/network/dns) unless concrete CLI args exist.
+	if elasticNonProcRe.MatchString(cleaned) && len(matchAll) == 0 && len(orGroups) == 0 {
+		return nil, nil, nil, false
+	}
+
+	// Skip Elastic rules that depend on runtime process.parent / process.user.id / file.path
+	// without concrete CLI command_line/args patterns (unless all tools are unmistakably offensive).
+	hasRuntimeOnlyContext := strings.Contains(lowerClean, "process.parent.") ||
+		strings.Contains(lowerClean, "process.user.id") ||
+		strings.Contains(lowerClean, "process.real_user.id") ||
+		strings.Contains(lowerClean, "file.path") ||
+		strings.Contains(lowerClean, "event.category:file") ||
+		strings.Contains(lowerClean, `event.category == "file"`)
+	if hasRuntimeOnlyContext && len(matchAll) == 0 && len(orGroups) == 0 {
+		var offensiveOnly []string
+		for _, t := range tools {
+			if !isUbiquitousBenignTool(t) {
+				offensiveOnly = append(offensiveOnly, t)
+			}
+		}
+		if len(offensiveOnly) == 0 {
+			return nil, nil, nil, false
+		}
+		tools = offensiveOnly
+	}
+
+	// Multi-step EQL `sequence` rules often combine multiple processes (e.g., `base64` OR `openssl` OR `python`).
+	// If the query has multiple OR-branches with `sequence` and benign tools, require strong CLI args.
+	if strings.Contains(lowerClean, "sequence ") && len(orGroups) > 0 {
+		// Keep patterns only if there are discriminating patterns; put first group in patterns and rest in matchAll
+		// ONLY when the query isn't a top-level OR of unrelated tool branches.
+		if len(matchAll) == 0 && len(orGroups) == 1 {
+			patterns = orGroups[0]
+		} else if len(matchAll) > 0 {
+			patterns = orGroups[0]
+		} else {
+			// Multiple OR branches across different tools in a sequence: drop if any tool is benign
+			// because flattening cross-branch args loses per-tool binding.
+			hasBenign := false
+			for _, t := range tools {
+				if isUbiquitousBenignTool(t) {
+					hasBenign = true
+					break
+				}
+			}
+			if hasBenign {
+				return nil, nil, nil, false
+			}
+			patterns = orGroups[0]
+		}
+	} else if len(orGroups) > 0 {
+		patterns = dedupeStrings(orGroups[0])
+		for _, g := range orGroups[1:] {
+			if expr, valid := buildOrGroupRegex(g); valid {
+				matchAll = append(matchAll, expr)
+			}
+		}
+	}
+
+	if len(tools) == 0 && len(patterns) == 0 && len(matchAll) == 0 {
+		return nil, nil, nil, false
+	}
+
+	return tools, dedupeStrings(patterns), dedupeStrings(matchAll), true
 }
 
 func extractQuotedOrBareTokens(s string) []string {

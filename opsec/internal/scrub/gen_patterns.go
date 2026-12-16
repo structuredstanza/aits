@@ -391,6 +391,56 @@ var (
 	rePyStringSimple  = regexp.MustCompile(`["']([^"'\n]+)["']`)
 )
 
+var genericPresidioContextStopwords = map[string]bool{
+	"id":             true,
+	"no":             true,
+	"code":           true,
+	"us":             true,
+	"pi":             true,
+	"cf":             true,
+	"lic":            true,
+	"lic#":           true,
+	"reg":            true,
+	"car":            true,
+	"pass":           true,
+	"check":          true,
+	"save":           true,
+	"sec":            true,
+	"sin":            true,
+	"pan":            true,
+	"tin":            true,
+	"fin":            true,
+	"permit":         true,
+	"identification": true,
+	"dls":            true,
+	"cdls":           true,
+}
+
+var presidioContextOverrides = map[string][]string{
+	"US_DRIVER_LICENSE": {"driver", "driver's license", "drivers license", "driver license", "license", "licence", "dln", "dl#", "dmv", "motor vehicle", "driving"},
+}
+
+func sanitizePresidioContext(entity string, raw []string) []string {
+	if override, ok := presidioContextOverrides[entity]; ok {
+		return append([]string(nil), override...)
+	}
+	seen := make(map[string]bool, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, kw := range raw {
+		kw = strings.ToLower(strings.TrimSpace(kw))
+		if len(kw) < 2 || genericPresidioContextStopwords[kw] || seen[kw] {
+			continue
+		}
+		seen[kw] = true
+		out = append(out, kw)
+	}
+	if len(out) == 0 {
+		// Fall back to raw if filtering removed everything so we never disable context gating.
+		return raw
+	}
+	return out
+}
+
 func parsePresidioDir(root string) ([]presidioPattern, int, error) {
 	var files []string
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
@@ -436,6 +486,9 @@ func parsePresidioDir(root string) ([]presidioPattern, int, error) {
 					ctx = append(ctx, kw)
 				}
 			}
+		}
+		if len(ctx) > 0 || presidioContextOverrides[entity] != nil {
+			ctx = sanitizePresidioContext(entity, ctx)
 		}
 
 		patterns := extractPyPatterns(src)

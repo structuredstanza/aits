@@ -88,13 +88,22 @@ func (idx *Index) upsertRule(r Rule) {
 
 func compileRule(r Rule) compiledRule {
 	var toolTokens []string
-	if r.Tool != "" {
-		toolTokens = append(toolTokens, strings.ToLower(strings.TrimSpace(r.Tool)))
-	}
-	for _, a := range r.Aliases {
-		if a = strings.ToLower(strings.TrimSpace(a)); a != "" {
-			toolTokens = append(toolTokens, a)
+	addToolToken := func(raw string) {
+		tok := strings.ToLower(strings.TrimSpace(raw))
+		if tok == "" {
+			return
 		}
+		toolTokens = append(toolTokens, tok)
+		if stem := strings.TrimSuffix(tok, ".exe"); stem != tok && stem != "" {
+			toolTokens = append(toolTokens, stem)
+		}
+		if stem := strings.TrimSuffix(tok, ".py"); stem != tok && stem != "" {
+			toolTokens = append(toolTokens, stem)
+		}
+	}
+	addToolToken(r.Tool)
+	for _, a := range r.Aliases {
+		addToolToken(a)
 	}
 	toolTokens = dedupeStrings(toolTokens)
 
@@ -421,9 +430,9 @@ func (cr *compiledRule) matches(cmd, lowerCmd string, cmdMask uint64, tokens, lo
 		}
 	}
 
-	// 3. Check MatchAll (every pattern must match).
+	// 3. Check literal MatchAll first (trigram / flag fast-path).
 	for i := range cr.matchAll {
-		if !cr.matchAll[i].match(cmd, lowerCmd, cmdMask, tokens, lowerTokens) {
+		if cr.matchAll[i].re == nil && !cr.matchAll[i].match(cmd, lowerCmd, cmdMask, tokens, lowerTokens) {
 			return false
 		}
 	}
@@ -442,6 +451,13 @@ func (cr *compiledRule) matches(cmd, lowerCmd string, cmdMask uint64, tokens, lo
 		}
 	} else if len(cr.toolTokens) == 0 && len(cr.matchAll) == 0 {
 		return false
+	}
+
+	// 5. Check regex MatchAll last (only runs after fast literal/trigram checks pass).
+	for i := range cr.matchAll {
+		if cr.matchAll[i].re != nil && !cr.matchAll[i].match(cmd, lowerCmd, cmdMask, tokens, lowerTokens) {
+			return false
+		}
 	}
 
 	return true

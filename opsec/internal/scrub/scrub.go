@@ -170,11 +170,11 @@ func (s *Scrubber) LoadHistory(path string) error {
 
 // Hard-block detectors for raw sensitive dumps.
 var (
-	rePEMPrivateKey = regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY-----`)
+	rePEMPrivateKey = regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----`)
 	reSecretsDumpLn = regexp.MustCompile(`(?m)^[^\s:]{1,128}:\d+:[a-fA-F0-9]{32}:[a-fA-F0-9]{32}:::`)
 	reKerbDumpLn    = regexp.MustCompile(`(?m)^[^\s:]{1,128}:aes(?:256|128)-cts-hmac-sha1-96:[a-fA-F0-9]{32,}`)
 	reNTDSMarker    = regexp.MustCompile(`(?i)(?:dumping domain credentials.*lmhash:nthash|ntds\.dit\b.*(?:hash|drsuapi|bootkey|pek|aes256|secretsdump)|drsuapi.*dumping)`)
-	reCCacheBase64  = regexp.MustCompile(`(?i)(?:\.ccache|krb5cc|krbtgt).*?(?:BQQ[A-Za-z0-9+/=]{24,}|doI[A-Za-z0-9+/=]{40,})`)
+	reCCacheBase64  = regexp.MustCompile(`(?is)(?:\.ccache|krb5cc|krbtgt)[\s\S]{0,240}?(?:BQQ[A-Za-z0-9+/=]{24,}|doI[A-Za-z0-9+/=]{40,})`)
 	reLSASSDump     = regexp.MustCompile(`(?i)(?:TURNUJOn|lsass\.dmp.*(?:base64|raw|minidump|sekurlsa::minidump))`)
 )
 
@@ -224,7 +224,7 @@ var secretRules = []secretRule{
 	{name: "labeled_nt_hash", kind: "secret", re: regexp.MustCompile(`(?i)(?:ntlm|nt_hash|nthash|lmhash|hash)\s*[:=]\s*([a-fA-F0-9]{32})\b`), groupIdx: 1},
 	{name: "db_connection_uri", kind: "secret", re: regexp.MustCompile(`(?i)\b(?:postgres|postgresql|mysql|mongodb|mongodb\+srv|redis|amqp|mssql)://[^\s'"<>]+`)},
 	{name: "bearer_token", kind: "secret", re: regexp.MustCompile(`(?i)\b(?:Bearer|Basic)\s+([A-Za-z0-9\-._~+/=]{12,})`), groupIdx: 1},
-	{name: "generic_secret_kv", kind: "secret", re: regexp.MustCompile(`(?i)\b(?:password|passwd|pwd|secret|api_key|apikey|access_token|auth_token|client_secret|aws_secret_access_key)\s*[:=]\s*['"]?([^\s'",;]{6,})['"]?`), groupIdx: 1},
+	{name: "generic_secret_kv", kind: "secret", re: regexp.MustCompile(`(?i)\b(?:[A-Za-z0-9_-]*_)?(?:password|passwd|pwd|secret|api_key|apikey|access_token|auth_token|client_secret|aws_secret_access_key|secret_key|private_key|signing_key)\b['"]?\s*[:=]\s*['"]?([^\s'",;]{6,})['"]?`), groupIdx: 1},
 }
 
 type validatedPIIRule struct {
@@ -252,13 +252,46 @@ var skipPresidioEntities = map[string]bool{
 }
 
 var (
-	reCandidateToken = regexp.MustCompile(`[A-Za-z0-9+/=_\-]{20,}`)
-	reIPv4           = regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b`)
-	reDomainBackslashUser = regexp.MustCompile(`\b([A-Za-z0-9._\-]{2,32})\\([A-Za-z0-9._\-]{2,64})\b`)
-	rePlaceholder    = regexp.MustCompile(`^(?:\[REDACTED_SECRET_\d+\]|(?:IP|HOST|DOMAIN|USER|CLIENT)_\d+)$`)
-	reHexOnly        = regexp.MustCompile(`^[a-fA-F0-9]+$`)
-	reUUID           = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	reCandidateToken       = regexp.MustCompile(`[A-Za-z0-9+/=_\-]{20,}`)
+	reIPv4                 = regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b`)
+	reDomainBackslashUser  = regexp.MustCompile(`\b([A-Za-z0-9._\-]{2,32})\\([A-Za-z0-9._\-]{2,64})\b`)
+	rePlaceholder          = regexp.MustCompile(`^(?:\[REDACTED_SECRET_\d+\]|(?:IP|HOST|DOMAIN|USER|CLIENT)_\d+)$`)
+	reHexOnly              = regexp.MustCompile(`^[a-fA-F0-9]+$`)
+	reUUID                 = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+	reUUIDInText           = regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)
+	rePresidioBenignPrefix = regexp.MustCompile(`(?i)(?:max-age|uptime_sec|content-length|cache-control|age|port|pid|uid|gid|ttl|timeout|expires|timestamp|epoch|x-amz-cf-pop|x-request-id|x-correlation-id|cf-ray|etag)["']?\s*[:=]\s*["']?$`)
+	reDNSSECLine           = regexp.MustCompile(`(?i)(?:\bIN\s+(?:RRSIG|DS|DNSKEY|NSEC3|TLSA)\b|\bRRSIG\s|\bDS\s+\d+\s+\d+\s+\d+\s)`)
+	reChecksumLine         = regexp.MustCompile(`^[a-f0-9]{32}(?:[a-f0-9]{8}|[a-f0-9]{32}|[a-f0-9]{96})?\s+\*?\S+`)
+	reGitCommitRef         = regexp.MustCompile(`(?i)(?:^|\s)(?:commit|tree|parent|merge)\s+[a-f0-9]{40}\b`)
+	reSecretLineLabel      = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:secret|password|passwd|pwd|token|api[_-]?key|apikey|auth|bearer|ntlm|nt_hash|nthash|lmhash|private[_-]?key|signing[_-]?key|access[_-]?key)(?:$|[^a-z0-9])`)
+	reHashPrefixBefore     = regexp.MustCompile(`(?i)(?:sha256|sha384|sha512|sha1|md5)\s*[:=-]\s*['"]?$`)
 )
+
+var nonSecretCDNHeaderPrefixes = []string{
+	"x-amz-cf-id:",
+	"cf-ray:",
+	"via:",
+	"etag:",
+	"x-request-id:",
+	"x-correlation-id:",
+}
+
+var integrityLineKeywords = []string{
+	"sha256sum",
+	"md5sum",
+	"sha1sum",
+	"sha512sum",
+	"shasum",
+	"sha256:",
+	"sha256-",
+	"sha1:",
+	"md5:",
+	"sha512:",
+	"checksum",
+	"digest",
+	"fingerprint",
+	"commit ",
+}
 
 // Scrub processes outbound text according to the configured CloudLLMPolicy.
 func (s *Scrubber) Scrub(text string) Result {
@@ -391,6 +424,42 @@ func (s *Scrubber) Scrub(text string) Result {
 			}
 			continue
 		}
+		if rule.name == "pii_mac" {
+			// Avoid greedily slicing 6-byte chunks out of longer colon/hyphen/dot-separated hex sequences
+			// such as 16-byte X.509 certificate serial numbers or 20-byte SHA-1 thumbprints.
+			idxs := rule.re.FindAllStringIndex(out, -1)
+			if len(idxs) > 0 {
+				var b strings.Builder
+				last := 0
+				for _, loc := range idxs {
+					start, end := loc[0], loc[1]
+					if start < last {
+						continue
+					}
+					m := out[start:end]
+					if start > 0 && (out[start-1] == ':' || isHexByte(out[start-1]) || (strings.ContainsRune(m, '-') && out[start-1] == '-') || (strings.ContainsRune(m, '.') && out[start-1] == '.')) {
+						continue
+					}
+					if end < len(out) && (out[end] == ':' || isHexByte(out[end]) || (strings.ContainsRune(m, '-') && out[end] == '-') || (strings.ContainsRune(m, '.') && out[end] == '.')) {
+						continue
+					}
+					if isAlreadyScrubbed(m) || (rule.validate != nil && !rule.validate(m)) {
+						continue
+					}
+					ph := nextSecretPlaceholder(m)
+					redactions++
+					findings = append(findings, Finding{Type: "pii", Rule: rule.name, Replacement: ph})
+					b.WriteString(out[last:start])
+					b.WriteString(ph)
+					last = end
+				}
+				if last > 0 {
+					b.WriteString(out[last:])
+					out = b.String()
+				}
+			}
+			continue
+		}
 		out = rule.re.ReplaceAllStringFunc(out, func(m string) string {
 			if isAlreadyScrubbed(m) {
 				return m
@@ -433,47 +502,96 @@ func (s *Scrubber) Scrub(text string) Result {
 		}
 	}
 
-	// 3c. Generated RE2-safe Presidio patterns with fast context pre-filtering
+	// 3c. Generated RE2-safe Presidio patterns with fast word-boundary context pre-filtering
+	var uuidSpans [][]int
+	uuidSpansReady := false
 	for _, p := range presidioPatterns {
 		if skipPresidioEntities[p.Entity] || p.Regex == nil {
 			continue
 		}
 		if len(p.Context) > 0 {
-			if !containsAnyKeyword(lowerOut, p.Context) {
+			if !containsAnyContextWord(lowerOut, p.Context) {
 				continue
 			}
 		} else if p.Score < 0.5 {
 			continue
 		}
+		idxs := p.Regex.FindAllStringIndex(out, -1)
+		if len(idxs) == 0 {
+			continue
+		}
+		if !uuidSpansReady {
+			uuidSpans = reUUIDInText.FindAllStringIndex(out, -1)
+			uuidSpansReady = true
+		}
+		var b strings.Builder
+		last := 0
 		changed := false
-		out = p.Regex.ReplaceAllStringFunc(out, func(m string) string {
-			if isAlreadyScrubbed(m) {
-				return m
+		for _, loc := range idxs {
+			start, end := loc[0], loc[1]
+			if start < last {
+				continue
+			}
+			m := out[start:end]
+			if isAlreadyScrubbed(m) || overlapsSpan(start, end, uuidSpans) {
+				continue
+			}
+			lineStart := strings.LastIndexByte(out[:start], '\n') + 1
+			if rePresidioBenignPrefix.MatchString(out[lineStart:start]) {
+				continue
+			}
+			if p.Entity == "US_DRIVER_LICENSE" {
+				if len(m) < 4 {
+					continue
+				}
+				if (start > 0 && out[start-1] == '-') || (end < len(out) && out[end] == '-') {
+					continue
+				}
 			}
 			ph := nextSecretPlaceholder(m)
 			redactions++
 			changed = true
 			findings = append(findings, Finding{Type: "pii", Rule: "presidio:" + strings.ToLower(p.Entity), Replacement: ph})
-			return ph
-		})
+			b.WriteString(out[last:start])
+			b.WriteString(ph)
+			last = end
+		}
 		if changed {
+			b.WriteString(out[last:])
+			out = b.String()
 			lowerOut = strings.ToLower(out)
+			uuidSpansReady = false
 		}
 	}
 
 	// 4. Shannon entropy scanner for uncategorized high-entropy secrets
-	out = reCandidateToken.ReplaceAllStringFunc(out, func(tok string) string {
-		if isAlreadyScrubbed(tok) || shouldSkipEntropy(tok) {
-			return tok
-		}
-		if isHighEntropySecret(tok) {
+	if idxs := reCandidateToken.FindAllStringIndex(out, -1); len(idxs) > 0 {
+		var b strings.Builder
+		last := 0
+		for _, loc := range idxs {
+			start, end := loc[0], loc[1]
+			if start < last {
+				continue
+			}
+			tok := out[start:end]
+			if isAlreadyScrubbed(tok) || shouldSkipEntropy(tok) || !isHighEntropySecret(tok) {
+				continue
+			}
+			if shouldSkipEntropyContext(out, start, end, tok) {
+				continue
+			}
 			ph := nextSecretPlaceholder(tok)
 			redactions++
 			findings = append(findings, Finding{Type: "secret", Rule: "high_entropy", Replacement: ph})
-			return ph
+			b.WriteString(out[last:start])
+			b.WriteString(ph)
+			last = end
 		}
-		return tok
-	})
+		if last > 0 {
+			b.WriteString(out[last:])
+			out = b.String()
+		}
+	}
 
 	// 5. Reversible pseudonymization (when policy == pseudonymize)
 	mapDirty := false
@@ -778,6 +896,15 @@ func shouldSkipEntropy(tok string) bool {
 	if reUUID.MatchString(tok) {
 		return true
 	}
+	lowerTok := strings.ToLower(tok)
+	if strings.HasPrefix(lowerTok, "sha256-") ||
+		strings.HasPrefix(lowerTok, "sha384-") ||
+		strings.HasPrefix(lowerTok, "sha512-") ||
+		strings.HasPrefix(lowerTok, "sha1-") ||
+		strings.HasPrefix(lowerTok, "md5-") ||
+		strings.HasPrefix(lowerTok, "nonce-") {
+		return true
+	}
 	// Skip all-lowercase or all-uppercase snake/kebab identifiers without digits
 	hasDigit := false
 	for i := 0; i < len(tok); i++ {
@@ -787,6 +914,98 @@ func shouldSkipEntropy(tok string) bool {
 		}
 	}
 	return !hasDigit
+}
+
+func shouldSkipEntropyContext(text string, start, end int, tok string) bool {
+	lineStart := strings.LastIndexByte(text[:start], '\n') + 1
+	lineEnd := len(text)
+	if rel := strings.IndexByte(text[end:], '\n'); rel >= 0 {
+		lineEnd = end + rel
+	}
+	line := text[lineStart:lineEnd]
+	prefix := text[lineStart:start]
+	trimLine := strings.TrimSpace(line)
+	lowerTrimLine := strings.ToLower(trimLine)
+
+	// Non-secret HTTP/CDN trace & caching headers (e.g. x-amz-cf-id, cf-ray, via, etag).
+	hdrLine := strings.TrimLeft(lowerTrimLine, "<> \t")
+	for _, hdr := range nonSecretCDNHeaderPrefixes {
+		if strings.HasPrefix(hdrLine, hdr) {
+			return true
+		}
+	}
+
+	// Public DNSSEC resource records (RRSIG, DS, DNSKEY, NSEC3, TLSA).
+	if reDNSSECLine.MatchString(line) {
+		return true
+	}
+
+	hasSecretLabel := reSecretLineLabel.MatchString(line)
+
+	// Public SSH hostkey & digest prefixes (e.g. SHA256:<b64>, sha256:<hex>, MD5:<hex>).
+	if !hasSecretLabel && reHashPrefixBefore.MatchString(prefix) {
+		return true
+	}
+
+	// Exact MD5 (32), SHA-1 (40), SHA-256 (64), or SHA-512 (128) hex digests in
+	// integrity, git commit, or checksum contexts — never skip labeled secrets/keys/tokens.
+	if !hasSecretLabel && reHexOnly.MatchString(tok) &&
+		(len(tok) == 32 || len(tok) == 40 || len(tok) == 64 || len(tok) == 128) {
+		if strings.HasPrefix(trimLine, tok) && reChecksumLine.MatchString(trimLine) {
+			return true
+		}
+		if reGitCommitRef.MatchString(line) {
+			return true
+		}
+		if containsAnyKeyword(lowerTrimLine, integrityLineKeywords) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func isHexByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func isASCIIWordByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func overlapsSpan(start, end int, spans [][]int) bool {
+	for _, sp := range spans {
+		if start < sp[1] && end > sp[0] {
+			return true
+		}
+	}
+	return false
+}
+
+func containsAnyContextWord(lowerText string, keywords []string) bool {
+	for _, kw := range keywords {
+		if kw == "" {
+			continue
+		}
+		kwLen := len(kw)
+		needLeft := isASCIIWordByte(kw[0])
+		needRight := isASCIIWordByte(kw[kwLen-1])
+		offset := 0
+		for offset <= len(lowerText)-kwLen {
+			idx := strings.Index(lowerText[offset:], kw)
+			if idx < 0 {
+				break
+			}
+			abs := offset + idx
+			leftOK := !needLeft || abs == 0 || !isASCIIWordByte(lowerText[abs-1])
+			rightOK := !needRight || abs+kwLen == len(lowerText) || !isASCIIWordByte(lowerText[abs+kwLen])
+			if leftOK && rightOK {
+				return true
+			}
+			offset = abs + 1
+		}
+	}
+	return false
 }
 
 func isAlreadyScrubbed(s string) bool {

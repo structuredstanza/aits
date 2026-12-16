@@ -298,10 +298,19 @@ func addCompiledRule(dst map[string]Rule, r Rule) {
 		r.NoiseScore = severityToNoiseScore(strings.ToLower(r.Severity))
 	}
 	r.Patterns = dedupeStrings(r.Patterns)
+	r.MatchAll = dedupeStrings(r.MatchAll)
 	r.Aliases = dedupeStrings(r.Aliases)
 	r.MitreIDs = dedupeStrings(r.MitreIDs)
 	r.Tags = dedupeStrings(r.Tags)
 	r.Telemetry = dedupeStrings(r.Telemetry)
+	srcCat := normalizeSourceCategory(r.Source)
+	if srcCat != "builtin" && srcCat != "tool-profile" {
+		sanitized, ok := sanitizeExternalRule(r)
+		if !ok {
+			return
+		}
+		r = sanitized
+	}
 	dst[r.ID] = r
 }
 

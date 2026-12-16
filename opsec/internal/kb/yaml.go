@@ -170,10 +170,8 @@ func parseSigmaYAML(data []byte, source string) ([]Rule, error) {
 	docs := splitYAMLDocuments(string(data))
 	var out []Rule
 	for _, doc := range docs {
-		rule, ok := parseSingleSigmaDoc(doc, source)
-		if ok {
-			out = append(out, rule)
-		}
+		rules := parseSingleSigmaDoc(doc, source)
+		out = append(out, rules...)
 	}
 	return out, nil
 }
@@ -273,7 +271,172 @@ func mapSigmaTelemetry(product, category, service string) []string {
 	return dedupeStrings(tel)
 }
 
-func parseSingleSigmaDoc(doc, source string) (Rule, bool) {
+// isCLISigmaCategory returns true only for Sigma logsources applicable to CLI command evaluation.
+func isCLISigmaCategory(category string) bool {
+	switch strings.ToLower(strings.TrimSpace(category)) {
+	case "process_creation", "ps_script", "shell", "command":
+		return true
+	default:
+		return false
+	}
+}
+
+type sigmaField struct {
+	baseField string
+	allMod    bool
+	reMod     bool
+	windash   bool
+	values    []string
+}
+
+type sigmaSelection struct {
+	name                string
+	isFilter            bool
+	isListOfMaps        bool
+	hasParentConstraint bool
+	hasNonCLIConstraint bool
+	fields              []*sigmaField
+}
+
+func (s *sigmaSelection) addValue(fieldKey, val string) {
+	val = strings.TrimSpace(val)
+	if val == "" || val == "*" {
+		return
+	}
+	fkLower := strings.ToLower(strings.TrimSpace(fieldKey))
+	baseField := fkLower
+	if idx := strings.IndexByte(baseField, '|'); idx >= 0 {
+		baseField = baseField[:idx]
+	}
+
+	// Track non-CLI constraints without extracting patterns from them.
+	switch {
+	case baseField == "parentimage" || baseField == "parentcommandline" || strings.HasPrefix(baseField, "parent"):
+		s.hasParentConstraint = true
+		return
+	case baseField == "image" || baseField == "originalfilename" || strings.HasSuffix(baseField, ".image"):
+		// CLI executable field.
+	case baseField == "commandline" || baseField == "scriptblocktext" || baseField == "command" || baseField == "":
+		// CLI command-line / script-block field (or bare keyword list).
+		if baseField == "" {
+			baseField = "commandline"
+		}
+	default:
+		// Non-CLI fields (EventID, Provider_Name, c-useragent, Details, AccessMask,
+		// TargetObject, Channel, User, CurrentDirectory, IntegrityLevel, Hashes, etc.)
+		s.hasNonCLIConstraint = true
+		return
+	}
+
+	allMod := strings.Contains(fkLower, "|all")
+	reMod := strings.Contains(fkLower, "|re")
+	windash := strings.Contains(fkLower, "|windash")
+
+	// Append to existing matching field entry if not a list-of-maps new branch, or create one.
+	var target *sigmaField
+	if len(s.fields) > 0 {
+		last := s.fields[len(s.fields)-1]
+		if last.baseField == baseField && last.allMod == allMod && last.reMod == reMod && last.windash == windash {
+			target = last
+		}
+	}
+	if target == nil {
+		target = &sigmaField{
+			baseField: baseField,
+			allMod:    allMod,
+			reMod:     reMod,
+			windash:   windash,
+		}
+		s.fields = append(s.fields, target)
+	}
+
+	if reMod {
+		if _, err := regexp.Compile(val); err == nil {
+			target.values = append(target.values, "re:"+val)
+		}
+		return
+	}
+
+	cleanVal := strings.Trim(val, "*")
+	cleanVal = strings.TrimSpace(cleanVal)
+	if cleanVal == "" {
+		return
+	}
+	if baseField == "image" || baseField == "originalfilename" || strings.HasSuffix(baseField, ".image") {
+		base := cleanVal
+		if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {
+			base = base[idx+1:]
+		}
+		base = strings.ToLower(strings.TrimSpace(base))
+		// Skip wildcard prefix fragments like "python3." from Image|contains: '/python3.'
+		if base == "" || strings.HasSuffix(base, ".") || strings.ContainsAny(base, "*?") {
+			return
+		}
+		target.values = append(target.values, base)
+		return
+	}
+
+	target.values = append(target.values, cleanVal)
+}
+
+func (s *sigmaSelection) extractCLI() (tools, matchAll []string, orGroups [][]string) {
+	var listMapCmdVals []string
+	for _, f := range s.fields {
+		vals := dedupeStrings(f.values)
+		if len(vals) == 0 {
+			continue
+		}
+		if f.baseField == "image" || f.baseField == "originalfilename" || strings.HasSuffix(f.baseField, ".image") {
+			tools = append(tools, vals...)
+			continue
+		}
+		// CommandLine / ScriptBlockText / Command
+		if s.isListOfMaps && !f.allMod {
+			listMapCmdVals = append(listMapCmdVals, vals...)
+			continue
+		}
+		if f.allMod {
+			for _, v := range vals {
+				// Skip 1-char punctuation like "." inside |all lists (e.g. find ' . ' '-exec').
+				if len(strings.TrimSpace(v)) < 2 {
+					continue
+				}
+				matchAll = append(matchAll, v)
+			}
+			continue
+		}
+		if len(vals) == 1 {
+			if len(strings.TrimSpace(vals[0])) >= 2 {
+				matchAll = append(matchAll, vals[0])
+			}
+			continue
+		}
+		orGroups = append(orGroups, vals)
+	}
+	if len(listMapCmdVals) > 0 {
+		listMapCmdVals = dedupeStrings(listMapCmdVals)
+		if len(listMapCmdVals) == 1 {
+			if len(strings.TrimSpace(listMapCmdVals[0])) >= 2 {
+				matchAll = append(matchAll, listMapCmdVals[0])
+			}
+		} else {
+			orGroups = append(orGroups, listMapCmdVals)
+		}
+	}
+	return dedupeStrings(tools), dedupeStrings(matchAll), orGroups
+}
+
+func (s *sigmaSelection) hasAnyCLICmdPatterns() bool {
+	_, all, groups := s.extractCLI()
+	return len(all) > 0 || len(groups) > 0
+}
+
+func (s *sigmaSelection) hasAnyCLITools() bool {
+	tools, _, _ := s.extractCLI()
+	return len(tools) > 0
+}
+
+func parseSingleSigmaDoc(doc, source string) []Rule {
 	lines := strings.Split(doc, "\n")
 	var (
 		id          string
@@ -283,16 +446,28 @@ func parseSingleSigmaDoc(doc, source string) (Rule, bool) {
 		logProduct  string
 		logCategory string
 		logService  string
+		condition   string
 		tags        []string
 		mitreIDs    []string
-		patterns    []string
-		tools       []string
 		saferAlts   []string
 	)
+
+	selections := make(map[string]*sigmaSelection)
+	var selOrder []string
+	getSel := func(name string, isFilter bool) *sigmaSelection {
+		if existing, ok := selections[name]; ok {
+			return existing
+		}
+		sel := &sigmaSelection{name: name, isFilter: isFilter}
+		selections[name] = sel
+		selOrder = append(selOrder, name)
+		return sel
+	}
 
 	section := ""
 	detSubKey := ""
 	detFieldKey := ""
+	var curSel *sigmaSelection
 	inCondition := false
 	inFilter := false
 
@@ -310,6 +485,7 @@ func parseSingleSigmaDoc(doc, source string) (Rule, bool) {
 			inFilter = false
 			detSubKey = ""
 			detFieldKey = ""
+			curSel = nil
 			k, v, ok := splitYAMLKV(trimmed)
 			if !ok {
 				continue
@@ -374,11 +550,12 @@ func parseSingleSigmaDoc(doc, source string) (Rule, bool) {
 			}
 		case "detection":
 			if strings.HasPrefix(trimmed, "- ") {
-				if inCondition || inFilter {
+				if inCondition || inFilter || curSel == nil {
 					continue
 				}
 				rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
 				if fk, fv, ok := splitYAMLKV(rest); ok {
+					curSel.isListOfMaps = true
 					detFieldKey = strings.ToLower(fk)
 					if ind, isBlock := isYAMLBlockScalar(fv); isBlock {
 						blockVal, nextIdx := readYAMLBlockScalar(lines, i+1, indent, ind)
@@ -388,10 +565,10 @@ func parseSingleSigmaDoc(doc, source string) (Rule, bool) {
 					if fv != "" {
 						if strings.HasPrefix(fv, "[") && strings.HasSuffix(fv, "]") {
 							for _, item := range parseInlineYAMLList(fv) {
-								addSigmaPattern(detFieldKey, item, &patterns, &tools)
+								curSel.addValue(detFieldKey, item)
 							}
 						} else {
-							addSigmaPattern(detFieldKey, unquoteYAML(fv), &patterns, &tools)
+							curSel.addValue(detFieldKey, unquoteYAML(fv))
 						}
 					}
 					continue
@@ -400,9 +577,14 @@ func parseSingleSigmaDoc(doc, source string) (Rule, bool) {
 				if val != "" {
 					fk := detFieldKey
 					if fk == "" {
-						fk = detSubKey
+						// Bare list under a selection (e.g., keywords:) -> command-line keywords.
+						if strings.HasPrefix(detSubKey, "keyword") || strings.HasPrefix(detSubKey, "selection") {
+							fk = "commandline"
+						} else {
+							fk = detSubKey
+						}
 					}
-					addSigmaPattern(fk, val, &patterns, &tools)
+					curSel.addValue(fk, val)
 				}
 				continue
 			}
@@ -413,10 +595,13 @@ func parseSingleSigmaDoc(doc, source string) (Rule, bool) {
 					inFilter = false
 					detSubKey = ""
 					detFieldKey = ""
+					curSel = nil
 					if ind, isBlock := isYAMLBlockScalar(v); isBlock {
-						_, nextIdx := readYAMLBlockScalar(lines, i+1, indent, ind)
+						blockVal, nextIdx := readYAMLBlockScalar(lines, i+1, indent, ind)
 						i = nextIdx
+						v = blockVal
 					}
+					condition = strings.TrimSpace(unquoteYAML(v))
 					continue
 				}
 				if indent <= 4 && (strings.HasPrefix(kLower, "filter") || strings.HasPrefix(kLower, "falsepositive")) {
@@ -424,6 +609,7 @@ func parseSingleSigmaDoc(doc, source string) (Rule, bool) {
 					inCondition = false
 					detSubKey = kLower
 					detFieldKey = ""
+					curSel = getSel(kLower, true)
 					continue
 				}
 				if indent <= 4 && v == "" {
@@ -431,10 +617,14 @@ func parseSingleSigmaDoc(doc, source string) (Rule, bool) {
 					inCondition = false
 					detSubKey = kLower
 					detFieldKey = ""
+					curSel = getSel(kLower, false)
 					continue
 				}
 				if inCondition || inFilter {
 					continue
+				}
+				if curSel == nil {
+					curSel = getSel("selection", false)
 				}
 				detFieldKey = kLower
 				if ind, isBlock := isYAMLBlockScalar(v); isBlock {
@@ -445,18 +635,38 @@ func parseSingleSigmaDoc(doc, source string) (Rule, bool) {
 				if v != "" {
 					if strings.HasPrefix(v, "[") && strings.HasSuffix(v, "]") {
 						for _, item := range parseInlineYAMLList(v) {
-							addSigmaPattern(detFieldKey, item, &patterns, &tools)
+							curSel.addValue(detFieldKey, item)
 						}
 					} else {
-						addSigmaPattern(detFieldKey, unquoteYAML(v), &patterns, &tools)
+						curSel.addValue(detFieldKey, unquoteYAML(v))
 					}
 				}
 			}
 		}
 	}
 
-	if title == "" || (len(patterns) == 0 && len(tools) == 0) {
-		return Rule{}, false
+	if title == "" {
+		return nil
+	}
+	// Fix 1: Only compile Sigma rules with CLI-applicable logsource.category.
+	if !isCLISigmaCategory(logCategory) {
+		return nil
+	}
+
+	// Collect positive (non-filter) selections.
+	negated := extractNegatedSigmaSelections(condition)
+	var posSels []*sigmaSelection
+	posByName := make(map[string]*sigmaSelection)
+	for _, name := range selOrder {
+		sel := selections[name]
+		if sel.isFilter || negated[name] {
+			continue
+		}
+		posSels = append(posSels, sel)
+		posByName[name] = sel
+	}
+	if len(posSels) == 0 {
+		return nil
 	}
 
 	if id == "" {
@@ -491,66 +701,308 @@ func parseSingleSigmaDoc(doc, source string) (Rule, bool) {
 		detections = append(detections, desc)
 	}
 
-	primaryTool := ""
-	var aliases []string
-	if len(tools) > 0 {
-		primaryTool = tools[0]
-		if len(tools) > 1 {
-			aliases = tools[1:]
-		}
-	}
-
-	return Rule{
+	baseMeta := Rule{
 		ID:                id,
 		Name:              title,
-		Tool:              primaryTool,
-		Aliases:           dedupeStrings(aliases),
 		Severity:          level,
 		NoiseScore:        score,
-		Patterns:          dedupeStrings(patterns),
 		MitreIDs:          dedupeStrings(mitreIDs),
 		Detections:        detections,
 		SaferAlternatives: saferAlts,
 		Tags:              dedupeStrings(tags),
 		Telemetry:         mapSigmaTelemetry(logProduct, logCategory, logService),
 		Source:            source,
-	}, true
+	}
+
+	// Analyze Sigma condition to preserve AND/OR conjunction semantics.
+	reqSels, orSels, isPureDisjunction := classifySigmaCondition(condition, posSels, posByName)
+
+	// Pure disjunction (e.g., `1 of selection*` or `selection1 or selection2`):
+	// emit each distinct valid branch so tool+arg bindings never cross-pollute.
+	if isPureDisjunction && len(orSels) > 1 {
+		var out []Rule
+		for idx, sel := range orSels {
+			r, ok := buildSigmaRuleFromSelections(baseMeta, []*sigmaSelection{sel}, nil)
+			if !ok {
+				continue
+			}
+			if idx > 0 && len(out) > 0 {
+				r.ID = fmt.Sprintf("%s-%d", baseMeta.ID, len(out)+1)
+			}
+			out = append(out, r)
+		}
+		return out
+	}
+
+	if r, ok := buildSigmaRuleFromSelections(baseMeta, reqSels, orSels); ok {
+		return []Rule{r}
+	}
+	return nil
 }
 
-func addSigmaPattern(fieldKey, val string, patterns, tools *[]string) {
-	val = strings.TrimSpace(val)
-	if val == "" || val == "*" {
-		return
+var sigmaNotClauseRe = regexp.MustCompile(`(?i)\bnot\s+(?:1\s+of\s+|all\s+of\s+)?([a-z0-9_*]+)`)
+
+func extractNegatedSigmaSelections(cond string) map[string]bool {
+	neg := make(map[string]bool)
+	if strings.TrimSpace(cond) == "" {
+		return neg
 	}
-	// Handle |re modifier with RE2 validation.
-	if strings.Contains(fieldKey, "|re") {
-		if _, err := regexp.Compile(val); err == nil {
-			*patterns = append(*patterns, "re:"+val)
+	// Collect identifiers appearing directly after `not`.
+	for _, m := range sigmaNotClauseRe.FindAllStringSubmatch(cond, -1) {
+		tok := strings.ToLower(strings.TrimSpace(m[1]))
+		if tok != "" && !strings.Contains(tok, "*") {
+			neg[tok] = true
 		}
-		return
 	}
-	// Strip leading/trailing wildcards common in Sigma values.
-	cleanVal := strings.Trim(val, "*")
-	if cleanVal == "" {
-		return
+	return neg
+}
+
+func classifySigmaCondition(cond string, posSels []*sigmaSelection, posByName map[string]*sigmaSelection) (reqSels, orSels []*sigmaSelection, isPureDisjunction bool) {
+	if len(posSels) == 1 {
+		return posSels, nil, false
 	}
-	baseField := fieldKey
-	if idx := strings.IndexByte(baseField, '|'); idx >= 0 {
-		baseField = baseField[:idx]
+	cl := strings.ToLower(strings.TrimSpace(cond))
+	if cl == "" {
+		return posSels, nil, false
 	}
-	if baseField == "image" || baseField == "originalfilename" || strings.HasSuffix(baseField, ".image") {
-		// Normalize Windows/Linux path suffixes like `\psexec.exe` -> `psexec.exe`
-		base := cleanVal
-		if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {
-			base = base[idx+1:]
+	// Strip trailing `and not ...` / `not ...` clauses to inspect positive logic.
+	if idx := strings.Index(cl, " and not "); idx >= 0 {
+		cl = strings.TrimSpace(cl[:idx])
+	}
+	cl = strings.TrimSpace(strings.TrimSuffix(cl, ")"))
+	if strings.HasPrefix(cl, "(") && !strings.Contains(cl[1:], ")") {
+		cl = strings.TrimSpace(strings.TrimPrefix(cl, "("))
+	}
+
+	// Check if condition has top-level ` and ` outside parentheses.
+	andParts := splitTopLevelKeyword(cl, " and ")
+	if len(andParts) == 1 {
+		// No top-level AND. Check if it is `all of ...` vs `1 of ...` / `or`.
+		if strings.Contains(cl, "all of ") && !strings.Contains(cl, " or ") {
+			return posSels, nil, false
 		}
-		if base != "" {
-			*tools = append(*tools, strings.ToLower(base))
-			*patterns = append(*patterns, base)
+		if strings.Contains(cl, " or ") || strings.Contains(cl, "1 of ") {
+			return nil, posSels, true
 		}
-		return
+		return posSels, nil, false
 	}
-	*patterns = append(*patterns, cleanVal)
+
+	// Multiple top-level AND clauses: classify each clause as required vs OR-group.
+	seenReq := make(map[string]bool)
+	for _, part := range andParts {
+		p := strings.TrimSpace(strings.Trim(part, "() "))
+		if p == "" || strings.HasPrefix(p, "not ") {
+			continue
+		}
+		if sel, ok := posByName[p]; ok {
+			if !seenReq[sel.name] {
+				seenReq[sel.name] = true
+				reqSels = append(reqSels, sel)
+			}
+			continue
+		}
+		if strings.HasPrefix(p, "all of ") {
+			pat := strings.TrimSpace(strings.TrimPrefix(p, "all of "))
+			for _, sel := range posSels {
+				if matchSigmaSelectionPattern(sel.name, pat) && !seenReq[sel.name] {
+					seenReq[sel.name] = true
+					reqSels = append(reqSels, sel)
+				}
+			}
+			continue
+		}
+		if strings.HasPrefix(p, "1 of ") {
+			pat := strings.TrimSpace(strings.TrimPrefix(p, "1 of "))
+			for _, sel := range posSels {
+				if matchSigmaSelectionPattern(sel.name, pat) && !seenReq[sel.name] {
+					orSels = append(orSels, sel)
+				}
+			}
+			continue
+		}
+		// Parenthesized OR clause like `(selection_a or selection_b)`
+		if strings.Contains(p, " or ") {
+			for _, sub := range strings.Split(p, " or ") {
+				sub = strings.TrimSpace(strings.Trim(sub, "() "))
+				if sel, ok := posByName[sub]; ok && !seenReq[sel.name] {
+					orSels = append(orSels, sel)
+				}
+			}
+		}
+	}
+
+	if len(reqSels) == 0 && len(orSels) == 0 {
+		return posSels, nil, false
+	}
+	return reqSels, orSels, false
+}
+
+func matchSigmaSelectionPattern(name, pat string) bool {
+	if pat == "them" || pat == "*" {
+		return true
+	}
+	if strings.HasSuffix(pat, "*") {
+		return strings.HasPrefix(name, strings.TrimSuffix(pat, "*"))
+	}
+	return name == pat
+}
+
+func splitTopLevelKeyword(s, kw string) []string {
+	var parts []string
+	depth := 0
+	last := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '(':
+			depth++
+		case ')':
+			if depth > 0 {
+				depth--
+			}
+		default:
+			if depth == 0 && strings.HasPrefix(s[i:], kw) {
+				parts = append(parts, s[last:i])
+				i += len(kw) - 1
+				last = i + 1
+			}
+		}
+	}
+	parts = append(parts, s[last:])
+	return parts
+}
+
+func buildSigmaRuleFromSelections(base Rule, reqSels, orSels []*sigmaSelection) (Rule, bool) {
+	var (
+		tools     []string
+		matchAll  []string
+		orGroups  [][]string
+		hasParent bool
+		hasNonCLI bool
+	)
+
+	// Extract from required (AND'd) selections.
+	for _, sel := range reqSels {
+		if sel.hasParentConstraint {
+			hasParent = true
+		}
+		if sel.hasNonCLIConstraint {
+			hasNonCLI = true
+		}
+		t, all, groups := sel.extractCLI()
+		tools = append(tools, t...)
+		matchAll = append(matchAll, all...)
+		orGroups = append(orGroups, groups...)
+	}
+
+	// Extract from optional (OR'd) selections that are AND'd as a group with reqSels.
+	if len(orSels) > 0 {
+		var optTools []string
+		var optCmdVals []string
+		allOptHaveCmd := true
+		for _, sel := range orSels {
+			if sel.hasParentConstraint && !sel.hasAnyCLICmdPatterns() && !sel.hasAnyCLITools() {
+				hasParent = true
+				continue
+			}
+			t, all, groups := sel.extractCLI()
+			optTools = append(optTools, t...)
+			selCmdCount := 0
+			for _, v := range all {
+				optCmdVals = append(optCmdVals, v)
+				selCmdCount++
+			}
+			for _, g := range groups {
+				optCmdVals = append(optCmdVals, g...)
+				selCmdCount += len(g)
+			}
+			if selCmdCount == 0 {
+				allOptHaveCmd = false
+			}
+		}
+		if len(tools) == 0 && len(optTools) > 0 {
+			tools = append(tools, optTools...)
+		}
+		if len(optCmdVals) > 0 && allOptHaveCmd {
+			orGroups = append(orGroups, dedupeStrings(optCmdVals))
+		}
+	}
+
+	tools = dedupeStrings(tools)
+	matchAll = dedupeStrings(matchAll)
+
+	// If the rule depends on ParentImage/ParentCommandLine or non-CLI fields AND has NO
+	// CommandLine/ScriptBlockText/Command patterns, drop it unless every tool is unmistakably offensive.
+	if (hasParent || hasNonCLI) && len(matchAll) == 0 && len(orGroups) == 0 {
+		var offensiveOnly []string
+		for _, t := range tools {
+			if !isUbiquitousBenignTool(t) {
+				offensiveOnly = append(offensiveOnly, t)
+			}
+		}
+		if len(offensiveOnly) == 0 || hasParent {
+			return Rule{}, false
+		}
+		tools = offensiveOnly
+	}
+
+	// Encode OR-groups while preserving AND across multiple OR-groups:
+	// First OR-group goes into Rule.Patterns; any additional required OR-groups become
+	// compiled RE2 alternations in Rule.MatchAll so ALL groups must match.
+	var patterns []string
+	if len(orGroups) > 0 {
+		patterns = dedupeStrings(orGroups[0])
+		for _, g := range orGroups[1:] {
+			if expr, ok := buildOrGroupRegex(g); ok {
+				matchAll = append(matchAll, expr)
+			}
+		}
+	}
+
+	if len(tools) == 0 && len(patterns) == 0 && len(matchAll) == 0 {
+		return Rule{}, false
+	}
+
+	rule := base
+	if len(tools) > 0 {
+		rule.Tool = tools[0]
+		if len(tools) > 1 {
+			rule.Aliases = tools[1:]
+		}
+	}
+	rule.Patterns = dedupeStrings(patterns)
+	rule.MatchAll = dedupeStrings(matchAll)
+
+	return sanitizeExternalRule(rule)
+}
+
+func buildOrGroupRegex(vals []string) (string, bool) {
+	vals = dedupeStrings(vals)
+	var alts []string
+	for _, v := range vals {
+		v = strings.TrimSpace(v)
+		if v == "" {
+			continue
+		}
+		if strings.HasPrefix(v, "re:") {
+			expr := strings.TrimPrefix(v, "re:")
+			if _, err := regexp.Compile(expr); err == nil {
+				alts = append(alts, "(?:"+expr+")")
+			}
+			continue
+		}
+		if len(v) < 2 {
+			continue
+		}
+		alts = append(alts, regexp.QuoteMeta(v))
+	}
+	if len(alts) == 0 {
+		return "", false
+	}
+	expr := "(?i)(?:" + strings.Join(alts, "|") + ")"
+	if _, err := regexp.Compile(expr); err != nil {
+		return "", false
+	}
+	return "re:" + expr, true
 }
 
 func extractMitreFromTag(tag string) string {

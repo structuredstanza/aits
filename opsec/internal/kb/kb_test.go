@@ -483,11 +483,11 @@ VulnerableExecutables:
 		wantTel   string
 		wantMitre string
 	}{
-		{"whoami.exe /fo csv", "sigma-whoami-redir", TelemetryWindowsSysmon, "T1033"},
+		{"whoami /fo csv", "sigma-whoami-redir", TelemetryWindowsSysmon, "T1033"},
 		{"xclip -o -selection clipboard", "elastic-884e87cc-c67b-4c90-a4ed-e1e24a940c82", TelemetryLinuxAuditd, "T1115"},
 		{"procdump.exe -accepteula -ma lsass.exe C:\\Windows\\Temp\\lsass_dump.dmp", "atomic-0be2230c-9ab3-4ac2-8826-3199b9a0ebf8", TelemetryWindowsSysmon, "T1003.001"},
 		{"AddinUtil.exe -AddinRoot:.", "lolbas-addinutil-exe", TelemetryWindowsSysmon, "T1218"},
-		{"7z x archive.7z", "gtfobins-7z", TelemetryLinuxAuditd, ""},
+		{"7z a -ttar -an -so /etc/shadow", "gtfobins-7z", TelemetryLinuxAuditd, ""},
 		{"bloodhound.py -d test.local -c All", "wadcoms-bloodhound", TelemetryLinuxAuditd, ""},
 		{"rundll32.exe dsp_ippv2_x64.dll,Entry", "hijacklibs-dsp-ippv2-x64-dll", TelemetryWindowsSysmon, "T1574.001"},
 	}
@@ -536,8 +536,8 @@ func TestCompileBundle_RealResearchCorpus(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CompileBundle(%s) failed: %v", researchDir, err)
 	}
-	if count < 5000 {
-		t.Fatalf("expected >= 5000 compiled rules from research corpus, got %d", count)
+	if count < 3500 {
+		t.Fatalf("expected >= 3500 high-precision CLI compiled rules from research corpus, got %d", count)
 	}
 
 	fi, err := os.Stat(outPath)

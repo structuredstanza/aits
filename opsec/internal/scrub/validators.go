@@ -9,7 +9,7 @@ import (
 
 // RE2-safe core PII patterns paired with pure-Go checksum/format validators.
 var (
-	reCreditCard = regexp.MustCompile(`\b(?:4\d{3}|5[1-5]\d{2}|222[1-9]|22[3-9]\d|2[3-6]\d{2}|27[01]\d|2720|3[47]\d{2}|6(?:011|5\d{2}))(?:[ -]?\d{3,4}){2,3}\b`)
+	reCreditCard = regexp.MustCompile(`\b(?:3[47]\d{2}[ -]?\d{6}[ -]?\d{5}|(?:4\d{3}|5[1-5]\d{2}|222[1-9]|22[3-9]\d|2[3-6]\d{2}|27[01]\d|2720|3[47]\d{2}|6(?:011|5\d{2}))(?:[ -]?\d{3,4}){2,3})\b`)
 	reIBAN       = regexp.MustCompile(`\b[A-Z]{2}\d{2}(?:[ -]?[A-Z0-9]{4}){2,7}(?:[ -]?[A-Z0-9]{1,4})?\b`)
 	reUSSSN      = regexp.MustCompile(`\b\d{3}[- .]\d{2}[- .]\d{4}\b`)
 	reMAC        = regexp.MustCompile(`\b(?:[0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}\b|\b(?:[0-9A-Fa-f]{4}\.){2}[0-9A-Fa-f]{4}\b`)

@@ -222,6 +222,15 @@ func parseAtomicRedTeamYAML(data []byte, source string) ([]Rule, error) {
 			continue
 		}
 
+		// Fix 2: Atomic Red Team precision — skip mundane bare/benign invocations
+		// (e.g., `date`, `date -u`, `env`, `id`, `whoami`, `ps aux`, `ls -la`, `ping -c 1`)
+		// so ubiquitous discovery commands do not fire at noise 75.
+		if isUbiquitousBenignTool(tool) {
+			if len(patterns) == 0 || !isDistinctiveOffensiveAtomicCmd(tool, patterns[0]) {
+				continue
+			}
+		}
+
 		id := t.guid
 		if id == "" {
 			id = fmt.Sprintf("%s-%d", strings.ToLower(techniqueID), idx+1)
@@ -233,7 +242,7 @@ func parseAtomicRedTeamYAML(data []byte, source string) ([]Rule, error) {
 			name = fmt.Sprintf("%s (%s)", t.name, displayName)
 		}
 
-		rules = append(rules, Rule{
+		rule := Rule{
 			ID:         id,
 			Name:       name,
 			Tool:       tool,
@@ -245,9 +254,74 @@ func parseAtomicRedTeamYAML(data []byte, source string) ([]Rule, error) {
 			Tags:       []string{"atomic-red-team", strings.ToLower(techniqueID)},
 			Telemetry:  mapPlatformTelemetry(t.platforms),
 			Source:     source,
-		})
+		}
+		if sanitized, ok := sanitizeExternalRule(rule); ok {
+			rules = append(rules, sanitized)
+		}
 	}
 	return rules, nil
+}
+
+// isDistinctiveOffensiveAtomicCmd checks whether an Atomic Red Team command using a
+// ubiquitous utility carries genuinely offensive/sensitive flags, subcommands, or targets.
+func isDistinctiveOffensiveAtomicCmd(tool, line string) bool {
+	fields := strings.Fields(line)
+	if len(fields) < 2 {
+		return false
+	}
+	lower := strings.ToLower(strings.TrimSpace(line))
+	// Reject well-known benign single-utility invocations.
+	benignExact := map[string]bool{
+		"date": true, "date -u": true, "env": true, "printenv": true, "set": true,
+		"id": true, "id -a": true, "whoami": true, "pwd": true, "hostname": true,
+		"uname": true, "uname -a": true, "uname -r": true, "uname -s": true,
+		"ps": true, "ps aux": true, "ps -ef": true, "ps -aux": true, "ps ax": true,
+		"ls": true, "ls -la": true, "ls -l": true, "ls -a": true, "ls -al": true, "ls -lh": true,
+		"df": true, "df -h": true, "uptime": true, "w": true, "who": true, "last": true,
+		"ifconfig": true, "ifconfig -a": true, "ip a": true, "ip addr": true, "ip route": true, "ip r": true,
+		"netstat -an": true, "netstat -rn": true, "netstat -tulnp": true, "ss -tulnp": true, "arp -a": true,
+		"ipconfig": true, "ipconfig /all": true, "systeminfo": true, "tasklist": true, "route print": true,
+	}
+	if benignExact[lower] {
+		return false
+	}
+	// Require at least one high-signal offensive/sensitive indicator in the command.
+	offensiveHints := []string{
+		"/etc/shadow", "/etc/passwd", "/etc/sudoers", "/etc/crontab", "/etc/ld.so.preload",
+		"authorized_keys", "id_rsa", ".bash_history", ".zsh_history", "/proc/",
+		"lsass", "ntds.dit", "sam", "security", "system", "hkcu\\", "hklm\\",
+		"sekurlsa", "dcsync", "mimikatz", "procdump", "rubeus", "sharphound", "bloodhound", "lazagne",
+		"-accepteula", "shadowcopy", "vssadmin", "wbadmin", "bcdedit", "wevtutil", "ntdsutil",
+		"-enc", "-encodedcommand", "downloadstring", "downloadfile", "invoke-expression", "iex ", "iex(", "frombase64string",
+		"chmod +s", "chmod 4755", "chmod u+s", "chattr ", "shred ", "history -c",
+		"/dev/tcp/", "/dev/udp/", "| sh", "| bash", "|/bin/sh", "|/bin/bash",
+		"base64 -d", "base64 --decode", "-exec ", "--checkpoint-action", "os.system", "pty.spawn", "socket.socket",
+		"crontab -", "/var/log/", "iptables ", "ufw ", "useradd ", "adduser ", "usermod ",
+		"net user", "net localgroup", "net group", "net share",
+		"reg save", "reg add", "reg export", "reg delete",
+		"sc create", "sc config", "sc delete", "schtasks /create", "schtasks /run",
+		"wmic ", "mshta", "rundll32", "regsvr32", "certutil", "bitsadmin", "msiexec", "cmstp",
+		"nc -e", "ncat ", "socat ", "chisel", "ligolo", "impacket", "secretsdump", "psexec", "smbexec", "wmiexec",
+		"nmap -s", "nmap -a", "--script", "masscan", "rustscan", "hydra", "sqlmap", "kerbrute", "responder", "mitm6",
+		"reverse", "shell", "payload", "exploit", "bypass", "disable", "tamper", "evade", "inject", "dump", "crack",
+		"http://", "https://", "ftp://", "smb://", "ldap://", "ldaps://",
+	}
+	for _, hint := range offensiveHints {
+		if strings.Contains(lower, hint) {
+			// Guard against benign `curl -sI http://...` or `dig` or `ping -c 1`
+			stem := normalizeToolStem(tool)
+			if (stem == "curl" || stem == "wget") && (hint == "http://" || hint == "https://") {
+				// Only consider curl/wget offensive if piping to shell, posting data, or downloading executables/scripts
+				if !(strings.Contains(lower, "|") || strings.Contains(lower, ".sh") || strings.Contains(lower, ".ps1") ||
+					strings.Contains(lower, ".exe") || strings.Contains(lower, ".elf") || strings.Contains(lower, "-o ") ||
+					strings.Contains(lower, "--upload-file") || strings.Contains(lower, "-d ") || strings.Contains(lower, "--data")) {
+					continue
+				}
+			}
+			return true
+		}
+	}
+	return false
 }
 
 // parseLOLBASYAML parses LOLBAS yml/**/*.yml files.
@@ -328,16 +402,26 @@ func parseLOLBASYAML(data []byte, source string) ([]Rule, error) {
 		return nil, nil
 	}
 	tool := strings.ToLower(strings.TrimSpace(name))
-	patterns := []string{tool}
-	for _, c := range commands {
-		for _, tok := range strings.Fields(c) {
-			if strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "/") {
-				if len(tok) >= 2 && len(tok) <= 32 {
-					patterns = append(patterns, tok)
+	var patterns []string
+	if isUbiquitousBenignTool(tool) {
+		// For ubiquitous tools present in LOLBAS (e.g., tar.exe, ssh.exe, scp.exe, bash.exe, cmd.exe),
+		// NEVER match on bare tool name or mundane 2-char flags — require concrete abuse flags.
+		for _, c := range commands {
+			for _, tok := range strings.Fields(c) {
+				if (strings.HasPrefix(tok, "--") || strings.HasPrefix(tok, "-") || strings.HasPrefix(tok, "/")) && len(tok) >= 4 && len(tok) <= 48 {
+					if !isTrivialScopedArg(tok) && !strings.ContainsAny(tok, "{}<>") {
+						patterns = append(patterns, tok)
+					}
 				}
 			}
 		}
+		if len(patterns) == 0 {
+			return nil, nil
+		}
 	}
+	// For specialized Windows LOLBins (mshta.exe, wmic.exe, msiexec.exe, vssadmin.exe, certutil.exe,
+	// rundll32.exe, addinutil.exe, etc.), leave Patterns nil so tool-match + `.exe` stem normalization
+	// catches both `mshta.exe ...` and bare `mshta ...`.
 
 	det := fmt.Sprintf("LOLBAS Living-Off-the-Land Binary: %s", name)
 	if description != "" {
@@ -351,7 +435,7 @@ func parseLOLBASYAML(data []byte, source string) ([]Rule, error) {
 	tags := []string{"lolbas"}
 	tags = append(tags, dedupeStrings(categories)...)
 
-	return []Rule{{
+	rule := Rule{
 		ID:         "lolbas-" + slugify(name),
 		Name:       "LOLBAS: " + name,
 		Tool:       tool,
@@ -363,13 +447,73 @@ func parseLOLBASYAML(data []byte, source string) ([]Rule, error) {
 		Tags:       tags,
 		Telemetry:  []string{TelemetryWindowsSysmon},
 		Source:     source,
-	}}, nil
+	}
+	sanitized, ok := sanitizeExternalRule(rule)
+	if !ok {
+		return nil, nil
+	}
+	return []Rule{sanitized}, nil
+}
+
+// gtfobinsAbuseSnippets lists high-signal GTFOBins abuse substrings/flags that distinguish
+// actual privilege escalation, shell escape, or reverse-shell abuse from routine utility use.
+var gtfobinsAbuseSnippets = []string{
+	"--checkpoint-action",
+	"--to-command",
+	"--rsh-command",
+	"--xform",
+	"-execdir",
+	"-exec",
+	"-ttar",
+	"os.system",
+	"os.execl",
+	"os.execv",
+	"os.setuid",
+	"pty.spawn",
+	"socket.socket",
+	"cdll.loadlibrary",
+	"subprocess.call",
+	"subprocess.popen",
+	"urlretrieve",
+	"urllib.request",
+	"begin {system",
+	"system(\"/bin/",
+	"!/bin/sh",
+	":/bin/sh",
+	":!sh",
+	":!bash",
+	":py ",
+	":lua ",
+	"exec:/bin/",
+	"tcp-connect:",
+	"tcp-listen:",
+	"/bin/sh",
+	"/bin/bash",
+	"/dev/tcp/",
+	"chroot ",
+	"--privileged",
+	"dump value",
+	"ld_preload",
+	"io.popen",
+	"os.execute",
+	"open3.popen",
+	"fsockopen",
+	"runtime.getruntime",
+	"-e /bin/sh",
+	"-e /bin/bash",
+	"--interactive",
+	"--script=",
+	"--eval",
 }
 
 // parseGTFOBinsYAML parses GTFOBins _gtfobins/* extensionless files.
+// Fix 2: NEVER emits bare `Patterns: []string{tool}` at noise_score = 50.
+// Extracts actual discriminating abuse flags/snippets from `code:` blocks; skips
+// bare-utility entries (e.g., cat, jq, sort, wc, cut, uniq, diff, tee, date) that have none.
 func parseGTFOBinsYAML(data []byte, binName, source string) ([]Rule, error) {
 	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
 	var functions []string
+	var codeBlocks []string
 	inFunctions := false
 
 	for i := 0; i < len(lines); i++ {
@@ -386,9 +530,28 @@ func parseGTFOBinsYAML(data []byte, binName, source string) ([]Rule, error) {
 			}
 			continue
 		}
-		if inFunctions && indent == 2 && !strings.HasPrefix(trimmed, "-") {
+		if !inFunctions {
+			continue
+		}
+		if indent == 2 && !strings.HasPrefix(trimmed, "-") {
 			if k, _, ok := splitYAMLKV(trimmed); ok {
 				functions = append(functions, strings.ToLower(k))
+			}
+			continue
+		}
+		// Extract `code:` block scalars inside functions.
+		rest := trimmed
+		if strings.HasPrefix(rest, "- ") {
+			rest = strings.TrimSpace(strings.TrimPrefix(rest, "- "))
+		}
+		if k, v, ok := splitYAMLKV(rest); ok && strings.EqualFold(k, "code") {
+			if ind, isBlock := isYAMLBlockScalar(v); isBlock {
+				blockVal, nextIdx := readYAMLBlockScalar(lines, i+1, indent, ind)
+				i = nextIdx
+				v = blockVal
+			}
+			if v = strings.TrimSpace(unquoteYAML(v)); v != "" {
+				codeBlocks = append(codeBlocks, v)
 			}
 		}
 	}
@@ -398,20 +561,77 @@ func parseGTFOBinsYAML(data []byte, binName, source string) ([]Rule, error) {
 	}
 
 	tool := strings.ToLower(strings.TrimSpace(binName))
+	patterns := extractGTFOBinsAbusePatterns(codeBlocks)
+	if len(patterns) == 0 {
+		// Skip bare-name-only GTFOBins utilities (cat, jq, sort, wc, cut, uniq, diff, tee, date, etc.).
+		return nil, nil
+	}
+
 	tags := append([]string{"gtfobins"}, dedupeStrings(functions)...)
 
-	return []Rule{{
+	rule := Rule{
 		ID:         "gtfobins-" + slugify(tool),
 		Name:       "GTFOBins: " + binName,
 		Tool:       tool,
 		Severity:   "medium",
-		NoiseScore: 50,
-		Patterns:   []string{tool},
-		Detections: []string{fmt.Sprintf("GTFOBins Unix binary (%s): functions [%s]", binName, strings.Join(dedupeStrings(functions), ", "))},
+		NoiseScore: 55,
+		Patterns:   dedupeStrings(patterns),
+		Detections: []string{fmt.Sprintf("GTFOBins Unix binary abuse (%s): functions [%s]", binName, strings.Join(dedupeStrings(functions), ", "))},
 		Tags:       tags,
 		Telemetry:  []string{TelemetryLinuxAuditd},
 		Source:     source,
-	}}, nil
+	}
+	sanitized, ok := sanitizeExternalRule(rule)
+	if !ok {
+		return nil, nil
+	}
+	return []Rule{sanitized}, nil
+}
+
+func extractGTFOBinsAbusePatterns(codeBlocks []string) []string {
+	var patterns []string
+	for _, block := range codeBlocks {
+		lower := strings.ToLower(block)
+		for _, snip := range gtfobinsAbuseSnippets {
+			if strings.Contains(lower, snip) {
+				patterns = append(patterns, snip)
+			}
+		}
+		// Also extract distinct long abuse flags (e.g., --checkpoint-action=..., --rsh-command=..., --upload-file)
+		// and special short flags like -TT.
+		for _, tok := range strings.Fields(block) {
+			tok = strings.Trim(tok, `"'();,`)
+			if tok == "-TT" {
+				patterns = append(patterns, tok)
+				continue
+			}
+			if strings.HasPrefix(tok, "--") && len(tok) >= 6 && len(tok) <= 40 {
+				flagName := tok
+				if eq := strings.IndexByte(flagName, '='); eq > 0 {
+					flagName = flagName[:eq]
+				}
+				if !isTrivialScopedArg(flagName) && isGTFOBinsAbuseFlag(flagName) {
+					patterns = append(patterns, flagName)
+				}
+			}
+		}
+	}
+	return dedupeStrings(patterns)
+}
+
+func isGTFOBinsAbuseFlag(flag string) bool {
+	fl := strings.ToLower(flag)
+	abuseSubstrings := []string{
+		"exec", "command", "shell", "eval", "script", "checkpoint", "rsh",
+		"xform", "upload", "post-file", "data-binary", "privileged", "interactive",
+		"preload", "plugin", "module", "hook", "filter", "to-command", "use-compress-program",
+	}
+	for _, sub := range abuseSubstrings {
+		if strings.Contains(fl, sub) {
+			return true
+		}
+	}
+	return false
 }
 
 // parseWADComsMarkdown parses WADComs _wadcoms/*.md YAML frontmatter.
@@ -485,17 +705,29 @@ func parseWADComsMarkdown(data []byte, baseName, source string) ([]Rule, error) 
 
 	tool := extractFirstCommandToken(command)
 	var patterns []string
-	if tool != "" {
-		patterns = append(patterns, tool)
-	}
-	for _, tok := range strings.Fields(command) {
-		if strings.HasPrefix(tok, "-") && len(tok) >= 2 && len(tok) <= 32 {
-			patterns = append(patterns, tok)
-		}
-	}
-	if len(patterns) == 0 {
+	if tool == "" {
 		return nil, nil
 	}
+	if isUbiquitousBenignTool(tool) {
+		// For ubiquitous tools in WADComs (e.g., cat, nmap, python3, reg.exe, export),
+		// never match bare tool name or trivial 2-char flags — require concrete offensive args.
+		for _, tok := range strings.Fields(command) {
+			if len(tok) >= 5 && !isTrivialScopedArg(tok) && !strings.ContainsAny(tok, "<>{}") {
+				if strings.HasPrefix(tok, "--") || strings.Contains(strings.ToLower(tok), "script") ||
+					strings.Contains(strings.ToLower(tok), "impacket") || strings.Contains(strings.ToLower(tok), "bloodhound") ||
+					strings.Contains(strings.ToLower(tok), "certipy") || strings.Contains(strings.ToLower(tok), "secretsdump") ||
+					strings.Contains(strings.ToLower(tok), "hklm\\") {
+					patterns = append(patterns, tok)
+				}
+			}
+		}
+		if len(patterns) == 0 {
+			return nil, nil
+		}
+	}
+	// For dedicated offensive tools in WADComs (bloodhound.py, rubeus.exe, sharphound.exe,
+	// responder, mitm6, kerbrute, evil-winrm, lsassy, winpeas.exe, etc.), leave Patterns nil
+	// so tool-match (with .exe/.py stem normalization) triggers cleanly.
 
 	title := strings.TrimSuffix(baseName, filepath.Ext(baseName))
 	det := fmt.Sprintf("WADComs: %s", title)
@@ -511,7 +743,7 @@ func parseWADComsMarkdown(data []byte, baseName, source string) ([]Rule, error) 
 	tags = append(tags, dedupeStrings(attackTypes)...)
 	tags = append(tags, dedupeStrings(services)...)
 
-	return []Rule{{
+	rule := Rule{
 		ID:         "wadcoms-" + slugify(title),
 		Name:       "WADComs: " + title,
 		Tool:       tool,
@@ -522,7 +754,12 @@ func parseWADComsMarkdown(data []byte, baseName, source string) ([]Rule, error) 
 		Tags:       tags,
 		Telemetry:  mapPlatformTelemetry(oses),
 		Source:     source,
-	}}, nil
+	}
+	sanitized, ok := sanitizeExternalRule(rule)
+	if !ok {
+		return nil, nil
+	}
+	return []Rule{sanitized}, nil
 }
 
 // parseHijackLibsYAML parses HijackLibs yml/**/*.yml files.
