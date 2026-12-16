@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/aits/workstation/internal/config"
 	"github.com/aits/workstation/internal/profile"
@@ -32,9 +33,92 @@ const (
 	LabelLog         = "aits.log"
 	LabelLogMethod   = "aits.log_method"
 	LabelShell       = "aits.shell"
+	LabelEphemeral   = "aits.ephemeral"
 
 	DefaultDesktopPort = 6080
 )
+
+var knownImageAliases = map[string]bool{
+	"base":  true,
+	"web":   true,
+	"ad":    true,
+	"osint": true,
+	"full":  true,
+}
+
+// IsImageAlias reports whether raw is a short built-in AITS image alias
+// such as "ad", "web", "full", "osint", "base" (optionally with ":tag").
+func IsImageAlias(raw string) bool {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" || strings.Contains(s, "/") {
+		return false
+	}
+	base := s
+	if idx := strings.IndexByte(s, ':'); idx > 0 {
+		base = s[:idx]
+	}
+	return knownImageAliases[base]
+}
+
+// ImageBaseName extracts the short base name from an image reference or alias
+// (e.g. "aits/ad:latest" -> "ad", "ghcr.io/org/aits/web:v1" -> "web", "full" -> "full").
+func ImageBaseName(image string) string {
+	s := strings.TrimSpace(image)
+	if s == "" {
+		return "base"
+	}
+	if slash := strings.LastIndexByte(s, '/'); slash >= 0 {
+		s = s[slash+1:]
+	}
+	if colon := strings.IndexByte(s, ':'); colon > 0 {
+		s = s[:colon]
+	}
+	s = strings.ToLower(strings.TrimSpace(s))
+	if s == "" {
+		return "base"
+	}
+	return s
+}
+
+// ResolveImageAlias expands short AITS aliases ("ad" -> "aits/ad:latest",
+// "ad:v1" -> "aits/ad:v1") using the repository prefix from defaultImage.
+func ResolveImageAlias(raw, defaultImage string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if IsImageAlias(s) {
+		prefix := "aits/"
+		if slash := strings.LastIndexByte(strings.TrimSpace(defaultImage), '/'); slash >= 0 {
+			prefix = strings.TrimSpace(defaultImage)[:slash+1]
+		}
+		if strings.Contains(s, ":") {
+			return prefix + strings.ToLower(s)
+		}
+		return prefix + strings.ToLower(s) + ":latest"
+	}
+	return s
+}
+
+// EphemeralName returns "<base>-temp" (or "<base>-temp-2", etc. if exists reports a collision).
+func EphemeralName(image string, exists func(string) bool) string {
+	base := ImageBaseName(image) + "-temp"
+	if exists == nil || !exists(base) {
+		return base
+	}
+	for i := 2; i <= 99; i++ {
+		cand := fmt.Sprintf("%s-%d", base, i)
+		if !exists(cand) {
+			return cand
+		}
+	}
+	return fmt.Sprintf("%s-%d", base, time.Now().Unix()%10000)
+}
+
+// DefaultEngagementName returns a compact default name like "ad-1506" for unnamed persistent launches.
+func DefaultEngagementName(image string, now time.Time) string {
+	return fmt.Sprintf("%s-%s", ImageBaseName(image), now.Format("1504"))
+}
 
 var validNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,62}$`)
 
@@ -59,21 +143,26 @@ type StartOptions struct {
 	Env         []string // KEY=VAL pairs from CLI
 	Timezone    string
 	Detach      bool
+	Ephemeral   bool
+	AutoPull    *bool
+	OnPull      func(image string)
 }
 
 // EngagementMeta summarizes resolved settings for a container launch.
 type EngagementMeta struct {
-	EngagementName  string
-	ContainerName   string
-	Image           string
-	WorkspaceHost   string
-	ProfileName     string
-	VPNHostPath     string
-	GUIMode         string // "", "wayland", "x11"
-	DesktopEnabled  bool
-	DesktopPort     int
-	DesktopPassword string
-	Shell           string
+	EngagementName   string
+	ContainerName    string
+	Image            string
+	WorkspaceHost    string
+	ProfileName      string
+	VPNHostPath      string
+	GUIMode          string // "", "wayland", "x11"
+	DesktopEnabled   bool
+	DesktopPort      int
+	DesktopPassword  string
+	Shell            string
+	Ephemeral        bool
+	EphemeralRemoved bool
 }
 
 // Manager orchestrates AITS engagement containers.
@@ -246,6 +335,8 @@ func (m *Manager) BuildRunSpec(opts StartOptions) (*runtime.RunSpec, *Engagement
 
 	if image == "" {
 		image = "aits/base:latest"
+	} else {
+		image = ResolveImageAlias(image, m.Config.DefaultImage)
 	}
 	if shell == "" {
 		shell = "/usr/bin/fish"
@@ -306,6 +397,9 @@ func (m *Manager) BuildRunSpec(opts StartOptions) (*runtime.RunSpec, *Engagement
 		LabelName:      engName,
 		LabelWorkspace: workspaceHost,
 		LabelShell:     shell,
+	}
+	if opts.Ephemeral {
+		labels[LabelEphemeral] = "true"
 	}
 	if prof != nil {
 		labels[LabelProfile] = prof.Source + "/" + prof.Name
@@ -427,6 +521,7 @@ func (m *Manager) BuildRunSpec(opts StartOptions) (*runtime.RunSpec, *Engagement
 		DesktopPort:     desktopPort,
 		DesktopPassword: desktopPass,
 		Shell:           shell,
+		Ephemeral:       opts.Ephemeral,
 	}
 
 	return spec, meta, nil
@@ -488,9 +583,73 @@ func (m *Manager) detectGUI() (string, []runtime.MountSpec, map[string]string, e
 	return "", nil, nil, errors.New("--gui requested but neither Wayland (WAYLAND_DISPLAY+XDG_RUNTIME_DIR) nor X11 (DISPLAY) session was detected")
 }
 
+// EnsureImage checks whether image exists locally and automatically pulls it if missing.
+func (m *Manager) EnsureImage(ctx context.Context, image string, onPull func(string)) error {
+	target := strings.TrimSpace(image)
+	if target == "" {
+		return nil
+	}
+	imgs, err := m.Runtime.Images(ctx, "")
+	if err != nil {
+		// If listing images fails on a constrained runtime, fall through and let Run decide.
+		return nil
+	}
+	for _, img := range imgs {
+		if imageMatches(img, target) {
+			return nil
+		}
+	}
+	if onPull != nil {
+		onPull(target)
+	}
+	if err := m.Runtime.Pull(ctx, target); err != nil {
+		return fmt.Errorf("auto-pull image %s: %w", target, err)
+	}
+	return nil
+}
+
+func imageMatches(img runtime.ImageInfo, target string) bool {
+	wantRepo, wantTag := splitImageRef(target)
+	haveRepo := normalizeImageRepo(img.Repository)
+	haveTag := img.Tag
+	if haveTag == "" || haveTag == "<none>" {
+		haveTag = "latest"
+	}
+	return haveRepo == wantRepo && haveTag == wantTag
+}
+
+func splitImageRef(ref string) (repo, tag string) {
+	s := strings.TrimSpace(ref)
+	lastSlash := strings.LastIndexByte(s, '/')
+	lastColon := strings.LastIndexByte(s, ':')
+	if lastColon > lastSlash {
+		repo = s[:lastColon]
+		tag = s[lastColon+1:]
+	} else {
+		repo = s
+		tag = "latest"
+	}
+	return normalizeImageRepo(repo), tag
+}
+
+func normalizeImageRepo(repo string) string {
+	r := strings.ToLower(strings.TrimSpace(repo))
+	for _, pref := range []string{"localhost/", "docker.io/library/", "docker.io/"} {
+		if strings.HasPrefix(r, pref) {
+			r = strings.TrimPrefix(r, pref)
+			break
+		}
+	}
+	return r
+}
+
 // Start creates and/or starts an engagement container, and attaches an interactive
-// shell unless opts.Detach is true.
+// shell unless opts.Detach is true. When opts.Ephemeral is true, the container (and
+// its managed workspace unless opts.CWD is set) is automatically removed on shell exit.
 func (m *Manager) Start(ctx context.Context, opts StartOptions) (*EngagementMeta, error) {
+	if opts.Ephemeral && opts.Detach {
+		return nil, errors.New("--rm cannot be combined with --detach (ephemeral containers clean up on shell exit)")
+	}
 	engName := EngagementName(opts.Name)
 	if err := ValidateName(engName); err != nil {
 		return nil, err
@@ -500,6 +659,9 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (*EngagementMeta
 	// Check if container already exists.
 	existing, err := m.Runtime.Inspect(ctx, ctrName)
 	if err == nil && existing != nil {
+		if opts.Ephemeral {
+			return nil, fmt.Errorf("cannot use --rm on existing container %s", engName)
+		}
 		if !strings.EqualFold(existing.State, "running") {
 			if err := m.Runtime.Start(ctx, ctrName); err != nil {
 				return nil, fmt.Errorf("start existing container %s: %w", ctrName, err)
@@ -521,17 +683,31 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (*EngagementMeta
 		return meta, nil
 	}
 
-	// Container does not exist yet: build spec and launch detached.
+	// Container does not exist yet: build spec, ensure image locally, and launch detached.
 	spec, meta, err := m.BuildRunSpec(opts)
 	if err != nil {
 		return nil, err
+	}
+	autoPull := opts.AutoPull == nil || *opts.AutoPull
+	if autoPull {
+		if err := m.EnsureImage(ctx, spec.Image, opts.OnPull); err != nil {
+			return nil, err
+		}
 	}
 	if _, err := m.Runtime.Run(ctx, *spec); err != nil {
 		return nil, fmt.Errorf("create container %s: %w", ctrName, err)
 	}
 	if !opts.Detach {
-		if err := m.Exec(ctx, engName, []string{meta.Shell}); err != nil {
-			return meta, err
+		execErr := m.Exec(ctx, engName, []string{meta.Shell})
+		if opts.Ephemeral {
+			wipeWorkspace := !opts.CWD
+			if rmErr := m.Remove(ctx, engName, true, wipeWorkspace); rmErr != nil && execErr == nil {
+				return meta, fmt.Errorf("remove ephemeral container %s: %w", engName, rmErr)
+			}
+			meta.EphemeralRemoved = true
+		}
+		if execErr != nil {
+			return meta, execErr
 		}
 	}
 	return meta, nil

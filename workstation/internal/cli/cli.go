@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"flag"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/aits/tui"
 	"github.com/aits/workstation/internal/config"
@@ -166,13 +168,14 @@ func (a *App) cmdStart(ctx context.Context, st Styler, args []string) error {
 		shell       string
 		tz          string
 		detach      bool
+		ephemeral   bool
 		mounts      stringSliceFlag
 		devices     stringSliceFlag
 		caps        stringSliceFlag
 		envs        stringSliceFlag
 	)
 
-	fs.StringVar(&image, "image", "", "Container image (e.g. aits/ad:latest)")
+	fs.StringVar(&image, "image", "", "Container image or short alias (base, web, ad, osint, full)")
 	fs.StringVar(&profileRef, "profile", "", "Declarative YAML profile (<name> or <source>/<name>)")
 	fs.StringVar(&vpnPath, "vpn", "", "Path to OpenVPN (.ovpn) or WireGuard (.conf) config")
 	fs.BoolVar(&gui, "gui", false, "Enable native X11/Wayland GUI forwarding")
@@ -190,28 +193,89 @@ func (a *App) cmdStart(ctx context.Context, st Styler, args []string) error {
 	fs.StringVar(&shell, "shell", "", "Interactive shell inside container (default: /usr/bin/fish)")
 	fs.StringVar(&tz, "tz", "", "Container timezone (e.g. UTC, America/New_York)")
 	fs.BoolVar(&detach, "detach", false, "Start container in background without attaching shell")
+	fs.BoolVar(&ephemeral, "rm", false, "Ephemeral box (<base>-temp): auto-remove container and workspace on exit")
 
 	fs.Usage = func() {
-		fmt.Fprintf(a.Stderr, "%s\n  aits start <name> [flags]\n\n%s\n", st.Bold("Usage:"), st.Bold("Flags:"))
+		fmt.Fprintf(a.Stderr, "%s\n  aits start [name] [image-alias] [flags]\n\n%s\n  aits start ad --rm          # disposable ad-temp box, auto-removed on exit\n  aits start web              # pull if needed, prompt for name, attach shell\n  aits start acme ad          # persistent box named acme from aits/ad:latest\n\n%s\n", st.Bold("Usage:"), st.Bold("Examples:"), st.Bold("Flags:"))
 		fs.PrintDefaults()
 	}
 
 	reordered := reorderFlags(args, map[string]bool{
 		"gui": true, "desktop": true, "log": true, "log-compress": true,
-		"cwd": true, "detach": true, "h": true, "help": true,
+		"cwd": true, "detach": true, "rm": true, "h": true, "help": true,
 	})
 	if err := fs.Parse(reordered); err != nil {
 		return err
 	}
-	if fs.NArg() < 1 {
-		return errors.New("usage: aits start <name> [flags]")
+
+	mgr, cfg, err := a.newManager()
+	if err != nil {
+		return err
 	}
-	name := fs.Arg(0)
+
+	var name string
+	needsNamePrompt := false
+	switch fs.NArg() {
+	case 0:
+		if !ephemeral && image == "" && profileRef == "" {
+			return errors.New("usage: aits start [name] [image-alias] [flags] (e.g. aits start ad --rm)")
+		}
+		if !ephemeral {
+			needsNamePrompt = true
+		}
+	case 1:
+		arg0 := fs.Arg(0)
+		// If a single positional arg is a short image alias (ad, web, full, osint, base)
+		// and no existing container already uses that exact name, treat it as the image.
+		if image == "" && container.IsImageAlias(arg0) {
+			if existing, iErr := mgr.Runtime.Inspect(ctx, container.ContainerName(arg0)); iErr != nil || existing == nil {
+				image = arg0
+				if !ephemeral {
+					needsNamePrompt = true
+				}
+			} else {
+				name = arg0
+			}
+		} else {
+			name = arg0
+		}
+	default:
+		name = fs.Arg(0)
+		if image == "" {
+			image = fs.Arg(1)
+		}
+	}
+
+	resolvedImage := image
+	if resolvedImage == "" {
+		resolvedImage = cfg.DefaultImage
+	}
+	resolvedImage = container.ResolveImageAlias(resolvedImage, cfg.DefaultImage)
+
+	if ephemeral {
+		// Ephemeral boxes do not prompt for a name: always <base>-temp (auto-suffixed only on collision).
+		if name == "" {
+			name = container.EphemeralName(resolvedImage, func(cand string) bool {
+				info, iErr := mgr.Runtime.Inspect(ctx, container.ContainerName(cand))
+				return iErr == nil && info != nil
+			})
+		}
+	} else if needsNamePrompt {
+		// Ensure image is present first (auto-pull if missing), then prompt for container name on TTY.
+		if err := mgr.EnsureImage(ctx, resolvedImage, func(img string) {
+			fmt.Fprintf(a.Stderr, "%s Pulling %s...\n", st.Dim("▸"), img)
+		}); err != nil {
+			return err
+		}
+		defName := container.DefaultEngagementName(resolvedImage, time.Now())
+		name = a.promptContainerName(st, defName)
+	}
 
 	// Track which bool flags were explicitly passed so we don't clobber profile settings.
 	setFlags := make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 
+	autoPull := !needsNamePrompt
 	opts := container.StartOptions{
 		Name:        name,
 		Image:       image,
@@ -228,6 +292,11 @@ func (a *App) cmdStart(ctx context.Context, st Styler, args []string) error {
 		Env:         envs,
 		Timezone:    tz,
 		Detach:      detach,
+		Ephemeral:   ephemeral,
+		AutoPull:    &autoPull,
+		OnPull: func(img string) {
+			fmt.Fprintf(a.Stderr, "%s Pulling %s...\n", st.Dim("▸"), img)
+		},
 	}
 	if setFlags["gui"] {
 		v := gui
@@ -246,17 +315,14 @@ func (a *App) cmdStart(ctx context.Context, st Styler, args []string) error {
 		opts.LogCompress = &v
 	}
 
-	mgr, _, err := a.newManager()
-	if err != nil {
-		return err
-	}
-
 	meta, err := mgr.Start(ctx, opts)
 	if err != nil {
 		return err
 	}
 
-	if detach || meta.DesktopEnabled {
+	if meta.EphemeralRemoved {
+		fmt.Fprintf(a.Stdout, "%s Removed ephemeral container %s\n", st.Green("✓"), st.Bold(meta.EngagementName))
+	} else if detach || meta.DesktopEnabled {
 		fmt.Fprintf(a.Stdout, "%s Started %s (%s)\n", st.Green("✓"), st.Bold(meta.EngagementName), meta.Image)
 		if meta.WorkspaceHost != "" {
 			fmt.Fprintf(a.Stdout, "  Workspace: %s -> /workspace\n", meta.WorkspaceHost)
@@ -266,6 +332,29 @@ func (a *App) cmdStart(ctx context.Context, st Styler, args []string) error {
 		}
 	}
 	return nil
+}
+
+func (a *App) promptContainerName(st Styler, defaultName string) string {
+	// Skip interactive prompt if stdin is nil or not a terminal (unless non-*os.File test reader).
+	if a.Stdin == nil {
+		return defaultName
+	}
+	if f, ok := a.Stdin.(*os.File); ok {
+		if fi, err := f.Stat(); err != nil || (fi.Mode()&os.ModeCharDevice) == 0 {
+			return defaultName
+		}
+	}
+	fmt.Fprintf(a.Stderr, "%s Name this container [%s]: ", st.Bold("?"), defaultName)
+	reader := bufio.NewReader(a.Stdin)
+	line, err := reader.ReadString('\n')
+	if err != nil && len(line) == 0 {
+		return defaultName
+	}
+	chosen := strings.TrimSpace(line)
+	if chosen == "" {
+		return defaultName
+	}
+	return chosen
 }
 
 func (a *App) cmdStop(ctx context.Context, st Styler, args []string) error {
@@ -508,7 +597,7 @@ func (a *App) cmdImage(ctx context.Context, st Styler, args []string) error {
 	sub := args[0]
 	rest := args[1:]
 
-	mgr, _, err := a.newManager()
+	mgr, cfg, err := a.newManager()
 	if err != nil {
 		return err
 	}
@@ -557,9 +646,10 @@ func (a *App) cmdImage(ctx context.Context, st Styler, args []string) error {
 
 	case "pull":
 		if len(rest) < 1 {
-			return errors.New("usage: aits image pull <image>")
+			return errors.New("usage: aits image pull <image|alias>")
 		}
-		return rt.Pull(ctx, rest[0])
+		target := container.ResolveImageAlias(rest[0], cfg.DefaultImage)
+		return rt.Pull(ctx, target)
 
 	case "build":
 		fs := flag.NewFlagSet("image build", flag.ContinueOnError)

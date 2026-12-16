@@ -17,6 +17,8 @@ type fakeRuntime struct {
 	startCalls   []string
 	stopCalls    []string
 	removeCalls  []string
+	pullCalls    []string
+	imagesReply  []runtime.ImageInfo
 	inspectReply *runtime.ContainerInfo
 	inspectErr   error
 }
@@ -50,9 +52,12 @@ func (f *fakeRuntime) Inspect(_ context.Context, _ string) (*runtime.ContainerIn
 	return f.inspectReply, f.inspectErr
 }
 func (f *fakeRuntime) Images(_ context.Context, _ string) ([]runtime.ImageInfo, error) {
-	return nil, nil
+	return f.imagesReply, nil
 }
-func (f *fakeRuntime) Pull(_ context.Context, _ string) error                   { return nil }
+func (f *fakeRuntime) Pull(_ context.Context, image string) error {
+	f.pullCalls = append(f.pullCalls, image)
+	return nil
+}
 func (f *fakeRuntime) Build(_ context.Context, _ runtime.BuildSpec) error       { return nil }
 func (f *fakeRuntime) RemoveImage(_ context.Context, _ string, _ bool) error    { return nil }
 
@@ -268,5 +273,53 @@ func TestRemove_WipeWorkspace(t *testing.T) {
 	}
 	if _, err := os.Stat(ws); !os.IsNotExist(err) {
 		t.Errorf("expected workspace %s to be wiped", ws)
+	}
+}
+
+func TestImageAliasResolutionAndEphemeralNaming(t *testing.T) {
+	if got := ResolveImageAlias("ad", "aits/base:latest"); got != "aits/ad:latest" {
+		t.Errorf("ResolveImageAlias(ad) = %q, want aits/ad:latest", got)
+	}
+	if got := ResolveImageAlias("web:v2", "ghcr.io/org/aits/base:latest"); got != "ghcr.io/org/aits/web:v2" {
+		t.Errorf("ResolveImageAlias(web:v2) = %q, want ghcr.io/org/aits/web:v2", got)
+	}
+	if got := EphemeralName("aits/ad:latest", nil); got != "ad-temp" {
+		t.Errorf("EphemeralName = %q, want ad-temp", got)
+	}
+	if got := EphemeralName("aits/ad:latest", func(n string) bool { return n == "ad-temp" }); got != "ad-temp-2" {
+		t.Errorf("EphemeralName collision = %q, want ad-temp-2", got)
+	}
+}
+
+func TestStart_EphemeralAutoPullAndCleanup(t *testing.T) {
+	mgr, fr, _ := newTestManager(t, nil)
+
+	meta, err := mgr.Start(context.Background(), StartOptions{
+		Name:      "ad-temp",
+		Image:     "ad",
+		Ephemeral: true,
+	})
+	if err != nil {
+		t.Fatalf("ephemeral Start failed: %v", err)
+	}
+	if len(fr.pullCalls) != 1 || fr.pullCalls[0] != "aits/ad:latest" {
+		t.Errorf("expected auto-pull of aits/ad:latest, got %v", fr.pullCalls)
+	}
+	if !meta.EphemeralRemoved || len(fr.removeCalls) != 1 || fr.removeCalls[0] != "aits-ad-temp" {
+		t.Errorf("expected ephemeral container to be auto-removed on exit, meta=%+v removeCalls=%v", meta, fr.removeCalls)
+	}
+	ws := filepath.Join(mgr.Config.Paths.Workspaces, "ad-temp")
+	if _, err := os.Stat(ws); !os.IsNotExist(err) {
+		t.Errorf("expected ephemeral workspace %s to be wiped on exit", ws)
+	}
+
+	// Present locally (with localhost/ Podman prefix): must skip Pull.
+	fr.pullCalls = nil
+	fr.imagesReply = []runtime.ImageInfo{{Repository: "localhost/aits/web", Tag: "latest"}}
+	if err := mgr.EnsureImage(context.Background(), "aits/web:latest", nil); err != nil {
+		t.Fatalf("EnsureImage failed: %v", err)
+	}
+	if len(fr.pullCalls) != 0 {
+		t.Errorf("expected no pull when image already present locally, got %v", fr.pullCalls)
 	}
 }

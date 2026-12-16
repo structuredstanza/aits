@@ -418,3 +418,42 @@ func TestCLI_InteractiveUI(t *testing.T) {
 		t.Errorf("unexpected ui output:\n%s", rendered)
 	}
 }
+
+func TestCLI_StartShorthandEphemeralAndNamePrompt(t *testing.T) {
+	// 1. Ephemeral box (`aits start ad --rm`): no prompt, named ad-temp, auto-removed on exit.
+	rt1 := &stubRuntime{}
+	app1, out1, err1, _ := newTestApp(t, rt1)
+	if code := app1.Run(context.Background(), []string{"start", "ad", "--rm"}); code != 0 {
+		t.Fatalf("aits start ad --rm exited %d: %s", code, err1.String())
+	}
+	if len(rt1.runSpecs) != 1 || rt1.runSpecs[0].Name != "aits-ad-temp" || rt1.runSpecs[0].Image != "aits/ad:latest" {
+		t.Fatalf("unexpected ephemeral run spec: %+v", rt1.runSpecs)
+	}
+	if len(rt1.removed) != 1 || rt1.removed[0] != "aits-ad-temp" {
+		t.Fatalf("expected aits-ad-temp to be auto-removed, got %v", rt1.removed)
+	}
+	if !strings.Contains(out1.String(), "Removed ephemeral container ad-temp") {
+		t.Errorf("expected removal confirmation in stdout, got: %s", out1.String())
+	}
+
+	// 2. Persistent unnamed box (`aits start web`): prompts for container name from Stdin.
+	rt2 := &stubRuntime{}
+	app2, _, err2, _ := newTestApp(t, rt2)
+	app2.Stdin = strings.NewReader("client-web\n")
+	if code := app2.Run(context.Background(), []string{"start", "web", "--detach"}); code != 0 {
+		t.Fatalf("aits start web --detach exited %d: %s", code, err2.String())
+	}
+	if len(rt2.runSpecs) != 1 || rt2.runSpecs[0].Name != "aits-client-web" || rt2.runSpecs[0].Image != "aits/web:latest" {
+		t.Fatalf("expected prompted name aits-client-web with aits/web:latest, got %+v", rt2.runSpecs)
+	}
+
+	// 3. Explicit positional name + image alias (`aits start acme full --detach`): no prompt.
+	rt3 := &stubRuntime{}
+	app3, _, err3, _ := newTestApp(t, rt3)
+	if code := app3.Run(context.Background(), []string{"start", "acme", "full", "--detach"}); code != 0 {
+		t.Fatalf("aits start acme full --detach exited %d: %s", code, err3.String())
+	}
+	if len(rt3.runSpecs) != 1 || rt3.runSpecs[0].Name != "aits-acme" || rt3.runSpecs[0].Image != "aits/full:latest" {
+		t.Fatalf("expected aits-acme with aits/full:latest, got %+v", rt3.runSpecs)
+	}
+}
