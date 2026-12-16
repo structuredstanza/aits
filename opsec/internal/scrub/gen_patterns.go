@@ -24,8 +24,8 @@ import (
 )
 
 const (
-	gitleaksPath = "/home/obscurity/aits-research/tradecraft-dlp/gitleaks/config/gitleaks.toml"
-	presidioDir  = "/home/obscurity/aits-research/tradecraft-dlp/presidio/presidio-analyzer/presidio_analyzer/predefined_recognizers"
+	gitleaksPath = "/home/obscurity/Projects/aits-research/tradecraft-dlp/gitleaks/config/gitleaks.toml"
+	presidioDir  = "/home/obscurity/Projects/aits-research/tradecraft-dlp/presidio/presidio-analyzer/presidio_analyzer/predefined_recognizers"
 	outputPath   = "patterns_generated.go"
 )
 

@@ -131,6 +131,10 @@ image-full: ## Build aits/full image layered on $(BASE_IMAGE)
 		-f "$(WORKSTATION_DIR)/images/full/Dockerfile" \
 		"$(WORKSTATION_DIR)/images/full"
 
+rebuild-images: image-base image-web image-ad image-osint image-full ## Rebuild base and all layered AITS Podman images
+
+rebuild-all: vet test build image-base ## Vet, test, rebuild all Go binaries, and rebuild local aits/base:latest image
+
 lint-scripts: ## Validate shell scripts syntax with bash -n (and zsh -n if installed)
 	@set -euo pipefail; \
 	for f in \

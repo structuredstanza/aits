@@ -519,7 +519,10 @@ VulnerableExecutables:
 }
 
 func TestCompileBundle_RealResearchCorpus(t *testing.T) {
-	researchDir := "/home/obscurity/aits-research"
+	researchDir := os.Getenv("AITS_RESEARCH_DIR")
+	if researchDir == "" {
+		researchDir = "/home/obscurity/Projects/aits-research"
+	}
 	if fi, err := os.Stat(researchDir); err != nil || !fi.IsDir() {
 		t.Skipf("real research corpus not present at %s", researchDir)
 	}
