@@ -1,0 +1,18 @@
+FROM python:3.11-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    AITS_OPSEC_JUDGE_SOCKET=/run/aits/opsec-judge.sock \
+    AITS_OPSEC_MODEL_DIR=/models
+
+RUN pip install --no-cache-dir onnxruntime tokenizers numpy \
+    && useradd --uid 1000 --create-home --shell /usr/sbin/nologin aits \
+    && mkdir -p /app /run/aits /models \
+    && chown -R 1000:1000 /app /run/aits
+
+WORKDIR /app
+COPY --chown=1000:1000 server.py /app/server.py
+
+USER 1000
+
+ENTRYPOINT ["python3", "/app/server.py"]

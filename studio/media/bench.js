@@ -1,0 +1,1083 @@
+// @ts-check
+'use strict';
+
+(function initBenchWebview() {
+  /** @type {{ postMessage: (msg: any) => void, getState: () => any, setState: (s: any) => void }} */
+  const vscode = typeof acquireVsCodeApi === 'function'
+    ? acquireVsCodeApi()
+    : { postMessage() {}, getState() { return null; }, setState() {} };
+
+  const SVG_NS = 'http://www.w3.org/2000/svg';
+
+  /** @type {any} */
+  let appState = {
+    projects: [],
+    activeProjectId: null,
+    activeRoomId: null,
+    containers: [],
+    providers: {},
+    probedModels: {},
+    keyStatus: {},
+    modes: ['plan', 'ask', 'auto', 'bypass'],
+    personas: {},
+    killChain: [],
+    targetMap: { subnets: [], hosts: [], edges: [], creds: [], stats: {} },
+    pendingApprovals: {},
+    customizations: { rules: 0, skills: 0, hasBrief: false, hooks: 0 },
+    oracle: { configured: false, enabled: true, judgeEnabled: false, posture: 'STANDALONE', noiseScore: 0, coverageStatus: 'STANDALONE' },
+    atlasResults: [],
+    atlasDocument: null,
+    notice: ''
+  };
+
+  /** @type {'rooms'|'target-map'|'killchain'|'atlas'} */
+  let activeView = 'rooms';
+  /** @type {string | null} */
+  let selectedTargetId = null;
+  /** @type {Set<string>} */
+  const revealedCreds = new Set();
+
+  const els = {
+    projectSelect: /** @type {HTMLSelectElement} */ (document.getElementById('project-select')),
+    viewTabs: Array.from(document.querySelectorAll('.view-tab')),
+    viewRooms: /** @type {HTMLElement} */ (document.getElementById('view-rooms')),
+    viewTargetMap: /** @type {HTMLElement} */ (document.getElementById('view-target-map')),
+    viewKillChain: /** @type {HTMLElement} */ (document.getElementById('view-killchain')),
+    viewAtlas: /** @type {HTMLElement} */ (document.getElementById('view-atlas')),
+    roomTabs: /** @type {HTMLElement} */ (document.getElementById('room-tabs')),
+    btnNewRoom: /** @type {HTMLButtonElement} */ (document.getElementById('btn-new-room')),
+    btnNewSession: /** @type {HTMLButtonElement} */ (document.getElementById('btn-new-session')),
+    btnSetKey: /** @type {HTMLButtonElement} */ (document.getElementById('btn-set-key')),
+    btnRefresh: /** @type {HTMLButtonElement} */ (document.getElementById('btn-refresh')),
+    statusContainers: /** @type {HTMLElement} */ (document.getElementById('status-containers')),
+    statusTargets: /** @type {HTMLElement | null} */ (document.getElementById('status-targets')),
+    statusCustomizations: /** @type {HTMLElement} */ (document.getElementById('status-customizations')),
+    oraclePosture: /** @type {HTMLElement | null} */ (document.getElementById('oracle-posture')),
+    oracleNoiseLabel: /** @type {HTMLElement | null} */ (document.getElementById('oracle-noise-label')),
+    oracleNoiseBar: /** @type {HTMLProgressElement | null} */ (document.getElementById('oracle-noise-bar')),
+    oracleCoverage: /** @type {HTMLElement | null} */ (document.getElementById('oracle-coverage')),
+    oracleTier2: /** @type {HTMLElement | null} */ (document.getElementById('oracle-tier2')),
+    statusNotice: /** @type {HTMLElement} */ (document.getElementById('status-notice')),
+    sessionGrid: /** @type {HTMLElement} */ (document.getElementById('session-grid')),
+    // Target Map
+    tmapStatSubnets: /** @type {HTMLElement} */ (document.getElementById('tmap-stat-subnets')),
+    tmapStatHosts: /** @type {HTMLElement} */ (document.getElementById('tmap-stat-hosts')),
+    tmapStatCompromised: /** @type {HTMLElement} */ (document.getElementById('tmap-stat-compromised')),
+    tmapStatCreds: /** @type {HTMLElement} */ (document.getElementById('tmap-stat-creds')),
+    tmapStatNoise: /** @type {HTMLElement} */ (document.getElementById('tmap-stat-noise')),
+    btnTmapRefresh: /** @type {HTMLButtonElement} */ (document.getElementById('btn-tmap-refresh')),
+    tmapSvgWrap: /** @type {HTMLElement} */ (document.getElementById('tmap-svg-wrap')),
+    tmapCredsCount: /** @type {HTMLElement} */ (document.getElementById('tmap-creds-count')),
+    tmapCredsList: /** @type {HTMLElement} */ (document.getElementById('tmap-creds-list')),
+    tmapInspectorBody: /** @type {HTMLElement} */ (document.getElementById('tmap-inspector-body')),
+    tmapAddForm: /** @type {HTMLFormElement} */ (document.getElementById('tmap-add-form')),
+    tmapInIp: /** @type {HTMLInputElement} */ (document.getElementById('tmap-in-ip')),
+    tmapInHost: /** @type {HTMLInputElement} */ (document.getElementById('tmap-in-host')),
+    tmapInPorts: /** @type {HTMLInputElement} */ (document.getElementById('tmap-in-ports')),
+    tmapInStatus: /** @type {HTMLSelectElement} */ (document.getElementById('tmap-in-status')),
+    tmapInNotes: /** @type {HTMLInputElement} */ (document.getElementById('tmap-in-notes')),
+    // Kill-Chain
+    killChainList: /** @type {HTMLElement} */ (document.getElementById('killchain-list')),
+    kcStage: /** @type {HTMLSelectElement} */ (document.getElementById('kc-stage')),
+    kcTarget: /** @type {HTMLInputElement | null} */ (document.getElementById('kc-target')),
+    kcTitle: /** @type {HTMLInputElement} */ (document.getElementById('kc-title')),
+    kcDetail: /** @type {HTMLInputElement} */ (document.getElementById('kc-detail')),
+    btnAddKc: /** @type {HTMLButtonElement} */ (document.getElementById('btn-add-kc')),
+    // Atlas
+    atlasQuery: /** @type {HTMLInputElement} */ (document.getElementById('atlas-query')),
+    btnAtlasSearch: /** @type {HTMLButtonElement} */ (document.getElementById('btn-atlas-search')),
+    atlasResults: /** @type {HTMLElement} */ (document.getElementById('atlas-results')),
+    atlasDocView: /** @type {HTMLElement} */ (document.getElementById('atlas-doc-view')),
+    atlasDocEmpty: /** @type {HTMLElement | null} */ (document.getElementById('atlas-doc-empty')),
+    // API Key modal
+    apikeyModal: /** @type {HTMLElement} */ (document.getElementById('apikey-modal')),
+    apikeyStatusList: /** @type {HTMLElement} */ (document.getElementById('apikey-status-list')),
+    apikeyForm: /** @type {HTMLFormElement} */ (document.getElementById('apikey-form')),
+    apikeyProvider: /** @type {HTMLSelectElement} */ (document.getElementById('apikey-provider')),
+    apikeyInput: /** @type {HTMLInputElement} */ (document.getElementById('apikey-input')),
+    btnCloseApikey: /** @type {HTMLButtonElement} */ (document.getElementById('btn-close-apikey')),
+    btnClearApikey: /** @type {HTMLButtonElement} */ (document.getElementById('btn-clear-apikey')),
+    btnCancelApikey: /** @type {HTMLButtonElement} */ (document.getElementById('btn-cancel-apikey'))
+  };
+
+  /**
+   * @param {string} tag
+   * @param {string} [className]
+   * @param {string} [text]
+   */
+  function createEl(tag, className, text) {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text !== undefined) el.textContent = text;
+    return el;
+  }
+
+  /**
+   * @param {string} tag
+   * @param {Record<string, string | number>} [attrs]
+   * @param {string} [text]
+   */
+  function createSvgEl(tag, attrs, text) {
+    const el = document.createElementNS(SVG_NS, tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        el.setAttribute(k, String(v));
+      }
+    }
+    if (text !== undefined) el.textContent = text;
+    return el;
+  }
+
+  /** @param {HTMLElement} el */
+  function clearEl(el) {
+    while (el.firstChild) {
+      el.removeChild(el.firstChild);
+    }
+  }
+
+  function getActiveProject() {
+    if (!Array.isArray(appState.projects)) return null;
+    return appState.projects.find((p) => p.id === appState.activeProjectId) || appState.projects[0] || null;
+  }
+
+  function getActiveRoom() {
+    const project = getActiveProject();
+    if (!project || !Array.isArray(project.rooms)) return null;
+    return project.rooms.find((r) => r.id === appState.activeRoomId) || project.rooms[0] || null;
+  }
+
+  function isLocalProvider(providerId) {
+    const entry = appState.providers && appState.providers[providerId];
+    return Boolean(entry && entry.isLocal);
+  }
+
+  /** @param {'rooms'|'target-map'|'killchain'|'atlas'} nextView */
+  function setActiveView(nextView) {
+    activeView = nextView;
+    for (const tab of els.viewTabs) {
+      const v = tab.getAttribute('data-view');
+      tab.classList.toggle('active', v === activeView);
+    }
+    els.viewRooms.classList.toggle('hidden', activeView !== 'rooms');
+    els.viewTargetMap.classList.toggle('hidden', activeView !== 'target-map');
+    els.viewKillChain.classList.toggle('hidden', activeView !== 'killchain');
+    els.viewAtlas.classList.toggle('hidden', activeView !== 'atlas');
+
+    if (activeView === 'target-map') {
+      vscode.postMessage({ type: 'refreshTargetMap' });
+    }
+  }
+
+  function openApiKeyModal(preselectProvider) {
+    if (preselectProvider && els.apikeyProvider.querySelector(`option[value="${preselectProvider}"]`)) {
+      els.apikeyProvider.value = preselectProvider;
+    }
+    els.apikeyInput.value = '';
+    renderApiKeyModal();
+    els.apikeyModal.classList.remove('hidden');
+    els.apikeyInput.focus();
+  }
+
+  function closeApiKeyModal() {
+    els.apikeyModal.classList.add('hidden');
+    els.apikeyInput.value = '';
+  }
+
+  function renderApiKeyModal() {
+    clearEl(els.apikeyStatusList);
+    const keyStatus = appState.keyStatus || {};
+    const providers = appState.providers || {};
+    for (const [id, info] of Object.entries(providers)) {
+      if (!info || info.isLocal) continue;
+      const hasKey = Boolean(keyStatus[id]);
+      const item = createEl('div', 'apikey-status-item');
+      item.appendChild(createEl('span', '', info.name || id));
+      const pill = createEl(
+        'span',
+        'status-pill ' + (hasKey ? 'oracle-badge-on' : 'oracle-badge-off'),
+        hasKey ? 'KEY SET' : 'UNSET'
+      );
+      item.appendChild(pill);
+      els.apikeyStatusList.appendChild(item);
+    }
+  }
+
+  function renderTopBar() {
+    clearEl(els.projectSelect);
+    const projects = Array.isArray(appState.projects) ? appState.projects : [];
+    for (const proj of projects) {
+      const opt = createEl('option', '', proj.name || proj.id);
+      opt.setAttribute('value', proj.id);
+      if (proj.id === appState.activeProjectId) opt.setAttribute('selected', 'selected');
+      els.projectSelect.appendChild(opt);
+    }
+
+    clearEl(els.roomTabs);
+    const project = getActiveProject();
+    const rooms = project && Array.isArray(project.rooms) ? project.rooms : [];
+    for (const room of rooms) {
+      const wrap = createEl('div', 'room-tab-wrap' + (room.id === appState.activeRoomId ? ' active' : ''));
+      const btn = createEl('button', 'room-tab', room.name || room.id);
+      btn.setAttribute('type', 'button');
+      btn.addEventListener('click', () => {
+        vscode.postMessage({ type: 'selectRoom', roomId: room.id });
+      });
+      wrap.appendChild(btn);
+
+      const closeBtn = createEl('button', 'room-tab-close', '×');
+      closeBtn.setAttribute('type', 'button');
+      closeBtn.setAttribute('title', `Close room "${room.name || room.id}"`);
+      closeBtn.setAttribute('aria-label', `Close room ${room.name || room.id}`);
+      closeBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        vscode.postMessage({ type: 'deleteRoom', projectId: project ? project.id : '', roomId: room.id });
+      });
+      wrap.appendChild(closeBtn);
+      els.roomTabs.appendChild(wrap);
+    }
+
+    const containerCount = Array.isArray(appState.containers) ? appState.containers.length : 0;
+    els.statusContainers.textContent = `CONTAINERS: ${containerCount}`;
+    const hostCount = (appState.targetMap && Array.isArray(appState.targetMap.hosts)) ? appState.targetMap.hosts.length : 0;
+    if (els.statusTargets) {
+      els.statusTargets.textContent = `TARGETS: ${hostCount}`;
+    }
+    const c = appState.customizations || { rules: 0, skills: 0, hasBrief: false, hooks: 0 };
+    els.statusCustomizations.textContent = `RULES:${c.rules || 0} SKILLS:${c.skills || 0} HOOKS:${c.hooks || 0}`;
+
+    const o = appState.oracle || {};
+    const posture = o.configured ? (o.enabled === false ? 'OFF' : (o.posture || 'ACTIVE')) : 'STANDALONE';
+    const noise = Math.max(0, Math.min(100, Number(o.noiseScore || 0)));
+    const cov = o.coverageStatus || (o.configured ? 'READY' : 'STANDALONE');
+    const tier2On = Boolean(o.judgeEnabled);
+
+    if (els.oraclePosture) {
+      els.oraclePosture.textContent = `ORACLE: ${String(posture).toUpperCase()}`;
+      els.oraclePosture.className = 'status-pill ' + (o.configured && o.enabled !== false ? 'oracle-badge-on' : 'oracle-badge-off');
+    }
+    if (els.oracleNoiseLabel) {
+      els.oracleNoiseLabel.textContent = `NOISE: ${noise}`;
+    }
+    if (els.oracleNoiseBar) {
+      els.oracleNoiseBar.value = noise;
+    }
+    if (els.oracleCoverage) {
+      els.oracleCoverage.textContent = `COV: ${String(cov).toUpperCase()}`;
+    }
+    if (els.oracleTier2) {
+      els.oracleTier2.textContent = `TIER2: ${tier2On ? 'ON' : 'OFF'}`;
+      els.oracleTier2.className = 'status-pill ' + (tier2On ? 'oracle-badge-on' : 'oracle-badge-off');
+    }
+
+    els.statusNotice.textContent = appState.notice || 'READY · ZERO TELEMETRY';
+  }
+
+  function renderSessionGrid() {
+    clearEl(els.sessionGrid);
+    const room = getActiveRoom();
+    const sessions = room && Array.isArray(room.sessions) ? room.sessions : [];
+
+    els.sessionGrid.className = 'session-grid';
+    const cols = Math.min(Math.max(sessions.length, 1), 4);
+    els.sessionGrid.classList.add(`cols-${cols}`);
+
+    if (sessions.length === 0) {
+      els.sessionGrid.appendChild(createEl('div', 'empty-state', 'No active sessions in this room. Click + SESSION to spawn a parallel operator pane.'));
+      return;
+    }
+
+    const providerKeys = Object.keys(appState.providers || {});
+    const modes = Array.isArray(appState.modes) ? appState.modes : ['plan', 'ask', 'auto', 'bypass'];
+    const personaKeys = Object.keys(appState.personas || { operator: {}, mentor: {}, stealth: {} });
+
+    for (const session of sessions) {
+      const pane = createEl('section', 'session-pane');
+      pane.setAttribute('data-session-id', session.id);
+
+      // Header
+      const header = createEl('header', 'session-header');
+      const topRow = createEl('div', 'session-header-row');
+      const titleGroup = createEl('div', 'session-controls');
+      titleGroup.appendChild(createEl('span', 'session-title', session.title || session.name || session.id));
+      if (session.container) {
+        titleGroup.appendChild(createEl('span', 'status-pill mono', session.container));
+      }
+      topRow.appendChild(titleGroup);
+
+      const badgeGroup = createEl('div', 'session-controls');
+      const local = isLocalProvider(session.provider);
+      const opsecBadge = createEl(
+        'span',
+        'opsec-badge ' + (local ? 'badge-local' : 'badge-cloud'),
+        local ? 'LOCAL · AIR-GAP' : 'CLOUD · REDACTED'
+      );
+      badgeGroup.appendChild(opsecBadge);
+      badgeGroup.appendChild(createEl('span', 'mode-badge', (session.mode || 'ask').toUpperCase()));
+
+      const closeSessBtn = createEl('button', 'btn-icon', '×');
+      closeSessBtn.setAttribute('type', 'button');
+      closeSessBtn.setAttribute('title', `Close session "${session.title || session.id}"`);
+      closeSessBtn.setAttribute('aria-label', `Close session ${session.title || session.id}`);
+      closeSessBtn.addEventListener('click', () => {
+        vscode.postMessage({ type: 'deleteSession', sessionId: session.id });
+      });
+      badgeGroup.appendChild(closeSessBtn);
+
+      topRow.appendChild(badgeGroup);
+      header.appendChild(topRow);
+
+      // Per-session selectors row
+      const controlsRow = createEl('div', 'session-controls');
+
+      const providerSel = /** @type {HTMLSelectElement} */ (createEl('select', 'session-select'));
+      providerSel.setAttribute('aria-label', 'LLM Provider');
+      for (const pk of providerKeys) {
+        const pInfo = appState.providers[pk];
+        const opt = createEl('option', '', (pInfo && (pInfo.name || pInfo.label)) ? (pInfo.name || pInfo.label) : pk);
+        opt.setAttribute('value', pk);
+        if (pk === session.provider) opt.setAttribute('selected', 'selected');
+        providerSel.appendChild(opt);
+      }
+      providerSel.addEventListener('change', () => {
+        const nextProvider = providerSel.value;
+        const probe = appState.probedModels && appState.probedModels[nextProvider];
+        const pInfo = appState.providers[nextProvider];
+        const firstProbed = probe && Array.isArray(probe.models) && probe.models[0];
+        const defaultModel = firstProbed || (pInfo && pInfo.defaultModel) || session.model || '';
+        vscode.postMessage({
+          type: 'updateSessionSettings',
+          sessionId: session.id,
+          patch: { provider: nextProvider, model: defaultModel }
+        });
+        vscode.postMessage({ type: 'probeModels', provider: nextProvider, sessionId: session.id });
+      });
+      controlsRow.appendChild(providerSel);
+
+      // Live-probed Model dropdown + refresh probe button
+      const probeEntry = (appState.probedModels && appState.probedModels[session.provider]) || null;
+      const pInfo = appState.providers && appState.providers[session.provider];
+      /** @type {string[]} */
+      const modelOptions = [];
+      if (probeEntry && Array.isArray(probeEntry.models)) {
+        for (const m of probeEntry.models) {
+          if (m && !modelOptions.includes(m)) modelOptions.push(m);
+        }
+      }
+      if (session.model && !modelOptions.includes(session.model)) {
+        modelOptions.unshift(session.model);
+      }
+      if (modelOptions.length === 0 && pInfo && pInfo.defaultModel) {
+        modelOptions.push(pInfo.defaultModel);
+      }
+
+      const modelSel = /** @type {HTMLSelectElement} */ (createEl('select', 'session-select'));
+      modelSel.setAttribute('aria-label', 'Model');
+      if (probeEntry && probeEntry.live) {
+        modelSel.setAttribute('title', `Live models probed from ${session.provider}`);
+      } else if (probeEntry && probeEntry.error) {
+        modelSel.setAttribute('title', `Probe note: ${probeEntry.error}`);
+      } else {
+        modelSel.setAttribute('title', 'Click ↻ to probe live models from this provider');
+      }
+      for (const m of modelOptions) {
+        const opt = createEl('option', '', m);
+        opt.setAttribute('value', m);
+        if (m === session.model) opt.setAttribute('selected', 'selected');
+        modelSel.appendChild(opt);
+      }
+      modelSel.addEventListener('change', () => {
+        vscode.postMessage({
+          type: 'updateSessionSettings',
+          sessionId: session.id,
+          patch: { model: modelSel.value }
+        });
+      });
+      controlsRow.appendChild(modelSel);
+
+      const probeBtn = createEl('button', 'btn-probe', '↻');
+      probeBtn.setAttribute('type', 'button');
+      probeBtn.setAttribute(
+        'title',
+        probeEntry && probeEntry.error
+          ? `Probe models (${probeEntry.error})`
+          : `Probe live available models from ${session.provider}`
+      );
+      probeBtn.addEventListener('click', () => {
+        vscode.postMessage({ type: 'probeModels', provider: session.provider, sessionId: session.id });
+      });
+      controlsRow.appendChild(probeBtn);
+
+      const modeSel = /** @type {HTMLSelectElement} */ (createEl('select', 'session-select'));
+      modeSel.setAttribute('aria-label', 'Execution Mode');
+      modeSel.setAttribute('title', 'Execution guardrail mode: PLAN (read-only), ASK (approve each command), AUTO (in-scope auto-exec), BYPASS (skip approval except hard safety floor & Oracle)');
+      for (const m of modes) {
+        const opt = createEl('option', '', m.toUpperCase());
+        opt.setAttribute('value', m);
+        if (m === session.mode) opt.setAttribute('selected', 'selected');
+        modeSel.appendChild(opt);
+      }
+      modeSel.addEventListener('change', () => {
+        vscode.postMessage({
+          type: 'updateSessionSettings',
+          sessionId: session.id,
+          patch: { mode: modeSel.value }
+        });
+      });
+      controlsRow.appendChild(modeSel);
+
+      const personaSel = /** @type {HTMLSelectElement} */ (createEl('select', 'session-select'));
+      personaSel.setAttribute('aria-label', 'Persona');
+      const activePersonaObj = (appState.personas && appState.personas[session.persona]) || null;
+      const personaTooltip = activePersonaObj && activePersonaObj.description
+        ? `${activePersonaObj.name || session.persona}: ${activePersonaObj.description}`
+        : 'Select AI assistant persona (Operator = direct execution, Mentor = guided explanations, Stealth = OPSEC-first low noise)';
+      personaSel.setAttribute('title', personaTooltip);
+      for (const pe of personaKeys) {
+        const peObj = appState.personas && appState.personas[pe];
+        const opt = createEl('option', '', (peObj && peObj.name ? peObj.name : pe).toUpperCase());
+        opt.setAttribute('value', pe);
+        if (peObj && peObj.description) opt.setAttribute('title', peObj.description);
+        if (pe === session.persona) opt.setAttribute('selected', 'selected');
+        personaSel.appendChild(opt);
+      }
+      personaSel.addEventListener('change', () => {
+        vscode.postMessage({
+          type: 'updateSessionSettings',
+          sessionId: session.id,
+          patch: { persona: personaSel.value }
+        });
+      });
+      controlsRow.appendChild(personaSel);
+
+      header.appendChild(controlsRow);
+
+      // Compact 1-line Persona + Probe status hint
+      const hintParts = [];
+      if (activePersonaObj && activePersonaObj.description) {
+        hintParts.push(`${(activePersonaObj.name || session.persona).toUpperCase()}: ${activePersonaObj.description}`);
+      }
+      if (probeEntry && probeEntry.live) {
+        hintParts.push(`MODELS: ${probeEntry.models.length} LIVE`);
+      } else if (probeEntry && probeEntry.error) {
+        hintParts.push(`MODELS: ${probeEntry.error}`);
+      }
+      if (hintParts.length > 0) {
+        header.appendChild(createEl('div', 'persona-hint', hintParts.join(' · ')));
+      }
+
+      pane.appendChild(header);
+
+      // Messages
+      const feed = createEl('div', 'session-messages');
+      const messages = Array.isArray(session.messages) ? session.messages : [];
+      if (messages.length === 0) {
+        feed.appendChild(createEl('div', 'empty-state', 'Session ready. Enter an engagement objective, command request, or /oracle status below.'));
+      } else {
+        for (const msg of messages) {
+          const role = msg.role || 'assistant';
+          const card = createEl('article', `msg-card role-${role}`);
+          const meta = createEl('div', 'msg-meta');
+          meta.appendChild(createEl('span', '', role));
+          if (msg.timestamp) {
+            meta.appendChild(createEl('span', '', String(msg.timestamp).slice(11, 19)));
+          }
+          card.appendChild(meta);
+          card.appendChild(createEl('div', 'msg-body', msg.content || ''));
+          feed.appendChild(card);
+        }
+      }
+      pane.appendChild(feed);
+
+      // Pending approval bar for this session
+      const pending = appState.pendingApprovals && appState.pendingApprovals[session.id];
+      if (pending) {
+        const bar = createEl('div', 'approval-bar');
+        const barHead = createEl('div', 'approval-header');
+        barHead.appendChild(createEl('span', '', `APPROVAL REQUIRED · ${pending.container || 'container'}`));
+        barHead.appendChild(createEl('span', '', pending.mode ? pending.mode.toUpperCase() : 'ASK'));
+        bar.appendChild(barHead);
+
+        bar.appendChild(createEl('div', 'approval-command', pending.command || ''));
+
+        if (pending.outOfScope) {
+          bar.appendChild(createEl('div', 'approval-warning', `SCOPE WARNING: ${pending.reason || 'Target outside declared scope'}`));
+        } else if (pending.reason) {
+          bar.appendChild(createEl('div', 'kc-detail', pending.reason));
+        }
+
+        const actions = createEl('div', 'approval-actions');
+        const approveBtn = createEl('button', 'btn-accent btn-compact', 'Approve & Exec');
+        approveBtn.setAttribute('type', 'button');
+        approveBtn.addEventListener('click', () => {
+          vscode.postMessage({ type: 'approveCommand', approvalId: pending.id, sessionId: session.id });
+        });
+        const denyBtn = createEl('button', 'btn-danger btn-compact', 'Deny');
+        denyBtn.setAttribute('type', 'button');
+        denyBtn.addEventListener('click', () => {
+          vscode.postMessage({ type: 'denyCommand', approvalId: pending.id, sessionId: session.id });
+        });
+        actions.appendChild(approveBtn);
+        actions.appendChild(denyBtn);
+        bar.appendChild(actions);
+        pane.appendChild(bar);
+      }
+
+      // Prompt Composer
+      const composer = createEl('form', 'session-composer');
+      const input = /** @type {HTMLTextAreaElement} */ (createEl('textarea', 'session-input'));
+      input.setAttribute('placeholder', `Prompt ${session.title || session.name || 'session'}...`);
+      const sendBtn = createEl('button', 'btn-accent btn-compact', 'Send');
+      sendBtn.setAttribute('type', 'submit');
+
+      composer.addEventListener('submit', (ev) => {
+        ev.preventDefault();
+        const prompt = input.value.trim();
+        if (!prompt) return;
+        input.value = '';
+        vscode.postMessage({ type: 'sendPrompt', sessionId: session.id, prompt });
+      });
+
+      input.addEventListener('keydown', (ev) => {
+        if (ev.key === 'Enter' && !ev.shiftKey) {
+          ev.preventDefault();
+          composer.requestSubmit();
+        }
+      });
+
+      composer.appendChild(input);
+      composer.appendChild(sendBtn);
+      pane.appendChild(composer);
+
+      els.sessionGrid.appendChild(pane);
+      feed.scrollTop = feed.scrollHeight;
+    }
+  }
+
+  function renderTargetMap() {
+    const tmap = appState.targetMap || { subnets: [], hosts: [], edges: [], creds: [], stats: {} };
+    const stats = tmap.stats || {};
+    const subnets = Array.isArray(tmap.subnets) ? tmap.subnets : [];
+    const hosts = Array.isArray(tmap.hosts) ? tmap.hosts : [];
+    const edges = Array.isArray(tmap.edges) ? tmap.edges : [];
+    const creds = Array.isArray(tmap.creds) ? tmap.creds : [];
+
+    els.tmapStatSubnets.textContent = `SUBNETS: ${stats.subnetCount || subnets.length}`;
+    els.tmapStatHosts.textContent = `HOSTS: ${stats.hostCount || hosts.length}`;
+    els.tmapStatCompromised.textContent = `FOOTHOLD/COMPROMISED: ${stats.compromisedCount || 0}`;
+    els.tmapStatCreds.textContent = `CREDS: ${stats.credCount || creds.length}`;
+    els.tmapStatNoise.textContent = `PEAK NOISE: ${stats.maxNoise || 0}`;
+
+    if (hosts.length > 0 && (!selectedTargetId || !hosts.some((h) => h.id === selectedTargetId))) {
+      selectedTargetId = hosts[0].id;
+    } else if (hosts.length === 0) {
+      selectedTargetId = null;
+    }
+
+    // 1. Render interactive SVG Target Topology
+    clearEl(els.tmapSvgWrap);
+    if (hosts.length === 0) {
+      els.tmapSvgWrap.appendChild(
+        createEl(
+          'div',
+          'empty-state',
+          'No target hosts discovered yet. Run scans via AITS Core / Trace, add hosts with aits-hist, record Kill-Chain nodes, or add a target manually on the right.'
+        )
+      );
+    } else {
+      const nodeW = 200;
+      const nodeH = 74;
+      const colGap = 24;
+      const rowGap = 22;
+      const maxCols = 3;
+      const egressX = 24;
+      const egressW = 136;
+      const egressH = 58;
+      const subnetStartX = egressX + egressW + 64;
+
+      /** @type {Map<string, { cx: number, cy: number, leftX: number, rightX: number }>} */
+      const coords = new Map();
+      let curY = 24;
+      let maxWidth = subnetStartX + nodeW + 60;
+
+      /** @type {Array<{ cidr: string, x: number, y: number, w: number, h: number, hostBoxes: Array<{ host: any, x: number, y: number }> }>} */
+      const layoutSubnets = [];
+
+      for (const subnet of subnets) {
+        const sHosts = Array.isArray(subnet.hosts) ? subnet.hosts : [];
+        const cols = Math.min(Math.max(sHosts.length, 1), maxCols);
+        const rows = Math.ceil(sHosts.length / maxCols);
+        const boxW = cols * nodeW + (cols - 1) * colGap + 32;
+        const boxH = 38 + rows * nodeH + Math.max(0, rows - 1) * rowGap + 18;
+        const hostBoxes = [];
+        for (let i = 0; i < sHosts.length; i += 1) {
+          const r = Math.floor(i / maxCols);
+          const c = i % maxCols;
+          const nx = subnetStartX + 16 + c * (nodeW + colGap);
+          const ny = curY + 34 + r * (nodeH + rowGap);
+          hostBoxes.push({ host: sHosts[i], x: nx, y: ny });
+          coords.set(sHosts[i].id, {
+            cx: nx + nodeW / 2,
+            cy: ny + nodeH / 2,
+            leftX: nx,
+            rightX: nx + nodeW
+          });
+        }
+        layoutSubnets.push({ cidr: subnet.cidr, x: subnetStartX, y: curY, w: boxW, h: boxH, hostBoxes });
+        maxWidth = Math.max(maxWidth, subnetStartX + boxW + 32);
+        curY += boxH + 24;
+      }
+
+      const svgHeight = Math.max(curY + 16, 260);
+      const egressY = Math.max(24, Math.floor((svgHeight - egressH) / 2));
+      coords.set('attacker_egress', {
+        cx: egressX + egressW / 2,
+        cy: egressY + egressH / 2,
+        leftX: egressX,
+        rightX: egressX + egressW
+      });
+
+      const svg = createSvgEl('svg', {
+        class: 'tmap-svg',
+        width: maxWidth,
+        height: svgHeight,
+        viewBox: `0 0 ${maxWidth} ${svgHeight}`
+      });
+
+      // Draw subnet groups first
+      for (const sub of layoutSubnets) {
+        svg.appendChild(createSvgEl('rect', {
+          class: 'svg-subnet-box',
+          x: sub.x,
+          y: sub.y,
+          width: sub.w,
+          height: sub.h
+        }));
+        svg.appendChild(createSvgEl('text', {
+          class: 'svg-subnet-label',
+          x: sub.x + 12,
+          y: sub.y + 20
+        }, `SUBNET ${sub.cidr} (${sub.hostBoxes.length})`));
+      }
+
+      // Draw edges
+      for (const edge of edges) {
+        const from = coords.get(edge.from);
+        const to = coords.get(edge.to);
+        if (!from || !to) continue;
+        const x1 = from.rightX;
+        const y1 = from.cy;
+        const x2 = to.leftX;
+        const y2 = to.cy;
+        const midX = Math.round((x1 + x2) / 2);
+        const d = `M ${x1} ${y1} C ${midX} ${y1}, ${midX} ${y2}, ${x2} ${y2}`;
+        svg.appendChild(createSvgEl('path', {
+          class: `svg-edge edge-${edge.kind || 'direct'}`,
+          d
+        }));
+        if (edge.label) {
+          svg.appendChild(createSvgEl('text', {
+            class: 'svg-edge-label',
+            x: midX - 16,
+            y: Math.round((y1 + y2) / 2) - 4
+          }, String(edge.label).slice(0, 14)));
+        }
+      }
+
+      // Draw Egress anchor node
+      const egressG = createSvgEl('g', { class: 'svg-node status-egress' });
+      egressG.appendChild(createSvgEl('rect', {
+        class: 'svg-node-box',
+        x: egressX,
+        y: egressY,
+        width: egressW,
+        height: egressH
+      }));
+      egressG.appendChild(createSvgEl('text', {
+        class: 'svg-node-title',
+        x: egressX + 10,
+        y: egressY + 23
+      }, 'OPERATOR EGRESS'));
+      egressG.appendChild(createSvgEl('text', {
+        class: 'svg-node-meta',
+        x: egressX + 10,
+        y: egressY + 41
+      }, 'VPN / AITS CORE'));
+      svg.appendChild(egressG);
+
+      // Draw Target Host nodes
+      for (const sub of layoutSubnets) {
+        for (const item of sub.hostBoxes) {
+          const h = item.host;
+          const isSelected = h.id === selectedTargetId;
+          const g = createSvgEl('g', {
+            class: `svg-node status-${h.status || 'discovered'}${isSelected ? ' selected' : ''}`
+          });
+          g.addEventListener('click', () => {
+            selectedTargetId = h.id;
+            renderTargetMap();
+          });
+
+          g.appendChild(createSvgEl('rect', {
+            class: 'svg-node-box',
+            x: item.x,
+            y: item.y,
+            width: nodeW,
+            height: nodeH
+          }));
+
+          const titleText = (h.hostname || h.ip || h.id).slice(0, 22);
+          g.appendChild(createSvgEl('text', {
+            class: 'svg-node-title',
+            x: item.x + 10,
+            y: item.y + 20
+          }, titleText));
+
+          const subLine = [h.ip && h.hostname ? h.ip : '', h.domain || h.role || h.os || '']
+            .filter(Boolean)
+            .join(' · ')
+            .slice(0, 26) || (h.status || 'discovered').toUpperCase();
+          g.appendChild(createSvgEl('text', {
+            class: 'svg-node-sub',
+            x: item.x + 10,
+            y: item.y + 38
+          }, subLine));
+
+          const portsSummary = Array.isArray(h.ports) && h.ports.length > 0
+            ? `P:${h.ports.slice(0, 4).join(',')}`
+            : (Array.isArray(h.services) && h.services.length > 0 ? h.services.slice(0, 3).join(',') : 'NO PORTS');
+          g.appendChild(createSvgEl('text', {
+            class: 'svg-node-meta',
+            x: item.x + 10,
+            y: item.y + 58
+          }, portsSummary.slice(0, 18)));
+
+          const noiseVal = Number(h.maxNoise || 0);
+          const noiseClass = noiseVal >= 75 ? 'svg-node-noise-high' : (noiseVal >= 45 ? 'svg-node-noise-mid' : 'svg-node-noise-low');
+          const rightBadge = h.lastVerdict === 'DENY'
+            ? 'DENY'
+            : (noiseVal > 0 ? `N:${noiseVal}` : (h.status || 'TGT').slice(0, 6).toUpperCase());
+          g.appendChild(createSvgEl('text', {
+            class: `svg-node-meta ${noiseClass}`,
+            x: item.x + nodeW - 44,
+            y: item.y + 58
+          }, rightBadge));
+
+          svg.appendChild(g);
+        }
+      }
+
+      els.tmapSvgWrap.appendChild(svg);
+    }
+
+    // 2. Render Credentials Pane
+    els.tmapCredsCount.textContent = `${creds.length} RECORD(S)`;
+    clearEl(els.tmapCredsList);
+    if (creds.length === 0) {
+      els.tmapCredsList.appendChild(createEl('div', 'empty-state', 'No credentials harvested in aits-hist yet.'));
+    } else {
+      for (const c of creds) {
+        const row = createEl('div', 'cred-row');
+        const userLabel = c.domain ? `${c.domain}\\${c.username}` : c.username;
+        row.appendChild(createEl('span', '', userLabel));
+        row.appendChild(createEl('span', '', c.service || c.notes || '—'));
+        const isShown = revealedCreds.has(c.id);
+        row.appendChild(createEl('span', '', isShown ? (c.secretRaw || '—') : (c.secretPreview || '••••')));
+        const toggleBtn = createEl('button', 'btn-compact', isShown ? 'Hide' : 'Reveal');
+        toggleBtn.setAttribute('type', 'button');
+        toggleBtn.addEventListener('click', () => {
+          if (revealedCreds.has(c.id)) revealedCreds.delete(c.id);
+          else revealedCreds.add(c.id);
+          renderTargetMap();
+        });
+        row.appendChild(toggleBtn);
+        els.tmapCredsList.appendChild(row);
+      }
+    }
+
+    // 3. Render Host Inspector
+    clearEl(els.tmapInspectorBody);
+    const activeHost = hosts.find((h) => h.id === selectedTargetId) || null;
+    if (!activeHost) {
+      els.tmapInspectorBody.appendChild(createEl('div', 'empty-state', 'Click any target host node on the canvas to inspect open services, MITRE tags, and Oracle telemetry.'));
+      return;
+    }
+
+    const card = createEl('div', 'inspector-card');
+    const kvPairs = [
+      ['TARGET', activeHost.label || activeHost.ip || activeHost.hostname],
+      ['SUBNET', activeHost.subnet || '—'],
+      ['STATUS', String(activeHost.status || 'discovered').toUpperCase()],
+      ['DOMAIN / ROLE', [activeHost.domain, activeHost.role].filter(Boolean).join(' · ') || '—'],
+      ['OS', activeHost.os || '—'],
+      ['PORTS', activeHost.ports && activeHost.ports.length ? activeHost.ports.join(', ') : '—'],
+      ['SERVICES', activeHost.services && activeHost.services.length ? activeHost.services.join(', ') : '—'],
+      ['MAX NOISE', `${activeHost.maxNoise || 0} (${activeHost.lastVerdict || 'NONE'})`],
+      ['MITRE', activeHost.mitre && activeHost.mitre.length ? activeHost.mitre.join(', ') : '—'],
+      ['SOURCES', activeHost.sources && activeHost.sources.length ? activeHost.sources.join(', ') : '—']
+    ];
+    for (const [k, v] of kvPairs) {
+      const row = createEl('div', 'inspector-kv');
+      row.appendChild(createEl('span', 'inspector-k', k));
+      row.appendChild(createEl('span', 'inspector-v', String(v)));
+      card.appendChild(row);
+    }
+    if (activeHost.notes) {
+      card.appendChild(createEl('div', 'kc-detail', `Notes: ${activeHost.notes}`));
+    }
+    const promoteBtn = createEl('button', 'btn-compact', '+ Promote to Kill-Chain');
+    promoteBtn.setAttribute('type', 'button');
+    promoteBtn.addEventListener('click', () => {
+      vscode.postMessage({
+        type: 'addKillChainNode',
+        node: {
+          stage: activeHost.status === 'compromised' ? 'privilege-escalation' : 'recon',
+          target: activeHost.ip || activeHost.hostname,
+          title: `Target ${activeHost.label}`,
+          detail: [
+            activeHost.ports && activeHost.ports.length ? `Ports: ${activeHost.ports.join(',')}` : '',
+            activeHost.services && activeHost.services.length ? `Services: ${activeHost.services.join(',')}` : '',
+            activeHost.notes || ''
+          ].filter(Boolean).join(' | ')
+        }
+      });
+    });
+    card.appendChild(promoteBtn);
+    els.tmapInspectorBody.appendChild(card);
+
+    if (Array.isArray(activeHost.activity) && activeHost.activity.length > 0) {
+      els.tmapInspectorBody.appendChild(createEl('div', 'form-title', 'RECENT TRACE / KILL-CHAIN ACTIVITY'));
+      for (const act of activeHost.activity) {
+        const aRow = createEl('div', 'activity-row');
+        if (act.kind === 'trace') {
+          aRow.appendChild(createEl('div', '', `[${act.verdict} · N:${act.noise}] ${act.command}`));
+          if (act.decisionId) {
+            aRow.appendChild(createEl('div', 'inspector-k', `${act.decisionId} · exit=${act.exitCode ?? '—'}`));
+          }
+        } else {
+          aRow.appendChild(createEl('div', '', `[KC:${String(act.stage || '').toUpperCase()}] ${act.summary}`));
+          if (act.detail) aRow.appendChild(createEl('div', 'inspector-k', act.detail));
+        }
+        els.tmapInspectorBody.appendChild(aRow);
+      }
+    }
+  }
+
+  function renderKillChain() {
+    clearEl(els.killChainList);
+    const nodes = Array.isArray(appState.killChain) ? appState.killChain : [];
+    if (nodes.length === 0) {
+      els.killChainList.appendChild(createEl('div', 'empty-state', 'No kill-chain nodes recorded yet.'));
+      return;
+    }
+    for (const node of nodes) {
+      const card = createEl('div', 'kc-node');
+      const stageLine = node.target
+        ? `${node.stage || 'recon'} · ${node.target}`
+        : (node.stage || 'recon');
+      card.appendChild(createEl('div', 'kc-stage', stageLine));
+      card.appendChild(createEl('div', 'kc-title', node.title || node.host || node.id));
+      if (node.detail || node.evidence) {
+        card.appendChild(createEl('div', 'kc-detail', node.detail || node.evidence));
+      }
+      els.killChainList.appendChild(card);
+    }
+  }
+
+  function renderAtlas() {
+    clearEl(els.atlasResults);
+    const results = Array.isArray(appState.atlasResults) ? appState.atlasResults : [];
+    if (results.length === 0) {
+      els.atlasResults.appendChild(createEl('div', 'empty-state', 'Search offline Atlas playbooks (e.g. kerberoasting, suid, chisel, sqli).'));
+    } else {
+      for (const hit of results) {
+        const card = createEl('div', 'atlas-result');
+        const head = createEl('div', 'atlas-result-head');
+        head.appendChild(createEl('span', '', hit.title || hit.heading || hit.id));
+        head.appendChild(createEl('span', '', hit.score !== undefined ? Number(hit.score).toFixed(2) : ''));
+        card.appendChild(head);
+        card.appendChild(createEl('div', 'atlas-result-snippet', hit.snippet || hit.content || ''));
+        card.addEventListener('click', () => {
+          vscode.postMessage({ type: 'getAtlasDocument', id: hit.docId || hit.id });
+        });
+        els.atlasResults.appendChild(card);
+      }
+    }
+
+    if (appState.atlasDocument) {
+      els.atlasDocView.classList.remove('hidden');
+      if (els.atlasDocEmpty) els.atlasDocEmpty.classList.add('hidden');
+      els.atlasDocView.textContent = appState.atlasDocument.content || '';
+    } else {
+      els.atlasDocView.classList.add('hidden');
+      if (els.atlasDocEmpty) els.atlasDocEmpty.classList.remove('hidden');
+      els.atlasDocView.textContent = '';
+    }
+  }
+
+  function renderAll() {
+    renderTopBar();
+    renderSessionGrid();
+    renderTargetMap();
+    renderKillChain();
+    renderAtlas();
+    if (!els.apikeyModal.classList.contains('hidden')) {
+      renderApiKeyModal();
+    }
+  }
+
+  // Event bindings
+  els.projectSelect.addEventListener('change', () => {
+    vscode.postMessage({ type: 'selectProject', projectId: els.projectSelect.value });
+  });
+
+  for (const tab of els.viewTabs) {
+    tab.addEventListener('click', () => {
+      const targetView = tab.getAttribute('data-view');
+      if (targetView === 'rooms' || targetView === 'target-map' || targetView === 'killchain' || targetView === 'atlas') {
+        setActiveView(targetView);
+      }
+    });
+  }
+
+  els.btnNewRoom.addEventListener('click', () => {
+    vscode.postMessage({ type: 'createRoom' });
+  });
+
+  els.btnNewSession.addEventListener('click', () => {
+    vscode.postMessage({ type: 'createSession' });
+  });
+
+  els.btnSetKey.addEventListener('click', () => {
+    openApiKeyModal();
+  });
+
+  els.btnRefresh.addEventListener('click', () => {
+    vscode.postMessage({ type: 'refreshContainers' });
+  });
+
+  els.btnTmapRefresh.addEventListener('click', () => {
+    vscode.postMessage({ type: 'refreshTargetMap' });
+  });
+
+  els.tmapAddForm.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const ip = els.tmapInIp.value.trim();
+    const hostname = els.tmapInHost.value.trim();
+    if (!ip && !hostname) return;
+    vscode.postMessage({
+      type: 'addTargetHost',
+      target: {
+        ip,
+        hostname,
+        ports: els.tmapInPorts.value.trim(),
+        status: els.tmapInStatus.value,
+        notes: els.tmapInNotes.value.trim()
+      }
+    });
+    els.tmapInIp.value = '';
+    els.tmapInHost.value = '';
+    els.tmapInPorts.value = '';
+    els.tmapInNotes.value = '';
+  });
+
+  els.btnAddKc.addEventListener('click', () => {
+    const title = els.kcTitle.value.trim();
+    if (!title) return;
+    vscode.postMessage({
+      type: 'addKillChainNode',
+      node: {
+        stage: els.kcStage.value,
+        target: els.kcTarget ? els.kcTarget.value.trim() : '',
+        title,
+        detail: els.kcDetail.value.trim()
+      }
+    });
+    if (els.kcTarget) els.kcTarget.value = '';
+    els.kcTitle.value = '';
+    els.kcDetail.value = '';
+  });
+
+  function triggerAtlasSearch() {
+    const query = els.atlasQuery.value.trim();
+    if (!query) return;
+    vscode.postMessage({ type: 'searchAtlas', query, limit: 8 });
+  }
+
+  els.btnAtlasSearch.addEventListener('click', triggerAtlasSearch);
+  els.atlasQuery.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Enter') {
+      ev.preventDefault();
+      triggerAtlasSearch();
+    }
+  });
+
+  // API Key Modal bindings
+  els.btnCloseApikey.addEventListener('click', closeApiKeyModal);
+  els.btnCancelApikey.addEventListener('click', closeApiKeyModal);
+  els.apikeyModal.addEventListener('click', (ev) => {
+    if (ev.target === els.apikeyModal) closeApiKeyModal();
+  });
+
+  els.apikeyForm.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    const provider = els.apikeyProvider.value;
+    const apiKey = els.apikeyInput.value.trim();
+    if (!provider || !apiKey) return;
+    vscode.postMessage({ type: 'saveApiKey', provider, apiKey });
+    els.apikeyInput.value = '';
+    closeApiKeyModal();
+  });
+
+  els.btnClearApikey.addEventListener('click', () => {
+    const provider = els.apikeyProvider.value;
+    if (!provider) return;
+    vscode.postMessage({ type: 'clearApiKey', provider });
+    els.apikeyInput.value = '';
+  });
+
+  window.addEventListener('message', (event) => {
+    const msg = event.data;
+    if (!msg || typeof msg !== 'object') return;
+
+    switch (msg.type) {
+      case 'stateUpdate':
+        appState = Object.assign({}, appState, msg.state || {});
+        renderAll();
+        break;
+      case 'modelsProbed':
+        if (msg.provider) {
+          appState.probedModels = Object.assign({}, appState.probedModels || {}, {
+            [msg.provider]: {
+              models: Array.isArray(msg.models) ? msg.models : [],
+              live: Boolean(msg.live),
+              error: msg.error || ''
+            }
+          });
+          renderSessionGrid();
+        }
+        break;
+      case 'openApiKeyModal':
+        openApiKeyModal(msg.provider);
+        break;
+      case 'atlasResults':
+        setActiveView('atlas');
+        appState.atlasResults = Array.isArray(msg.results) ? msg.results : [];
+        if (msg.query) els.atlasQuery.value = msg.query;
+        renderAtlas();
+        break;
+      case 'atlasDocument':
+        setActiveView('atlas');
+        appState.atlasDocument = msg.document || null;
+        renderAtlas();
+        break;
+      case 'notice':
+        appState.notice = msg.text || '';
+        renderTopBar();
+        break;
+      default:
+        break;
+    }
+  });
+
+  vscode.postMessage({ type: 'ready' });
+})();

@@ -1,0 +1,90 @@
+# AITS OPSEC Oracle — Core SigmaHQ-Format Telemetry Rules
+# Descriptive blue-team detection metadata for authorized assessment awareness.
+
+title: Remote Service Creation via PsExec
+id: sigma-aits-psexec-service
+status: stable
+description: Detects remote service execution patterns commonly monitored on Windows endpoints.
+logsource:
+  product: windows
+  category: process_creation
+detection:
+  selection:
+    Image|endswith:
+      - '\psexec.exe'
+      - '\impacket-psexec'
+    CommandLine|contains:
+      - 'psexec'
+  condition: selection
+level: critical
+tags:
+  - attack.lateral_movement
+  - attack.t1021
+  - attack.t1569
+safer_alternatives:
+  - Use authorized WinRM or SSH remote management where approved by RoE
+---
+title: Obfuscated PowerShell Command Execution
+id: sigma-aits-powershell-encoded
+status: stable
+description: Detects encoded PowerShell invocations monitored by Windows script logging.
+logsource:
+  product: windows
+  category: process_creation
+detection:
+  selection:
+    Image|endswith:
+      - '\powershell.exe'
+      - '\pwsh.exe'
+    CommandLine|contains:
+      - '-enc'
+      - '-encodedcommand'
+  condition: selection
+level: high
+tags:
+  - attack.execution
+  - attack.t1059
+safer_alternatives:
+  - Run readable, signed scripts for transparent authorized testing
+---
+title: Linux Scheduled Task Configuration Check
+id: sigma-aits-linux-crontab
+status: stable
+description: Monitors crontab command invocations on Linux hosts via audit telemetry.
+logsource:
+  product: linux
+  category: process_creation
+detection:
+  selection:
+    Image|endswith:
+      - '/crontab'
+    CommandLine|contains:
+      - 'crontab -e'
+      - 'crontab -l'
+  condition: selection
+level: medium
+tags:
+  - attack.persistence
+  - attack.t1053
+safer_alternatives:
+  - Document any temporary scheduled verification tasks and remove after testing
+---
+title: Active Directory Certificate Services Audit
+id: sigma-aits-certipy-audit
+status: stable
+description: Detects Certipy AD CS template enumeration and enrollment commands.
+logsource:
+  product: windows
+  service: security
+detection:
+  selection:
+    CommandLine|contains:
+      - 'certipy'
+      - 'certipy-ad'
+  condition: selection
+level: medium
+tags:
+  - attack.credential_access
+  - attack.t1649
+safer_alternatives:
+  - Use read-only certipy find enumeration before enrollment testing

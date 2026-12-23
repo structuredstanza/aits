@@ -1,0 +1,319 @@
+package exec
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+)
+
+type fakeRunner struct {
+	mu       sync.Mutex
+	calls    [][]string
+	stdinLog []string
+	runFn    func(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, []byte, int, error)
+	startFn  func(ctx context.Context, stdout, stderr io.Writer, name string, args ...string) (Process, error)
+}
+
+func (f *fakeRunner) Run(ctx context.Context, name string, args ...string) ([]byte, []byte, int, error) {
+	return f.RunWithStdin(ctx, nil, name, args...)
+}
+
+func (f *fakeRunner) RunWithStdin(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, []byte, int, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, append([]string{name}, args...))
+	var stdinStr string
+	if stdin != nil {
+		b, _ := io.ReadAll(stdin)
+		stdinStr = string(b)
+		f.stdinLog = append(f.stdinLog, stdinStr)
+	}
+	f.mu.Unlock()
+	if f.runFn != nil {
+		return f.runFn(ctx, strings.NewReader(stdinStr), name, args...)
+	}
+	return nil, nil, 0, nil
+}
+
+func (f *fakeRunner) Start(ctx context.Context, stdout, stderr io.Writer, name string, args ...string) (Process, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, append([]string{name}, args...))
+	f.mu.Unlock()
+	if f.startFn != nil {
+		return f.startFn(ctx, stdout, stderr, name, args...)
+	}
+	return nil, errors.New("startFn not configured")
+}
+
+func TestDockerAndPodmanListAndInspect(t *testing.T) {
+	dockerPS := `{"ID":"1111","Names":"aits-acme","Image":"aits/web:latest","State":"running","Status":"Up 1h","Labels":"aits.managed=true,aits.name=acme,aits.workspace=/tmp/acme","Ports":"127.0.0.1:8080->8080/tcp"}
+{"ID":"2222","Names":"aits-ad","Image":"aits/ad:latest","State":"exited","Status":"Exited (0)","Labels":"aits.managed=true,aits.name=ad","Ports":""}`
+
+	fr := &fakeRunner{
+		runFn: func(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, []byte, int, error) {
+			switch args[0] {
+			case "ps":
+				return []byte(dockerPS), nil, 0, nil
+			case "inspect":
+				return []byte(`[{"Id":"1111","Name":"/aits-acme","State":{"Status":"running","Running":true},"Config":{"Image":"aits/web:latest","Labels":{"aits.managed":"true","aits.workspace":"/tmp/acme"}},"Mounts":[{"Source":"/tmp/acme","Destination":"/workspace","RW":true}],"NetworkSettings":{"Networks":{"bridge":{"IPAddress":"172.17.0.2"}}}}]`), nil, 0, nil
+			case "images":
+				return []byte(`{"ID":"img1","Repository":"aits/web","Tag":"latest","Size":"1.2GB","CreatedAt":"2026-01-01"}`), nil, 0, nil
+			default:
+				return nil, nil, 0, nil
+			}
+		},
+	}
+
+	rt := NewRuntime("docker", fr)
+	list, err := rt.ListContainers(context.Background(), true)
+	if err != nil {
+		t.Fatalf("ListContainers docker: %v", err)
+	}
+	if len(list) != 2 || list[0].Name != "aits-acme" || list[0].Workspace != "/tmp/acme" || list[1].State != "exited" {
+		t.Fatalf("unexpected docker list: %+v", list)
+	}
+
+	detail, err := rt.InspectContainer(context.Background(), "aits-acme")
+	if err != nil {
+		t.Fatalf("InspectContainer: %v", err)
+	}
+	if !detail.Running || detail.IPAddress != "172.17.0.2" || len(detail.Mounts) != 1 {
+		t.Fatalf("unexpected detail: %+v", detail)
+	}
+
+	imgs, err := rt.ListImages(context.Background())
+	if err != nil || len(imgs) != 1 || imgs[0].Repository != "aits/web" {
+		t.Fatalf("unexpected docker images: %+v, err=%v", imgs, err)
+	}
+
+	// Podman JSON array format
+	podmanPS := `[{"Id":"aaaa","Names":["aits-osint"],"Image":"localhost/aits/osint:latest","State":"running","Status":"Up 5m","Labels":{"aits.managed":"true","aits.name":"osint","aits.vpn":"client.ovpn"}}]`
+	podmanImgs := `[{"Id":"pimg1","Names":["localhost/aits/osint:latest"],"Size":123456}]`
+	frPod := &fakeRunner{
+		runFn: func(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, []byte, int, error) {
+			if args[0] == "ps" {
+				return []byte(podmanPS), nil, 0, nil
+			}
+			return []byte(podmanImgs), nil, 0, nil
+		},
+	}
+	rtPod := NewRuntime("podman", frPod)
+	pList, err := rtPod.ListContainers(context.Background(), true)
+	if err != nil || len(pList) != 1 || pList[0].Name != "aits-osint" || pList[0].VPN != "client.ovpn" {
+		t.Fatalf("unexpected podman list: %+v, err=%v", pList, err)
+	}
+	pImgs, err := rtPod.ListImages(context.Background())
+	if err != nil || len(pImgs) != 1 || pImgs[0].Repository != "localhost/aits/osint" || pImgs[0].Tag != "latest" {
+		t.Fatalf("unexpected podman images: %+v, err=%v", pImgs, err)
+	}
+}
+
+func TestPoolSemaphoreAndCancellation(t *testing.T) {
+	p := NewPool(2, 10*time.Second, 30*time.Second)
+	if got := p.ClampTimeout(0); got != 10*time.Second {
+		t.Fatalf("expected default 10s, got %v", got)
+	}
+	if got := p.ClampTimeout(90 * time.Second); got != 30*time.Second {
+		t.Fatalf("expected clamped 30s, got %v", got)
+	}
+
+	r1, err := p.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("acquire 1: %v", err)
+	}
+	r2, err := p.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("acquire 2: %v", err)
+	}
+
+	inUse, capSlots := p.Stats()
+	if inUse != 2 || capSlots != 2 {
+		t.Fatalf("expected 2/2, got %d/%d", inUse, capSlots)
+	}
+
+	// Third acquire must block and respect context timeout.
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	if _, err := p.Acquire(ctx); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline exceeded when pool full, got %v", err)
+	}
+
+	r1()
+	r1() // idempotent release
+	r2()
+	if inUse, _ := p.Stats(); inUse != 0 {
+		t.Fatalf("expected 0 inUse after release, got %d", inUse)
+	}
+}
+
+func TestOSRunnerTimeoutKillsProcessGroup(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+
+	// Spawn a subshell that launches a background grandchild `sleep 30`, records grandchild PID, and waits.
+	script := "sleep 30 & echo $! > " + pidFile + "; wait"
+	_, _, _, err := (OSRunner{}).Run(ctx, "sh", "-c", script)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded, got %v", err)
+	}
+
+	// Give the kernel a brief moment to reap the killed process group.
+	time.Sleep(100 * time.Millisecond)
+	data, readErr := os.ReadFile(pidFile)
+	if readErr != nil {
+		t.Fatalf("expected grandchild pid file to be written: %v", readErr)
+	}
+	pid, convErr := strconv.Atoi(strings.TrimSpace(string(data)))
+	if convErr != nil || pid <= 0 {
+		t.Fatalf("invalid grandchild pid %q: %v", string(data), convErr)
+	}
+	// Signal 0 checks if the grandchild is still alive; ESRCH (or Zombie state Z in a container without an init reaper)
+	// proves it was cleanly killed with -pgid.
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		statusBytes, _ := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "status"))
+		if !strings.Contains(string(statusBytes), "State:\tZ") {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			t.Fatalf("grandchild pid %d survived process-group timeout kill (kill(0) err=%v, status=%s)", pid, err, string(statusBytes))
+		}
+	}
+}
+
+type mockProcess struct {
+	stdout io.Writer
+	stderr io.Writer
+	done   chan struct{}
+	killed atomic.Bool
+}
+
+func (m *mockProcess) Wait() (int, error) {
+	<-m.done
+	if m.killed.Load() {
+		return -1, errors.New("killed")
+	}
+	return 0, nil
+}
+
+func (m *mockProcess) Kill() error {
+	if m.killed.CompareAndSwap(false, true) {
+		close(m.done)
+	}
+	return nil
+}
+
+func TestJobManagerLifecycleAndRingBuffer(t *testing.T) {
+	rb := NewRingBuffer(10)
+	_, _ = rb.Write([]byte("0123456789"))
+	_, _ = rb.Write([]byte("abcd")) // total=14, baseOff=4, buf="456789abcd"
+	got, next, trunc := rb.ReadFrom(0)
+	if !trunc || got != "456789abcd" || next != 14 {
+		t.Fatalf("unexpected ring buffer read: got=%q next=%d trunc=%v", got, next, trunc)
+	}
+	got2, next2, trunc2 := rb.ReadFrom(next)
+	if trunc2 || got2 != "" || next2 != 14 {
+		t.Fatalf("unexpected second read: got=%q next=%d trunc=%v", got2, next2, trunc2)
+	}
+
+	var activeProc *mockProcess
+	fr := &fakeRunner{
+		startFn: func(ctx context.Context, stdout, stderr io.Writer, name string, args ...string) (Process, error) {
+			activeProc = &mockProcess{stdout: stdout, stderr: stderr, done: make(chan struct{})}
+			_, _ = stdout.Write([]byte("line1\n"))
+			return activeProc, nil
+		},
+	}
+	rt := NewRuntime("docker", fr)
+	pool := NewPool(2, 30*time.Second, 60*time.Second)
+	jm := NewJobManager(rt, pool, 1024)
+	defer jm.Close()
+
+	jobID, err := jm.StartJob(context.Background(), ExecRequest{
+		Container: "aits-acme",
+		Command:   "nmap -p- 10.0.0.1",
+	})
+	if err != nil {
+		t.Fatalf("StartJob: %v", err)
+	}
+
+	poll1, err := jm.PollJob(jobID, 0, 0)
+	if err != nil || poll1.State != JobRunning || poll1.Stdout != "line1\n" {
+		t.Fatalf("unexpected poll1: %+v, err=%v", poll1, err)
+	}
+
+	_, _ = activeProc.stdout.Write([]byte("line2\n"))
+	poll2, err := jm.PollJob(jobID, poll1.NextOffset, poll1.StderrOff)
+	if err != nil || poll2.Stdout != "line2\n" {
+		t.Fatalf("unexpected poll2: %+v, err=%v", poll2, err)
+	}
+
+	if err := jm.KillJob(jobID); err != nil {
+		t.Fatalf("KillJob: %v", err)
+	}
+
+	// Wait briefly for job goroutine to record killed state.
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		p, _ := jm.PollJob(jobID, poll2.NextOffset, poll2.StderrOff)
+		if p.State == JobKilled {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	p, _ := jm.PollJob(jobID, poll2.NextOffset, poll2.StderrOff)
+	t.Fatalf("expected job state killed, got %s", p.State)
+}
+
+func TestWorkspaceOperationsAndTraversalRejection(t *testing.T) {
+	fr := &fakeRunner{
+		runFn: func(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, []byte, int, error) {
+			if len(args) >= 3 && args[2] == "head" {
+				return []byte("hello-world"), nil, 0, nil
+			}
+			if len(args) >= 3 && args[2] == "ls" {
+				return []byte("total 4\n-rw-r--r-- 1 root root 11 notes.txt\n"), nil, 0, nil
+			}
+			return nil, nil, 0, nil
+		},
+	}
+	rt := NewRuntime("docker", fr)
+
+	// Path traversal must fail before invoking docker
+	if _, _, err := rt.WorkspaceRead(context.Background(), "aits-acme", "../etc/passwd", 1024); err == nil {
+		t.Fatal("expected traversal rejection on WorkspaceRead")
+	}
+	if _, err := rt.WorkspaceWrite(context.Background(), "aits-acme", "/etc/cron.d/pwn", "bad"); err == nil {
+		t.Fatal("expected traversal rejection on WorkspaceWrite")
+	}
+	if _, err := rt.WorkspaceList(context.Background(), "aits-acme", "/workspace/../../root"); err == nil {
+		t.Fatal("expected traversal rejection on WorkspaceList")
+	}
+	if len(fr.calls) != 0 {
+		t.Fatalf("expected zero docker calls on rejected paths, got %d", len(fr.calls))
+	}
+
+	// Valid read, write, list, and SaveLog
+	content, trunc, err := rt.WorkspaceRead(context.Background(), "aits-acme", "notes.txt", 1024)
+	if err != nil || trunc || content != "hello-world" {
+		t.Fatalf("WorkspaceRead failed: content=%q trunc=%v err=%v", content, trunc, err)
+	}
+	written, err := rt.WorkspaceWrite(context.Background(), "aits-acme", "sub/out.txt", "data123")
+	if err != nil || written != "/workspace/sub/out.txt" {
+		t.Fatalf("WorkspaceWrite failed: written=%q err=%v", written, err)
+	}
+	lsOut, err := rt.WorkspaceList(context.Background(), "aits-acme", ".")
+	if err != nil || !strings.Contains(lsOut, "notes.txt") {
+		t.Fatalf("WorkspaceList failed: %q err=%v", lsOut, err)
+	}
+	logPath, err := rt.SaveLog(context.Background(), "aits-acme", "exec-42", "full raw output")
+	if err != nil || logPath != "/workspace/mcp-logs/exec-42.log" {
+		t.Fatalf("SaveLog failed: %q err=%v", logPath, err)
+	}
+}

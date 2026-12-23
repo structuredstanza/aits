@@ -1,0 +1,24 @@
+<!--
+  AITS Trace — Wazuh Agent Localfile Configuration
+  Add inside <ossec_config> in /var/ossec/etc/ossec.conf on the operator host.
+
+  Ensure the `wazuh` user is a member of the Sentinel `log_group_gid` group
+  so the agent can read ~/.aits/sentinel/*/logs.json with least privilege.
+
+  Wazuh's native JSON decoder automatically extracts:
+    data.event_id, data.timestamp_start, data.timestamp_end, data.duration_ms,
+    data.container_name, data.operator_host_user, data.raw_command,
+    data.resolved_command, data.exit_code, data.artifact_id, data.event_hash
+
+  Deduplication on `data.event_id` can be enforced in Wazuh Indexer / OpenSearch
+  ingest pipelines or downstream SIEM correlation rules.
+-->
+<ossec_config>
+  <localfile>
+    <log_format>json</log_format>
+    <location>/home/*/.aits/sentinel/*/logs.json</location>
+    <label key="aits.product">sentinel</label>
+    <label key="aits.schema">ndjson-v1</label>
+    <only-future-events>no</only-future-events>
+  </localfile>
+</ossec_config>

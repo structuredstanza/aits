@@ -1,0 +1,45 @@
+name: web_recon
+description: Web service discovery, content enumeration, and template-based vulnerability assessment inside an isolated AITS container.
+
+variables:
+  - name: target
+    description: Target base URL (e.g. https://app.example.local)
+    required: true
+  - name: host
+    description: Target hostname or IP for port scanning (e.g. app.example.local)
+    required: true
+  - name: wordlist
+    description: Wordlist path inside the container for directory discovery
+    required: false
+    default: /usr/share/wordlists/dirb/common.txt
+  - name: out_dir
+    description: Artifact output directory inside /workspace
+    required: false
+    default: /workspace/recon/web
+
+steps:
+  - name: prepare_workspace
+    command: "mkdir -p {{out_dir}}"
+    timeout_sec: 15
+
+  - name: service_scan
+    command: "nmap -sV -sC --top-ports 1000 -oX {{out_dir}}/nmap.xml {{host}} && cat {{out_dir}}/nmap.xml"
+    timeout_sec: 300
+    parser: nmap
+    save_artifact: "{{out_dir}}/nmap.xml"
+
+  - name: content_discovery
+    command: "ffuf -u {{target}}/FUZZ -w {{wordlist}} -mc 200,204,301,302,307,401,403 -t 40 -of json -o {{out_dir}}/ffuf.json && cat {{out_dir}}/ffuf.json"
+    parallel: true
+    continue_on_error: true
+    timeout_sec: 300
+    parser: ffuf
+    save_artifact: "{{out_dir}}/ffuf.json"
+
+  - name: template_scan
+    command: "nuclei -u {{target}} -jsonl -silent -o {{out_dir}}/nuclei.jsonl && cat {{out_dir}}/nuclei.jsonl"
+    parallel: true
+    continue_on_error: true
+    timeout_sec: 300
+    parser: nuclei
+    save_artifact: "{{out_dir}}/nuclei.jsonl"

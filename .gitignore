@@ -1,0 +1,16 @@
+# Compiled binaries
+/bin/
+*.exe
+*.vsix
+
+# Runtime & engagement state
+*.log
+*.sock
+.aits-history.json
+.aits-oracle-map.json
+
+# OS / Editor / Node / Cloudflare
+.DS_Store
+node_modules/
+.vscode-test/
+.wrangler/

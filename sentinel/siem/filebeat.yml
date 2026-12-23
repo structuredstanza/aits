@@ -1,0 +1,58 @@
+# AITS Trace — Elastic Filebeat Host-Side Configuration
+# Tails host-mirrored NDJSON audit logs from ~/.aits/sentinel/*/logs.json
+# using least-privilege group-readable permissions (log_group_gid).
+#
+# Usage:
+#   filebeat -e -c sentinel/siem/filebeat.yml
+
+filebeat.inputs:
+  - type: filestream
+    id: aits-trace-ndjson
+    enabled: true
+    paths:
+      - "${AITS_SENTINEL_ROOT:/home/*/.aits/sentinel}/*/logs.json"
+    # Native NDJSON parsing preserving all fields including event_id and artifact_id
+    parsers:
+      - ndjson:
+          keys_under_root: true
+          overwrite_keys: true
+          add_error_key: true
+          expand_keys: false
+    # Handle log rotation safely without duplicate reads
+    clean_inactive: 72h
+    ignore_older: 0
+    fields:
+      event.module: aits
+      event.dataset: aits.sentinel
+    fields_under_root: true
+
+processors:
+  # Use Sentinel's UUIDv4 event_id as the Elasticsearch document _id for idempotent deduplication
+  - copy_fields:
+      fields:
+        - from: event_id
+          to: "@metadata._id"
+      fail_on_error: false
+      ignore_missing: true
+  # Map timestamp_end to @timestamp for accurate SIEM timeline ordering
+  - timestamp:
+      field: timestamp_end
+      layouts:
+        - "2006-01-02T15:04:05.999999999Z07:00"
+        - "2006-01-02T15:04:05Z07:00"
+      ignore_missing: true
+      ignore_failure: true
+  # Tag events that have disk-backed artifacts linked via artifact_id
+  - add_tags:
+      tags: [has_artifact]
+      when:
+        has_fields: ["artifact_id"]
+
+output.elasticsearch:
+  hosts: ["${ELASTICSEARCH_HOST:https://127.0.0.1:9200}"]
+  index: "aits-trace-%{+yyyy.MM.dd}"
+  api_key: "${ELASTICSEARCH_API_KEY:REPLACE_WITH_API_KEY}"
+
+setup.ilm.enabled: true
+setup.template.name: "aits-trace"
+setup.template.pattern: "aits-trace-*"

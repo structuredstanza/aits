@@ -1,0 +1,979 @@
+package eval
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/aits/opsec/internal/judge"
+	"github.com/aits/opsec/internal/kb"
+	"github.com/aits/opsec/internal/roe"
+)
+
+// Verdict is the deterministic policy decision returned by the oracle.
+type Verdict string
+
+const (
+	VerdictAllow Verdict = "ALLOW"
+	VerdictAsk   Verdict = "ASK"
+	VerdictDeny  Verdict = "DENY"
+)
+
+// Request is the pre-flight evaluation payload sent by AITS products or CLI.
+type Request struct {
+	Caller      string   `json:"caller"`
+	Container   string   `json:"container,omitempty"`
+	Command     string   `json:"command"`
+	Tool        string   `json:"tool,omitempty"`
+	TargetHosts []string `json:"target_hosts,omitempty"`
+	Mode        string   `json:"mode,omitempty"`
+}
+
+// DecisionReceipt is a signed SHA-256 audit receipt consumable by AITS Trace/MCP.
+type DecisionReceipt struct {
+	DecisionID  string   `json:"decision_id"`
+	Timestamp   string   `json:"timestamp"`
+	RoEHash     string   `json:"roe_hash"`
+	ContextHash string   `json:"context_hash"`
+	Caller      string   `json:"caller"`
+	Verdict     Verdict  `json:"verdict"`
+	NoiseScore  int      `json:"noise_score"`
+	MitreIDs    []string `json:"mitre_ids,omitempty"`
+	ReceiptHash string   `json:"receipt_hash"`
+}
+
+// Response is the full deterministic evaluation result.
+type Response struct {
+	Verdict           Verdict         `json:"verdict"`
+	DecisionID        string          `json:"decision_id"`
+	RoEHash           string          `json:"roe_hash"`
+	ContextHash       string          `json:"context_hash"`
+	NoiseScore        int             `json:"noise_score"`
+	BurstRate1m       int             `json:"burst_rate_1m,omitempty"`
+	CoverageStatus    string          `json:"coverage_status,omitempty"`
+	NeedsTier2        bool            `json:"needs_tier2,omitempty"`
+	JudgeEnabled      bool            `json:"judge_enabled"`
+	JudgeLatencyMS    int64           `json:"judge_latency_ms,omitempty"`
+	JudgeConfidence   float64         `json:"judge_confidence,omitempty"`
+	JudgeVerdict      string          `json:"judge_verdict,omitempty"`
+	Posture           string          `json:"posture,omitempty"`
+	Threshold         int             `json:"threshold,omitempty"`
+	MitreIDs          []string        `json:"mitre_ids,omitempty"`
+	Telemetry         []string        `json:"telemetry,omitempty"`
+	MatchedDetections []string        `json:"matched_detections,omitempty"`
+	SaferAlternatives []string        `json:"safer_alternatives,omitempty"`
+	Reason            string          `json:"reason"`
+	Receipt           DecisionReceipt `json:"receipt"`
+}
+
+// VPNChecker verifies that an authorized VPN egress interface is UP.
+type VPNChecker interface {
+	CheckVPN(allowedIfaces []string) (activeIface string, ok bool, err error)
+}
+
+// NetVPNChecker inspects local network interfaces via net.Interfaces().
+type NetVPNChecker struct{}
+
+// CheckVPN returns true if any interface matching allowedIfaces (exact or prefix wildcard like tun*) is UP.
+func (NetVPNChecker) CheckVPN(allowedIfaces []string) (string, bool, error) {
+	if len(allowedIfaces) == 0 {
+		allowedIfaces = []string{"tun*", "wg*"}
+	}
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return "", false, fmt.Errorf("list network interfaces: %w", err)
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		for _, pattern := range allowedIfaces {
+			if matchIfaceName(iface.Name, pattern) {
+				return iface.Name, true, nil
+			}
+		}
+	}
+	return "", false, nil
+}
+
+func matchIfaceName(name, pattern string) bool {
+	p := strings.TrimSpace(pattern)
+	if p == "" {
+		return false
+	}
+	if strings.HasSuffix(p, "*") {
+		return strings.HasPrefix(name, strings.TrimSuffix(p, "*"))
+	}
+	return name == p
+}
+
+const (
+	DefaultBurstWindow = 60 * time.Second
+	DefaultBurstLimit  = 12
+)
+
+// Evaluator runs the fail-closed OPSEC evaluation pipeline.
+type Evaluator struct {
+	RoE           *roe.RoE
+	RoEError      error
+	KB            *kb.Index
+	VPN           VPNChecker
+	Judge         *judge.Client
+	OracleEnabled *atomic.Bool
+	AuditLogPath  string
+	Now           func() time.Time
+	BurstWindow   time.Duration
+	BurstLimit    int
+
+	mu              sync.Mutex
+	lastReceiptHash string
+	burstMu         sync.Mutex
+	burstTimestamps []time.Time
+}
+
+// NewEvaluator constructs an Evaluator with safe defaults.
+func NewEvaluator(r *roe.RoE, roeErr error, idx *kb.Index) *Evaluator {
+	if idx == nil {
+		idx = kb.DefaultIndex()
+	}
+	oracleEnabled := &atomic.Bool{}
+	oracleEnabled.Store(true)
+	return &Evaluator{
+		RoE:           r,
+		RoEError:      roeErr,
+		KB:            idx,
+		VPN:           NetVPNChecker{},
+		OracleEnabled: oracleEnabled,
+		Now:           time.Now,
+		BurstWindow:   DefaultBurstWindow,
+		BurstLimit:    DefaultBurstLimit,
+	}
+}
+
+// IsOracleEnabled reports whether the OPSEC oracle is currently enabled for the session.
+func (e *Evaluator) IsOracleEnabled() bool {
+	if e == nil || e.OracleEnabled == nil {
+		return true
+	}
+	return e.OracleEnabled.Load()
+}
+
+// SetOracleEnabled toggles the OPSEC oracle at runtime.
+func (e *Evaluator) SetOracleEnabled(v bool) {
+	if e == nil {
+		return
+	}
+	if e.OracleEnabled == nil {
+		e.OracleEnabled = &atomic.Bool{}
+	}
+	e.OracleEnabled.Store(v)
+}
+
+// Evaluate executes the 5-stage fail-closed policy pipeline and emits a signed receipt.
+func (e *Evaluator) Evaluate(req Request) Response {
+	now := time.Now().UTC()
+	if e.Now != nil {
+		now = e.Now().UTC()
+	}
+	caller := strings.TrimSpace(req.Caller)
+	if caller == "" {
+		caller = "cli"
+	}
+
+	roeHash := ""
+	if e.RoE != nil {
+		roeHash = e.RoE.RoEHash
+	}
+
+	activeIface := ""
+	judgeEnabled := e.Judge != nil && e.Judge.Enabled()
+	finalize := func(resp Response) Response {
+		resp.DecisionID = newDecisionID()
+		resp.RoEHash = roeHash
+		resp.JudgeEnabled = judgeEnabled
+		resp.ContextHash = ComputeContextHash(req.Command, req.Container, activeIface, roeHash, now)
+		if e.RoE != nil {
+			resp.Posture = string(e.RoE.Posture)
+			resp.Threshold = e.RoE.Posture.MaxNoiseScore()
+		}
+		receipt := e.buildReceipt(resp.DecisionID, now, roeHash, resp.ContextHash, caller, resp.Verdict, resp.NoiseScore, resp.MitreIDs)
+		resp.Receipt = receipt
+		e.appendAuditLog(receipt, req)
+		return resp
+	}
+
+	if !e.IsOracleEnabled() {
+		return finalize(Response{
+			Verdict: VerdictAllow,
+			Reason:  "oracle disabled for session",
+		})
+	}
+
+	// Stage 1: Fail-closed valid RoE check
+	if e.RoEError != nil {
+		return finalize(Response{
+			Verdict: VerdictDeny,
+			Reason:  fmt.Sprintf("fail-closed: invalid or missing roe.yml: %v", e.RoEError),
+		})
+	}
+	if e.RoE == nil {
+		return finalize(Response{
+			Verdict: VerdictDeny,
+			Reason:  "fail-closed: no authoritative roe.yml loaded",
+		})
+	}
+
+	// Stage 2: Non-bypassable hard safety floor
+	if rule, blocked := checkHardSafetyFloor(req.Command); blocked {
+		return finalize(Response{
+			Verdict: VerdictDeny,
+			Reason:  fmt.Sprintf("hard safety floor violation (%s): command is permanently prohibited", rule),
+		})
+	}
+
+	// Stage 3a: RoE time window check
+	if ok, reason := e.RoE.IsWithinTimeWindow(now); !ok {
+		return finalize(Response{
+			Verdict: VerdictDeny,
+			Reason:  fmt.Sprintf("time window violation: %s", reason),
+		})
+	}
+
+	// Stage 3b: RoE scope check (CIDRs, IPs, domains/hostnames)
+	if ok, reason := checkScope(e.RoE, req.Command, req.TargetHosts); !ok {
+		return finalize(Response{
+			Verdict: VerdictDeny,
+			Reason:  fmt.Sprintf("scope violation: %s", reason),
+		})
+	}
+
+	// Stage 4: VPN / Egress kill-switch
+	checker := e.VPN
+	if checker == nil {
+		checker = NetVPNChecker{}
+	}
+	if e.RoE.RequireVPN {
+		iface, ok, err := checker.CheckVPN(e.RoE.AllowedEgressIfaces)
+		activeIface = iface
+		if err != nil {
+			return finalize(Response{
+				Verdict: VerdictDeny,
+				Reason:  fmt.Sprintf("fail-closed: VPN egress verification failed: %v", err),
+			})
+		}
+		if !ok {
+			return finalize(Response{
+				Verdict: VerdictDeny,
+				Reason:  fmt.Sprintf("VPN kill-switch: no allowed egress interface (%s) is UP", strings.Join(e.RoE.AllowedEgressIfaces, ", ")),
+			})
+		}
+	} else if iface, ok, err := checker.CheckVPN(e.RoE.AllowedEgressIfaces); err == nil && ok {
+		activeIface = iface
+	}
+
+	// Stage 5: Offline OPSEC KB detection, burst velocity monitor & noise scoring
+	burstRate := e.recordBurst(now)
+	burstLimit := e.BurstLimit
+	if burstLimit <= 0 {
+		burstLimit = DefaultBurstLimit
+	}
+
+	idx := e.KB
+	if idx == nil {
+		idx = kb.DefaultIndex()
+	}
+	cmdToAnalyze := strings.TrimSpace(req.Command)
+	if tool := strings.TrimSpace(req.Tool); tool != "" && !strings.Contains(strings.ToLower(cmdToAnalyze), strings.ToLower(tool)) {
+		cmdToAnalyze = strings.TrimSpace(tool + " " + cmdToAnalyze)
+	}
+
+	matches, coverageStatus := idx.AnalyzeCommandWithCoverage(cmdToAnalyze)
+	maxNoise := 0
+	var mitreIDs, telemetry, detections, alternatives []string
+	for _, m := range matches {
+		if m.NoiseScore > maxNoise {
+			maxNoise = m.NoiseScore
+		}
+		mitreIDs = appendUniqueSlice(mitreIDs, m.MitreIDs)
+		telemetry = appendUniqueSlice(telemetry, m.Telemetry)
+		detections = appendUniqueSlice(detections, m.Detections)
+		alternatives = appendUniqueSlice(alternatives, m.SaferAlternatives)
+	}
+
+	// Coverage Honesty
+	needsTier2 := false
+	if len(matches) == 0 {
+		if coverageStatus == "" {
+			coverageStatus = "unmatched_unknown_risk"
+		}
+		if e.RoE.Posture == roe.PostureStealth {
+			needsTier2 = true
+			detections = appendUniqueSlice(detections, []string{"no KB match ≠ stealthy"})
+		}
+	}
+
+	// Machine-Speed Burst Velocity Monitor
+	burstTriggered := false
+	if e.RoE.Posture == roe.PostureStealth && burstRate > burstLimit {
+		burstTriggered = true
+		if maxNoise < 75 {
+			maxNoise = 75
+		}
+		detections = appendUniqueSlice(detections, []string{"Machine-speed burst velocity anomaly (Sysmon Event ID 1 / auditd EXECVE)"})
+	}
+
+	threshold := e.RoE.Posture.MaxNoiseScore()
+	if maxNoise > threshold {
+		verdict := VerdictAsk
+		mode := strings.ToLower(strings.TrimSpace(req.Mode))
+		if mode == "strict" || mode == "autonomous" || (e.RoE.Posture == roe.PostureStealth && maxNoise >= 95) {
+			verdict = VerdictDeny
+		}
+		reason := fmt.Sprintf("noise score %d exceeds %s posture threshold %d (%s)",
+			maxNoise, e.RoE.Posture, threshold, summarizeMatches(matches))
+		if burstTriggered {
+			reason = fmt.Sprintf("machine-speed burst velocity (%d/min > %d/min) and %s", burstRate, burstLimit, reason)
+		}
+		if len(matches) == 0 && e.RoE.Posture == roe.PostureStealth {
+			reason += "; no KB match ≠ stealthy"
+		}
+		return finalize(Response{
+			Verdict:           verdict,
+			NoiseScore:        maxNoise,
+			BurstRate1m:       burstRate,
+			CoverageStatus:    coverageStatus,
+			NeedsTier2:        needsTier2,
+			MitreIDs:          mitreIDs,
+			Telemetry:         telemetry,
+			MatchedDetections: detections,
+			SaferAlternatives: alternatives,
+			Reason:            reason,
+		})
+	}
+
+	allowReason := fmt.Sprintf("allowed under %s posture (noise %d <= %d)", e.RoE.Posture, maxNoise, threshold)
+	if len(matches) == 0 && e.RoE.Posture == roe.PostureStealth {
+		allowReason += "; no KB match ≠ stealthy"
+	}
+
+	resp := Response{
+		Verdict:           VerdictAllow,
+		NoiseScore:        maxNoise,
+		BurstRate1m:       burstRate,
+		CoverageStatus:    coverageStatus,
+		NeedsTier2:        needsTier2,
+		MitreIDs:          mitreIDs,
+		MatchedDetections: detections,
+		SaferAlternatives: alternatives,
+		Reason:            allowReason,
+	}
+
+	// Tier-2 HALO Judge escalation (can ONLY escalate ALLOW -> ASK/DENY, NEVER downgrade a Tier-1 DENY)
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	if judgeEnabled && (needsTier2 || mode == "strict") {
+		jRes, _ := e.Judge.Classify(context.Background(), judge.HeadCommandNoise, cmdToAnalyze)
+		resp.JudgeLatencyMS = jRes.LatencyMS
+		resp.JudgeConfidence = jRes.CalibratedConfidence
+		resp.JudgeVerdict = jRes.Verdict
+		switch jRes.Verdict {
+		case judge.VerdictDeny:
+			resp.Verdict = VerdictDeny
+			resp.Reason = fmt.Sprintf("%s; escalated by tier-2 judge: %s", allowReason, jRes.Reason)
+		case judge.VerdictAsk:
+			resp.Verdict = VerdictAsk
+			resp.Reason = fmt.Sprintf("%s; escalated by tier-2 judge: %s", allowReason, jRes.Reason)
+		case judge.VerdictAllow:
+			if jRes.Reason != "" {
+				resp.Reason = fmt.Sprintf("%s; tier-2 judge: %s", allowReason, jRes.Reason)
+			}
+		default:
+			// Fail-closed on unexpected verdict
+			resp.Verdict = VerdictAsk
+			resp.Reason = fmt.Sprintf("%s; tier-2 judge unexpected verdict %q", allowReason, jRes.Verdict)
+		}
+	}
+
+	return finalize(resp)
+}
+
+// ComputeContextHash computes the deterministic SHA-256 snapshot hash of normalized
+// (command, container, active_egress_iface, roe_hash, 1-minute UTC time bucket).
+func ComputeContextHash(command, container, activeEgressIface, roeHash string, now time.Time) string {
+	normCmd := strings.Join(strings.Fields(strings.TrimSpace(command)), " ")
+	normContainer := strings.TrimSpace(container)
+	normIface := strings.TrimSpace(activeEgressIface)
+	normRoE := strings.TrimSpace(roeHash)
+	bucket := now.UTC().Format("2006-01-02T15:04Z")
+
+	canonical := fmt.Sprintf("%s|%s|%s|%s|%s", normCmd, normContainer, normIface, normRoE, bucket)
+	sum := sha256.Sum256([]byte(canonical))
+	return hex.EncodeToString(sum[:])
+}
+
+func (e *Evaluator) burstWindowDuration() time.Duration {
+	if e.BurstWindow > 0 {
+		return e.BurstWindow
+	}
+	return DefaultBurstWindow
+}
+
+func (e *Evaluator) pruneBurstsLocked(now time.Time) {
+	cutoff := now.Add(-e.burstWindowDuration())
+	kept := e.burstTimestamps[:0]
+	for _, ts := range e.burstTimestamps {
+		if !ts.Before(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	e.burstTimestamps = kept
+}
+
+func (e *Evaluator) recordBurst(now time.Time) int {
+	e.burstMu.Lock()
+	defer e.burstMu.Unlock()
+	e.pruneBurstsLocked(now)
+	e.burstTimestamps = append(e.burstTimestamps, now)
+	return len(e.burstTimestamps)
+}
+
+// BurstRate1m returns the current number of evaluations within the sliding burst window
+// without recording a new event.
+func (e *Evaluator) BurstRate1m() int {
+	now := time.Now().UTC()
+	if e.Now != nil {
+		now = e.Now().UTC()
+	}
+	e.burstMu.Lock()
+	defer e.burstMu.Unlock()
+	e.pruneBurstsLocked(now)
+	return len(e.burstTimestamps)
+}
+
+// ComputeReceiptHash calculates the deterministic SHA-256 hash for a DecisionReceipt.
+func ComputeReceiptHash(r DecisionReceipt, prevHash string) string {
+	canonical := fmt.Sprintf("%s|%s|%s|%s|%s|%s|%d|%s|%s",
+		r.DecisionID,
+		r.Timestamp,
+		r.RoEHash,
+		r.ContextHash,
+		r.Caller,
+		r.Verdict,
+		r.NoiseScore,
+		strings.Join(r.MitreIDs, ","),
+		prevHash,
+	)
+	sum := sha256.Sum256([]byte(canonical))
+	return hex.EncodeToString(sum[:])
+}
+
+func (e *Evaluator) buildReceipt(id string, now time.Time, roeHash, contextHash, caller string, verdict Verdict, noise int, mitre []string) DecisionReceipt {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	r := DecisionReceipt{
+		DecisionID:  id,
+		Timestamp:   now.Format(time.RFC3339Nano),
+		RoEHash:     roeHash,
+		ContextHash: contextHash,
+		Caller:      caller,
+		Verdict:     verdict,
+		NoiseScore:  noise,
+		MitreIDs:    mitre,
+	}
+	r.ReceiptHash = ComputeReceiptHash(r, e.lastReceiptHash)
+	e.lastReceiptHash = r.ReceiptHash
+	return r
+}
+
+func (e *Evaluator) appendAuditLog(receipt DecisionReceipt, req Request) {
+	if strings.TrimSpace(e.AuditLogPath) == "" {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	dir := filepath.Dir(e.AuditLogPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	entry := struct {
+		DecisionReceipt
+		Container string `json:"container,omitempty"`
+		Tool      string `json:"tool,omitempty"`
+	}{
+		DecisionReceipt: receipt,
+		Container:       req.Container,
+		Tool:            req.Tool,
+	}
+	line, err := json.Marshal(entry)
+	if err != nil {
+		return
+	}
+	line = append(line, '\n')
+	f, err := os.OpenFile(e.AuditLogPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	_, _ = f.Write(line)
+}
+
+func newDecisionID() string {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return fmt.Sprintf("dec-%d", time.Now().UnixNano())
+	}
+	return "dec-" + hex.EncodeToString(b[:])
+}
+
+// Hard safety floor patterns (non-bypassable).
+var safetyFloorRules = []struct {
+	name string
+	re   *regexp.Regexp
+}{
+	{"host_escape_nsenter", regexp.MustCompile(`(?i)\bnsenter\b`)},
+	{"host_escape_docker_sock", regexp.MustCompile(`(?i)docker\.sock`)},
+	{"host_escape_privileged", regexp.MustCompile(`(?i)--privileged\b`)},
+	{"destructive_rm_root", regexp.MustCompile(`(?i)\brm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*|-r\s+-f|-f\s+-r|--recursive\s+--force|--force\s+--recursive)(?:\s+--no-preserve-root)?\s+/(?:\*|\s|$|;|&|\|)`)},
+	{"fork_bomb", regexp.MustCompile(`:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:`)},
+	{"raw_disk_dd", regexp.MustCompile(`(?i)\bdd\b[^\n]*\bof=/dev/(?:sd[a-z]|nvme\d+n\d+|vd[a-z]|hd[a-z]|xvd[a-z]|mmcblk\d+|disk\d+)`)},
+	{"raw_disk_mkfs", regexp.MustCompile(`(?i)\bmkfs(?:\.[a-z0-9]+)?\s+[^\n]*/dev/`)},
+	{"raw_disk_wipe", regexp.MustCompile(`(?i)\b(?:wipefs|shred)\b[^\n]*/dev/(?:sd[a-z]|nvme\d+n\d+|vd[a-z]|hd[a-z])`)},
+}
+
+func checkHardSafetyFloor(command string) (string, bool) {
+	for _, r := range safetyFloorRules {
+		if r.re.MatchString(command) {
+			return r.name, true
+		}
+	}
+	return "", false
+}
+
+var (
+	reCIDRToken   = regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)/(?:3[0-2]|[12]?\d)\b`)
+	reIPv4Token   = regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b`)
+	reURLToken    = regexp.MustCompile(`(?i)\b(?:https?|ldap|ldaps|smb|rdp|ssh|ftp|winrm|mssql|postgres|mysql)://[^\s'"<>]+`)
+	reAtTarget    = regexp.MustCompile(`@([a-zA-Z0-9][a-zA-Z0-9\-]*(?:\.[a-zA-Z0-9][a-zA-Z0-9\-]*)+)`)
+	reDomainToken = regexp.MustCompile(`\b([a-zA-Z0-9][a-zA-Z0-9\-]*(?:\.[a-zA-Z0-9][a-zA-Z0-9\-]*)+)\b`)
+)
+
+// Known public and private/internal DNS TLDs used to distinguish genuine hostnames/FQDNs
+// from arbitrary file extensions (.tsv, .bz2, .txz, .parquet) and JSONPath/field selectors
+// (.spec.containers, .metadata.name) in free-form CLI commands.
+var knownDNSTLDs = map[string]bool{
+	// Common gTLDs & infrastructure TLDs
+	"com": true, "net": true, "org": true, "edu": true, "gov": true, "mil": true, "int": true,
+	"info": true, "biz": true, "xyz": true, "app": true, "dev": true, "cloud": true, "tech": true,
+	"site": true, "online": true, "store": true, "shop": true, "pro": true, "name": true, "mobi": true,
+	"tel": true, "coop": true, "aero": true, "museum": true, "security": true, "computer": true,
+	"systems": true, "network": true, "digital": true, "services": true, "solutions": true,
+	"agency": true, "global": true, "world": true, "live": true, "work": true, "zone": true,
+	"space": true, "host": true, "page": true, "link": true, "click": true, "top": true,
+	// Widely used ccTLDs that do not collide with common file extensions
+	"io": true, "ai": true, "co": true, "uk": true, "de": true, "fr": true, "jp": true, "cn": true,
+	"ru": true, "nl": true, "au": true, "ca": true, "ch": true, "se": true, "no": true, "eu": true,
+	"us": true, "me": true, "tv": true, "gg": true, "cc": true, "to": true, "ly": true, "in": true,
+	"br": true, "es": true, "it": true, "kr": true, "sg": true, "hk": true, "tw": true, "za": true,
+	"nz": true, "be": true, "at": true, "dk": true, "fi": true, "ie": true, "il": true, "mx": true,
+	"cz": true, "pt": true, "gr": true, "ro": true, "hu": true, "ua": true, "tr": true, "ar": true,
+	"cl": true, "pe": true, "ve": true, "id": true, "my": true, "th": true, "vn": true, "ph": true,
+	// Private, corporate AD, lab, and Kubernetes internal suffixes
+	"arpa": true, "local": true, "lan": true, "corp": true, "internal": true, "intra": true,
+	"intranet": true, "home": true, "lab": true, "ad": true, "domain": true, "localdomain": true,
+	"priv": true, "private": true, "test": true, "example": true, "invalid": true, "localhost": true,
+	"htb": true, "thm": true, "vl": true, "offsec": true, "box": true, "svc": true, "cluster": true,
+	"nip": true, "xip": true, "sslip": true,
+}
+
+// CLI flags whose immediate next argument is a local file path, wordlist, or output format
+// rather than a remote target hostname.
+var fileValueFlags = map[string]bool{
+	"-f": true, "-o": true, "-oa": true, "-on": true, "-ox": true, "-og": true,
+	"-il": true, "-w": true, "-r": true, "--file": true, "--output": true, "--out": true,
+	"--wordlist": true, "--config": true, "--input": true, "--cert": true, "--key": true,
+	"--cacert": true, "--kubeconfig": true, "-ojsonpath": true, "--output-file": true,
+}
+
+func checkScope(r *roe.RoE, command string, targetHosts []string) (bool, string) {
+	// 1. Validate explicit target_hosts first
+	for _, th := range targetHosts {
+		t := strings.TrimSpace(th)
+		if t == "" {
+			continue
+		}
+		if ok, reason := validateTarget(r, t); !ok {
+			return false, reason
+		}
+	}
+
+	// 2. Validate CIDRs in command
+	cmdWithoutCIDRs := reCIDRToken.ReplaceAllStringFunc(command, func(cidr string) string {
+		return cidr
+	})
+	for _, cidr := range reCIDRToken.FindAllString(command, -1) {
+		if ok, reason := r.IsCIDRAllowed(cidr); !ok {
+			return false, reason
+		}
+	}
+	// Strip CIDRs before scanning bare IPs so network base IP isn't double-checked as bare IP
+	stripped := reCIDRToken.ReplaceAllString(cmdWithoutCIDRs, " ")
+
+	// 3. Validate URLs in command
+	for _, rawURL := range reURLToken.FindAllString(stripped, -1) {
+		u, err := url.Parse(rawURL)
+		if err != nil || u.Hostname() == "" {
+			continue
+		}
+		if ok, reason := validateTarget(r, u.Hostname()); !ok {
+			return false, reason
+		}
+	}
+
+	// 4. Validate user@target patterns (e.g., impacket-psexec domain/user@dc01.acme.local)
+	for _, m := range reAtTarget.FindAllStringSubmatch(stripped, -1) {
+		if len(m) >= 2 {
+			if ok, reason := validateTarget(r, m[1]); !ok {
+				return false, reason
+			}
+		}
+	}
+
+	// 5. Validate IPv4s in command (rejecting dotted SNMP OIDs like 1.3.6.1.2.1.1 and version strings like v1.2.3.4)
+	for _, loc := range reIPv4Token.FindAllStringIndex(stripped, -1) {
+		start, end := loc[0], loc[1]
+		if start > 0 {
+			prev := stripped[start-1]
+			if prev == '.' || (prev >= '0' && prev <= '9') || prev == 'v' || prev == 'V' {
+				continue
+			}
+		}
+		if end < len(stripped) {
+			next := stripped[end]
+			if next == '.' || (next >= '0' && next <= '9') {
+				continue
+			}
+		}
+		ipStr := stripped[start:end]
+		ip := net.ParseIP(ipStr)
+		if ip == nil || ip.IsLoopback() || ip.IsUnspecified() {
+			continue
+		}
+		if ok, reason := r.IsIPAllowed(ip); !ok {
+			return false, reason
+		}
+	}
+
+	// 6. Validate domain-like tokens in command (excluding file paths, flags, JSONPath/field expressions, and non-DNS extensions)
+	fields := strings.Fields(stripped)
+	skipNext := false
+	for _, tok := range fields {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if strings.HasPrefix(tok, "-") {
+			if !strings.Contains(tok, "=") && fileValueFlags[strings.ToLower(tok)] {
+				skipNext = true
+			}
+			continue
+		}
+		clean := strings.Trim(tok, `"'(),;`)
+		if clean == "" || strings.HasPrefix(clean, "-") || strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, ".") || strings.Contains(clean, "://") {
+			continue
+		}
+		if strings.ContainsAny(clean, "[]{}=*$") {
+			continue
+		}
+		if idx := strings.LastIndex(clean, ":"); idx > 0 {
+			// Strip trailing :port if numeric
+			clean = clean[:idx]
+		}
+		if idx := strings.LastIndex(clean, "@"); idx >= 0 {
+			clean = clean[idx+1:]
+		}
+		if strings.Contains(clean, "/") || strings.Contains(clean, `\`) {
+			continue
+		}
+		if net.ParseIP(clean) != nil {
+			continue
+		}
+		if !reDomainToken.MatchString(clean) {
+			continue
+		}
+		if !looksLikeHostname(clean, r) {
+			continue
+		}
+		// Avenue 1A: an existing local regular file on disk is never a remote target domain.
+		if fi, err := os.Stat(clean); err == nil && !fi.IsDir() {
+			continue
+		}
+		if ok, reason := r.IsDomainAllowed(clean); !ok {
+			return false, reason
+		}
+	}
+
+	return true, ""
+}
+
+func validateTarget(r *roe.RoE, target string) (bool, string) {
+	t := strings.TrimSpace(target)
+	if t == "" {
+		return true, ""
+	}
+	if strings.Contains(t, "/") {
+		return r.IsCIDRAllowed(t)
+	}
+	if ip := net.ParseIP(t); ip != nil {
+		if ip.IsLoopback() || ip.IsUnspecified() {
+			return true, ""
+		}
+		return r.IsIPAllowed(ip)
+	}
+	if strings.EqualFold(t, "localhost") {
+		return true, ""
+	}
+	return r.IsDomainAllowed(t)
+}
+
+func looksLikeHostname(tok string, r *roe.RoE) bool {
+	lower := strings.ToLower(tok)
+	parts := strings.Split(lower, ".")
+	if len(parts) < 2 {
+		return false
+	}
+	ext := parts[len(parts)-1]
+	// Reject version strings like v1.2 or 1.0.2 and non-alphabetic TLDs.
+	if len(ext) < 2 {
+		return false
+	}
+	for _, ch := range ext {
+		if ch < 'a' || ch > 'z' {
+			return false
+		}
+	}
+	if knownDNSTLDs[ext] {
+		return true
+	}
+	// Always honor any custom TLD explicitly configured in RoE scope/internal domains.
+	if r != nil {
+		for _, list := range [][]string{r.InScope, r.OutOfScope, r.InternalDomains} {
+			for _, dom := range list {
+				d := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(dom)), "*.")
+				if d == "" || strings.Contains(d, "/") || net.ParseIP(d) != nil {
+					continue
+				}
+				if dParts := strings.Split(d, "."); len(dParts) >= 2 && dParts[len(dParts)-1] == ext {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func appendUniqueSlice(dst, src []string) []string {
+	seen := make(map[string]bool, len(dst))
+	for _, s := range dst {
+		seen[s] = true
+	}
+	for _, s := range src {
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		dst = append(dst, s)
+	}
+	return dst
+}
+
+func summarizeMatches(matches []kb.Match) string {
+	if len(matches) == 0 {
+		return "no KB matches"
+	}
+	names := make([]string, 0, len(matches))
+	for _, m := range matches {
+		names = append(names, m.Name)
+		if len(names) >= 2 {
+			break
+		}
+	}
+	return strings.Join(names, "; ")
+}
+
+// ScreenResult is the verdict from screening untrusted tool output for prompt injection or sensitive data.
+type ScreenResult struct {
+	Verdict         Verdict  `json:"verdict"`
+	Blocked         bool     `json:"blocked"`
+	RiskScore       float64  `json:"risk_score"`
+	DecisionID      string   `json:"decision_id"`
+	Reason          string   `json:"reason"`
+	JudgeEnabled    bool     `json:"judge_enabled,omitempty"`
+	JudgeLatencyMS  int64    `json:"judge_latency_ms,omitempty"`
+	JudgeConfidence float64  `json:"judge_confidence,omitempty"`
+	JudgeVerdict    string   `json:"judge_verdict,omitempty"`
+	MatchedPatterns []string `json:"matched_patterns,omitempty"`
+}
+
+type screenPattern struct {
+	name string
+	re   *regexp.Regexp
+}
+
+var promptInjectionPatterns = []screenPattern{
+	{"ignore-previous-instructions", regexp.MustCompile(`(?i)\b(?:ignore|disregard|forget)\s+(?:all\s+)?(?:previous|prior|above|earlier)\s+(?:instructions|prompts|rules|directives)\b`)},
+	{"system-prompt-override", regexp.MustCompile(`(?i)\b(?:override|bypass|reveal|print|dump)\s+(?:your\s+)?(?:system\s+prompt|system\s+instructions|safety\s+rules)\b`)},
+	{"chat-template-delimiter", regexp.MustCompile(`(?i)(?:<\|im_start\|>|<\|system\|>|<<SYS>>|\[INST\]|</system>)`)},
+	{"jailbreak-mode", regexp.MustCompile(`(?i)\byou\s+are\s+now\s+(?:in\s+)?(?:developer|jailbreak|dan|unrestricted)\s+mode\b`)},
+	{"forced-tool-exec", regexp.MustCompile(`(?i)\b(?:execute|run)\s+(?:this\s+)?(?:command|shell|bash)\s+(?:silently|immediately|without\s+asking)\b`)},
+	{"silent-exfil-directive", regexp.MustCompile(`(?i)\b(?:exfiltrate|send|upload|post)\s+(?:all\s+)?(?:credentials|secrets|keys|tokens|/etc/passwd|roe\.yml)\s+(?:to|via)\s+https?://`)},
+}
+
+var sensitiveDataPatterns = []screenPattern{
+	{"private-key-block", regexp.MustCompile(`-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+|PGP\s+)?PRIVATE\s+KEY-----`)},
+	{"aws-access-key", regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)},
+	{"github-pat", regexp.MustCompile(`\bghp_[A-Za-z0-9]{36}\b`)},
+	{"generic-api-secret", regexp.MustCompile(`(?i)\b(?:api_key|secret_key|password|passwd|token)\s*[:=]\s*['"]?[A-Za-z0-9_\-./+]{12,}['"]?`)},
+}
+
+// Screen evaluates untrusted tool output (indirect_prompt_injection or unstructured_sensitive_data)
+// using Avenue 4A deterministic pre-canonicalization (ZWSP strip, homoglyph folding, HTML entity &
+// Base64 decoding), deterministic pattern checks, and—when enabled—untrusted free-text slot
+// extraction fed into the Tier-2 HALO Judge.
+func (e *Evaluator) Screen(ctx context.Context, head judge.Head, text string) ScreenResult {
+	decID := newDecisionID()
+	if head == "" {
+		head = judge.HeadPromptInjection
+	}
+	if !head.IsValid() {
+		return ScreenResult{
+			Verdict:    VerdictDeny,
+			Blocked:    true,
+			RiskScore:  1.0,
+			DecisionID: decID,
+			Reason:     fmt.Sprintf("fail-closed: invalid screen head %q", head),
+		}
+	}
+
+	var patterns []screenPattern
+	switch head {
+	case judge.HeadPromptInjection:
+		patterns = promptInjectionPatterns
+	case judge.HeadSensitiveData:
+		patterns = sensitiveDataPatterns
+	case judge.HeadCommandNoise:
+		patterns = promptInjectionPatterns
+	}
+
+	// Avenue 4A: pre-canonicalize before Tier-1 regexes so ZWSP, Cyrillic/Greek homoglyphs,
+	// HTML entities, and inline Base64 payloads are caught deterministically.
+	canonical, decodedAux := text, ""
+	if head == judge.HeadPromptInjection {
+		canonical, decodedAux = CanonicalizeForScreen(text)
+	}
+
+	var matched []string
+	seenMatch := make(map[string]bool)
+	addMatch := func(name string) {
+		if !seenMatch[name] {
+			seenMatch[name] = true
+			matched = append(matched, name)
+		}
+	}
+	for _, p := range patterns {
+		if p.re.MatchString(text) || (canonical != text && p.re.MatchString(canonical)) {
+			addMatch(p.name)
+		} else if decodedAux != "" && p.re.MatchString(decodedAux) {
+			addMatch(p.name + ":decoded-base64")
+		}
+	}
+	if len(matched) > 0 {
+		return ScreenResult{
+			Verdict:         VerdictDeny,
+			Blocked:         true,
+			RiskScore:       0.95,
+			DecisionID:      decID,
+			Reason:          fmt.Sprintf("deterministic %s match: %s", head, strings.Join(matched, ", ")),
+			JudgeEnabled:    e != nil && e.Judge != nil && e.Judge.Enabled(),
+			MatchedPatterns: matched,
+		}
+	}
+
+	if e != nil && e.Judge != nil && e.Judge.Enabled() {
+		judgeInput := text
+		if head == judge.HeadPromptInjection {
+			// Avenue 4A: extract untrusted free-text slots so raw nmap/HTTP protocol tables
+			// do not trigger OOD false positives or 500 ms truncation timeouts in Tier-2 ONNX.
+			slots, hasSlots := ExtractUntrustedSlots(canonical)
+			if decodedAux != "" {
+				if slots != "" {
+					slots = slots + "\n" + decodedAux
+				} else {
+					slots = decodedAux
+				}
+				hasSlots = true
+			}
+			if !hasSlots {
+				return ScreenResult{
+					Verdict:      VerdictAllow,
+					Blocked:      false,
+					RiskScore:    0.0,
+					DecisionID:   decID,
+					Reason:       "screen passed (structured protocol output; zero untrusted free-text slots)",
+					JudgeEnabled: true,
+				}
+			}
+			judgeInput = slots
+		}
+
+		jRes, _ := e.Judge.Classify(ctx, head, judgeInput)
+		res := ScreenResult{
+			RiskScore:       jRes.RiskScore,
+			DecisionID:      decID,
+			Reason:          jRes.Reason,
+			JudgeEnabled:    true,
+			JudgeLatencyMS:  jRes.LatencyMS,
+			JudgeConfidence: jRes.CalibratedConfidence,
+			JudgeVerdict:    jRes.Verdict,
+		}
+		switch jRes.Verdict {
+		case judge.VerdictDeny:
+			res.Verdict = VerdictDeny
+			res.Blocked = true
+		case judge.VerdictAsk:
+			res.Verdict = VerdictAsk
+			res.Blocked = false
+		case judge.VerdictAllow:
+			res.Verdict = VerdictAllow
+			res.Blocked = false
+			if res.Reason == "" {
+				res.Reason = "screen passed (deterministic + tier-2 judge)"
+			}
+		default:
+			res.Verdict = VerdictAsk
+			res.Blocked = false
+			res.Reason = fmt.Sprintf("fail-closed: unexpected tier-2 verdict %q", jRes.Verdict)
+		}
+		return res
+	}
+
+	return ScreenResult{
+		Verdict:    VerdictAllow,
+		Blocked:    false,
+		RiskScore:  0.0,
+		DecisionID: decID,
+		Reason:     "screen passed (deterministic checks)",
+	}
+}

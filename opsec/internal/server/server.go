@@ -1,0 +1,644 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/aits/opsec/internal/eval"
+	"github.com/aits/opsec/internal/judge"
+	"github.com/aits/opsec/internal/kb"
+	"github.com/aits/opsec/internal/scrub"
+)
+
+const (
+	// EnvSocketPath overrides the default Unix Domain Socket path.
+	EnvSocketPath = "AITS_OPSEC_SOCKET"
+
+	maxBodyBytes = 4 << 20 // 4 MiB
+)
+
+// DefaultSocketPath returns $AITS_OPSEC_SOCKET or ~/.aits/opsec.sock.
+func DefaultSocketPath() string {
+	if p := strings.TrimSpace(os.Getenv(EnvSocketPath)); p != "" {
+		return p
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return filepath.Join(os.TempDir(), "aits-oracle.sock")
+	}
+	return filepath.Join(home, ".aits", "opsec.sock")
+}
+
+// TextRequest is used for /v1/scrub and /v1/rehydrate.
+type TextRequest struct {
+	Text string `json:"text"`
+}
+
+// RehydrateResponse is returned by /v1/rehydrate.
+type RehydrateResponse struct {
+	Text string `json:"text"`
+}
+
+// KBSearchRequest is accepted by POST /v1/kb/search.
+type KBSearchRequest struct {
+	Query string `json:"query"`
+	Limit int    `json:"limit,omitempty"`
+}
+
+// KBSearchResponse is returned by /v1/kb/search.
+type KBSearchResponse struct {
+	Query   string     `json:"query"`
+	Matches []kb.Match `json:"matches"`
+}
+
+// ScreenRequest is accepted by POST /v1/screen.
+type ScreenRequest struct {
+	Head judge.Head `json:"head"`
+	Text string     `json:"text"`
+}
+
+// ConfigRequest is accepted by POST /v1/config.
+type ConfigRequest struct {
+	OracleEnabled *bool `json:"oracle_enabled,omitempty"`
+	JudgeEnabled  *bool `json:"judge_enabled,omitempty"`
+}
+
+// StatusResponse is returned by GET /v1/status.
+type StatusResponse struct {
+	Status          string  `json:"status"`
+	Version         string  `json:"version"`
+	Socket          string  `json:"socket"`
+	RoELoaded       bool    `json:"roe_loaded"`
+	RoEError        string  `json:"roe_error,omitempty"`
+	Engagement      string  `json:"engagement,omitempty"`
+	Posture         string  `json:"posture,omitempty"`
+	RoEHash         string  `json:"roe_hash,omitempty"`
+	RequireVPN      bool    `json:"require_vpn"`
+	VPNActiveIface  string  `json:"vpn_active_iface,omitempty"`
+	VPNOK           bool    `json:"vpn_ok"`
+	KBRuleCount     int     `json:"kb_rule_count"`
+	BurstRate1m     int     `json:"burst_rate_1m"`
+	OracleEnabled   bool    `json:"oracle_enabled"`
+	JudgeEnabled    bool    `json:"judge_enabled"`
+	JudgeLatencyMS  int64   `json:"judge_latency_ms,omitempty"`
+	JudgeConfidence float64 `json:"judge_confidence,omitempty"`
+	CloudLLMPolicy  string  `json:"cloud_llm_policy,omitempty"`
+}
+
+// Server is the local-only Unix Domain Socket HTTP/JSON daemon (zero TCP exposure).
+type Server struct {
+	SocketPath string
+	Version    string
+	Evaluator  *eval.Evaluator
+	Scrubber   *scrub.Scrubber
+	KB         *kb.Index
+
+	httpServer *http.Server
+	listener   net.Listener
+}
+
+// NewServer constructs a UDS daemon with the given components.
+func NewServer(socketPath, version string, ev *eval.Evaluator, sc *scrub.Scrubber, idx *kb.Index) *Server {
+	if strings.TrimSpace(socketPath) == "" {
+		socketPath = DefaultSocketPath()
+	}
+	if idx == nil {
+		if ev != nil && ev.KB != nil {
+			idx = ev.KB
+		} else {
+			idx = kb.DefaultIndex()
+		}
+	}
+	if ev == nil {
+		ev = eval.NewEvaluator(nil, errors.New("evaluator not configured"), idx)
+	}
+	if sc == nil {
+		sc, _ = scrub.New(scrub.Options{RoE: ev.RoE})
+	}
+	s := &Server{
+		SocketPath: socketPath,
+		Version:    version,
+		Evaluator:  ev,
+		Scrubber:   sc,
+		KB:         idx,
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/evaluate", s.handleEvaluate)
+	mux.HandleFunc("/v1/screen", s.handleScreen)
+	mux.HandleFunc("/v1/config", s.handleConfig)
+	mux.HandleFunc("/v1/scrub", s.handleScrub)
+	mux.HandleFunc("/v1/rehydrate", s.handleRehydrate)
+	mux.HandleFunc("/v1/kb/search", s.handleKBSearch)
+	mux.HandleFunc("/v1/status", s.handleStatus)
+
+	s.httpServer = &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+	return s
+}
+
+// Listen binds the Unix Domain Socket with strict 0600 permissions.
+func (s *Server) Listen() error {
+	dir := filepath.Dir(s.SocketPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create socket dir %s: %w", dir, err)
+	}
+	if fi, err := os.Lstat(s.SocketPath); err == nil {
+		if fi.IsDir() {
+			return fmt.Errorf("socket path %s is a directory", s.SocketPath)
+		}
+		if err := os.Remove(s.SocketPath); err != nil {
+			return fmt.Errorf("remove stale socket %s: %w", s.SocketPath, err)
+		}
+	}
+	ln, err := net.Listen("unix", s.SocketPath)
+	if err != nil {
+		return fmt.Errorf("listen unix %s: %w", s.SocketPath, err)
+	}
+	if err := os.Chmod(s.SocketPath, 0o600); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(s.SocketPath)
+		return fmt.Errorf("chmod 0600 %s: %w", s.SocketPath, err)
+	}
+	s.listener = ln
+	return nil
+}
+
+// Serve serves requests on the already-bound UDS listener until ctx is cancelled or Shutdown is called.
+func (s *Server) Serve(ctx context.Context) error {
+	if s.listener == nil {
+		if err := s.Listen(); err != nil {
+			return err
+		}
+	}
+	go func() {
+		<-ctx.Done()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = s.Shutdown(shutCtx)
+	}()
+
+	err := s.httpServer.Serve(s.listener)
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+// Shutdown gracefully stops the HTTP server and removes the socket file.
+func (s *Server) Shutdown(ctx context.Context) error {
+	err := s.httpServer.Shutdown(ctx)
+	if s.SocketPath != "" {
+		_ = os.Remove(s.SocketPath)
+	}
+	return err
+}
+
+func (s *Server) handleEvaluate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	var req eval.Request
+	if err := decodeJSON(r.Body, &req); err != nil {
+		resp := s.Evaluator.Evaluate(eval.Request{Caller: "invalid-json"})
+		resp.Verdict = eval.VerdictDeny
+		resp.Reason = fmt.Sprintf("fail-closed: malformed evaluate request: %v", err)
+		writeJSON(w, http.StatusBadRequest, resp)
+		return
+	}
+	resp := s.Evaluator.Evaluate(req)
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) handleScrub(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	var req TextRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, scrub.Result{
+			Blocked: true,
+			Reason:  fmt.Sprintf("fail-closed: malformed scrub request: %v", err),
+		})
+		return
+	}
+	res := s.Scrubber.Scrub(req.Text)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleRehydrate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	var req TextRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, RehydrateResponse{Text: s.Scrubber.Rehydrate(req.Text)})
+}
+
+func (s *Server) handleKBSearch(w http.ResponseWriter, r *http.Request) {
+	var query string
+	limit := 10
+	switch r.Method {
+	case http.MethodGet:
+		query = strings.TrimSpace(r.URL.Query().Get("q"))
+		if lStr := strings.TrimSpace(r.URL.Query().Get("limit")); lStr != "" {
+			if n, err := strconv.Atoi(lStr); err == nil && n > 0 {
+				limit = n
+			}
+		}
+	case http.MethodPost:
+		var req KBSearchRequest
+		if err := decodeJSON(r.Body, &req); err != nil {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
+		query = strings.TrimSpace(req.Query)
+		if req.Limit > 0 {
+			limit = req.Limit
+		}
+	default:
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET or POST required"})
+		return
+	}
+	matches := s.KB.Search(query, limit)
+	if matches == nil {
+		matches = []kb.Match{}
+	}
+	writeJSON(w, http.StatusOK, KBSearchResponse{Query: query, Matches: matches})
+}
+
+func (s *Server) handleScreen(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	var req ScreenRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, eval.ScreenResult{
+			Verdict: eval.VerdictDeny,
+			Blocked: true,
+			Reason:  fmt.Sprintf("fail-closed: malformed screen request: %v", err),
+		})
+		return
+	}
+	res := s.Evaluator.Screen(r.Context(), req.Head, req.Text)
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	var req ConfigRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if s.Evaluator != nil {
+		if req.OracleEnabled != nil {
+			s.Evaluator.SetOracleEnabled(*req.OracleEnabled)
+		}
+		if req.JudgeEnabled != nil {
+			if s.Evaluator.Judge == nil {
+				if *req.JudgeEnabled {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": "tier-2 judge is not configured"})
+					return
+				}
+			} else {
+				s.Evaluator.Judge.SetEnabled(*req.JudgeEnabled)
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, s.currentStatus())
+}
+
+func (s *Server) currentStatus() StatusResponse {
+	st := StatusResponse{
+		Status:        "ok",
+		Version:       s.Version,
+		Socket:        s.SocketPath,
+		OracleEnabled: true,
+	}
+	if s.KB != nil {
+		st.KBRuleCount = len(s.KB.Search("", 0))
+	}
+	if s.Evaluator != nil {
+		st.OracleEnabled = s.Evaluator.IsOracleEnabled()
+		st.BurstRate1m = s.Evaluator.BurstRate1m()
+		if s.Evaluator.Judge != nil {
+			st.JudgeEnabled = s.Evaluator.Judge.Enabled()
+			st.JudgeLatencyMS = s.Evaluator.Judge.LastLatencyMS()
+			st.JudgeConfidence = s.Evaluator.Judge.LastConfidence()
+		}
+		if s.Evaluator.RoEError != nil {
+			st.RoEError = s.Evaluator.RoEError.Error()
+		}
+		var allowedIfaces []string
+		if s.Evaluator.RoE != nil {
+			st.RoELoaded = true
+			st.Engagement = s.Evaluator.RoE.EngagementName
+			st.Posture = string(s.Evaluator.RoE.Posture)
+			st.RoEHash = s.Evaluator.RoE.RoEHash
+			st.RequireVPN = s.Evaluator.RoE.RequireVPN
+			st.CloudLLMPolicy = string(s.Evaluator.RoE.CloudLLMPolicy)
+			allowedIfaces = s.Evaluator.RoE.AllowedEgressIfaces
+		}
+		checker := s.Evaluator.VPN
+		if checker == nil {
+			checker = eval.NetVPNChecker{}
+		}
+		if iface, ok, err := checker.CheckVPN(allowedIfaces); err == nil {
+			st.VPNActiveIface = iface
+			st.VPNOK = ok
+		}
+	}
+	return st
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET required"})
+		return
+	}
+	writeJSON(w, http.StatusOK, s.currentStatus())
+}
+
+func decodeJSON(body io.Reader, dst any) error {
+	dec := json.NewDecoder(io.LimitReader(body, maxBodyBytes))
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	return nil
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+// Client talks to the local aits-oracle Unix Domain Socket daemon.
+// Evaluate and Scrub strictly FAIL CLOSED on any socket/transport/protocol error.
+type Client struct {
+	SocketPath string
+	HTTP       *http.Client
+}
+
+// NewClient constructs a fail-closed UDS client.
+func NewClient(socketPath string, timeout time.Duration) *Client {
+	if strings.TrimSpace(socketPath) == "" {
+		socketPath = DefaultSocketPath()
+	}
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	transport := &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", socketPath)
+		},
+	}
+	return &Client{
+		SocketPath: socketPath,
+		HTTP: &http.Client{
+			Transport: transport,
+			Timeout:   timeout,
+		},
+	}
+}
+
+// Evaluate calls POST /v1/evaluate over UDS. Strictly returns DENY if unreachable or errored.
+func (c *Client) Evaluate(ctx context.Context, req eval.Request) eval.Response {
+	failClosed := func(reason string) eval.Response {
+		now := time.Now().UTC()
+		caller := req.Caller
+		if caller == "" {
+			caller = "client"
+		}
+		receipt := eval.DecisionReceipt{
+			DecisionID: fmt.Sprintf("dec-failclosed-%d", now.UnixNano()),
+			Timestamp:  now.Format(time.RFC3339Nano),
+			Caller:     caller,
+			Verdict:    eval.VerdictDeny,
+		}
+		receipt.ReceiptHash = eval.ComputeReceiptHash(receipt, "")
+		return eval.Response{
+			Verdict:    eval.VerdictDeny,
+			DecisionID: receipt.DecisionID,
+			Reason:     reason,
+			Receipt:    receipt,
+		}
+	}
+
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return failClosed(fmt.Sprintf("fail-closed: marshal request: %v", err))
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/v1/evaluate", bytes.NewReader(raw))
+	if err != nil {
+		return failClosed(fmt.Sprintf("fail-closed: build request: %v", err))
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.HTTP.Do(httpReq)
+	if err != nil {
+		return failClosed(fmt.Sprintf("fail-closed: aits-oracle oracle unreachable at %s: %v", c.SocketPath, err))
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return failClosed(fmt.Sprintf("fail-closed: aits-oracle returned HTTP %d", resp.StatusCode))
+	}
+	var out eval.Response
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBodyBytes)).Decode(&out); err != nil {
+		return failClosed(fmt.Sprintf("fail-closed: decode oracle response: %v", err))
+	}
+	if out.Verdict == "" {
+		return failClosed("fail-closed: oracle returned empty verdict")
+	}
+	return out
+}
+
+// Scrub calls POST /v1/scrub over UDS. Strictly returns Blocked: true if unreachable or errored.
+func (c *Client) Scrub(ctx context.Context, text string) scrub.Result {
+	raw, err := json.Marshal(TextRequest{Text: text})
+	if err != nil {
+		return scrub.Result{Blocked: true, Reason: fmt.Sprintf("fail-closed: marshal scrub request: %v", err)}
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/v1/scrub", bytes.NewReader(raw))
+	if err != nil {
+		return scrub.Result{Blocked: true, Reason: fmt.Sprintf("fail-closed: build scrub request: %v", err)}
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.HTTP.Do(httpReq)
+	if err != nil {
+		return scrub.Result{Blocked: true, Reason: fmt.Sprintf("fail-closed: aits-oracle oracle unreachable at %s: %v", c.SocketPath, err)}
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return scrub.Result{Blocked: true, Reason: fmt.Sprintf("fail-closed: aits-oracle returned HTTP %d", resp.StatusCode)}
+	}
+	var out scrub.Result
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBodyBytes)).Decode(&out); err != nil {
+		return scrub.Result{Blocked: true, Reason: fmt.Sprintf("fail-closed: decode scrub response: %v", err)}
+	}
+	return out
+}
+
+// Rehydrate calls POST /v1/rehydrate over UDS.
+func (c *Client) Rehydrate(ctx context.Context, text string) (string, error) {
+	raw, err := json.Marshal(TextRequest{Text: text})
+	if err != nil {
+		return "", err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/v1/rehydrate", bytes.NewReader(raw))
+	if err != nil {
+		return "", err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.HTTP.Do(httpReq)
+	if err != nil {
+		return "", fmt.Errorf("aits-oracle unreachable at %s: %w", c.SocketPath, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("rehydrate returned HTTP %d", resp.StatusCode)
+	}
+	var out RehydrateResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBodyBytes)).Decode(&out); err != nil {
+		return "", err
+	}
+	return out.Text, nil
+}
+
+// KBSearch calls GET /v1/kb/search over UDS.
+func (c *Client) KBSearch(ctx context.Context, query string, limit int) ([]kb.Match, error) {
+	u := fmt.Sprintf("http://unix/v1/kb/search?q=%s&limit=%d", url.QueryEscape(query), limit)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.HTTP.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("aits-oracle unreachable at %s: %w", c.SocketPath, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("kb search returned HTTP %d", resp.StatusCode)
+	}
+	var out KBSearchResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBodyBytes)).Decode(&out); err != nil {
+		return nil, err
+	}
+	return out.Matches, nil
+}
+
+// Status calls GET /v1/status over UDS.
+func (c *Client) Status(ctx context.Context) (*StatusResponse, error) {
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/v1/status", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.HTTP.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("aits-oracle unreachable at %s: %w", c.SocketPath, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("status returned HTTP %d", resp.StatusCode)
+	}
+	var out StatusResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBodyBytes)).Decode(&out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// Screen calls POST /v1/screen over UDS. Strictly fails closed (Blocked: true, DENY) on transport/protocol error.
+func (c *Client) Screen(ctx context.Context, head judge.Head, text string) eval.ScreenResult {
+	raw, err := json.Marshal(ScreenRequest{Head: head, Text: text})
+	if err != nil {
+		return eval.ScreenResult{Verdict: eval.VerdictDeny, Blocked: true, Reason: fmt.Sprintf("fail-closed: marshal screen request: %v", err)}
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/v1/screen", bytes.NewReader(raw))
+	if err != nil {
+		return eval.ScreenResult{Verdict: eval.VerdictDeny, Blocked: true, Reason: fmt.Sprintf("fail-closed: build screen request: %v", err)}
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.HTTP.Do(httpReq)
+	if err != nil {
+		return eval.ScreenResult{Verdict: eval.VerdictDeny, Blocked: true, Reason: fmt.Sprintf("fail-closed: aits-oracle unreachable at %s: %v", c.SocketPath, err)}
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return eval.ScreenResult{Verdict: eval.VerdictDeny, Blocked: true, Reason: fmt.Sprintf("fail-closed: aits-oracle screen returned HTTP %d", resp.StatusCode)}
+	}
+	var out eval.ScreenResult
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBodyBytes)).Decode(&out); err != nil {
+		return eval.ScreenResult{Verdict: eval.VerdictDeny, Blocked: true, Reason: fmt.Sprintf("fail-closed: decode screen response: %v", err)}
+	}
+	if out.Verdict == "" {
+		return eval.ScreenResult{Verdict: eval.VerdictDeny, Blocked: true, Reason: "fail-closed: screen returned empty verdict"}
+	}
+	return out
+}
+
+// SetConfig calls POST /v1/config over UDS to toggle oracle_enabled and/or judge_enabled.
+func (c *Client) SetConfig(ctx context.Context, req ConfigRequest) (*StatusResponse, error) {
+	raw, err := json.Marshal(req)
+	if err != nil {
+		return nil, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/v1/config", bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.HTTP.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("aits-oracle unreachable at %s: %w", c.SocketPath, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		var errBody map[string]string
+		_ = json.NewDecoder(io.LimitReader(resp.Body, maxBodyBytes)).Decode(&errBody)
+		if msg := errBody["error"]; msg != "" {
+			return nil, fmt.Errorf("config returned HTTP %d: %s", resp.StatusCode, msg)
+		}
+		return nil, fmt.Errorf("config returned HTTP %d", resp.StatusCode)
+	}
+	var out StatusResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBodyBytes)).Decode(&out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}

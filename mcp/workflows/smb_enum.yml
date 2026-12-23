@@ -1,0 +1,42 @@
+name: smb_enum
+description: SMB service audit, signing posture check, and share inventory across an authorized target host or CIDR.
+
+variables:
+  - name: target
+    description: Target IP, hostname, or CIDR range (e.g. 10.10.10.0/24)
+    required: true
+  - name: username
+    description: Optional username for authenticated share listing
+    required: false
+    default: ""
+  - name: out_dir
+    description: Artifact output directory inside /workspace
+    required: false
+    default: /workspace/recon/smb
+
+steps:
+  - name: prepare_workspace
+    command: "mkdir -p {{out_dir}}"
+    timeout_sec: 15
+
+  - name: smb_port_scan
+    command: "nmap -p 139,445 -sV --script smb2-security-mode,smb2-time -oX {{out_dir}}/smb_nmap.xml {{target}} && cat {{out_dir}}/smb_nmap.xml"
+    timeout_sec: 180
+    parser: nmap
+    save_artifact: "{{out_dir}}/smb_nmap.xml"
+
+  - name: netexec_smb_audit
+    command: "nxc smb {{target}} | tee {{out_dir}}/nxc_smb.txt"
+    parallel: true
+    continue_on_error: true
+    timeout_sec: 180
+    parser: netexec
+    save_artifact: "{{out_dir}}/nxc_smb.txt"
+
+  - name: netexec_shares
+    command: "nxc smb {{target}} -u '{{username}}' -p '' --shares | tee {{out_dir}}/nxc_shares.txt"
+    parallel: true
+    continue_on_error: true
+    timeout_sec: 180
+    parser: netexec
+    save_artifact: "{{out_dir}}/nxc_shares.txt"

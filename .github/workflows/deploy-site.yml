@@ -1,0 +1,101 @@
+name: Deploy AITS Site to Cloudflare Pages
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "site/**"
+      - ".github/workflows/deploy-site.yml"
+  pull_request:
+    paths:
+      - "site/**"
+      - ".github/workflows/deploy-site.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  deployments: write
+
+concurrency:
+  group: deploy-site-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Validate static assets
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check JavaScript syntax
+        run: node --check site/assets/app.js
+
+      - name: Verify local asset references and Pages config
+        run: |
+          python3 - <<'PY'
+          import os, re, sys
+
+          root = "site"
+          index_path = os.path.join(root, "index.html")
+          with open(index_path, "r", encoding="utf-8") as f:
+              html = f.read()
+
+          refs = re.findall(r'(?:src|href)=["\']([^"\']+)["\']', html)
+          missing = []
+          for ref in refs:
+              if ref.startswith(("http://", "https://", "#", "mailto:", "data:")):
+                  continue
+              clean = ref.split("?")[0].split("#")[0].lstrip("/")
+              target = os.path.join(root, clean)
+              if not os.path.exists(target):
+                  missing.append(ref)
+
+          if missing:
+              print("Missing local asset references:", missing, file=sys.stderr)
+              sys.exit(1)
+
+          for required in ("_headers", "_redirects", "wrangler.toml"):
+              if not os.path.exists(os.path.join(root, required)):
+                  print(f"Missing required Cloudflare Pages file: {required}", file=sys.stderr)
+                  sys.exit(1)
+
+          print(f"Validated {len(refs)} references and Cloudflare Pages config successfully.")
+          PY
+
+  deploy:
+    name: Deploy to Cloudflare Pages (exploit.computer)
+    needs: validate
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check Cloudflare credentials
+        id: cf-check
+        env:
+          CF_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ACCOUNT: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          if [[ -n "${CF_TOKEN}" && -n "${CF_ACCOUNT}" ]]; then
+            echo "configured=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "::notice::Skipping Cloudflare Pages deploy in CI: add CLOUDFLARE_API_TOKEN and CLOUDFLARE_ACCOUNT_ID repository secrets to enable automatic deploys."
+            echo "configured=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Deploy site/ to Cloudflare Pages
+        if: steps.cf-check.outputs.configured == 'true'
+        uses: cloudflare/wrangler-action@v3
+        with:
+          wranglerVersion: "4"
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          command: pages deploy site --project-name=aits-site --branch=${{ github.ref_name }}

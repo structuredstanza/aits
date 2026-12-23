@@ -1,0 +1,174 @@
+package runtime
+
+import (
+	"context"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+type mockCall struct {
+	interactive bool
+	binary      string
+	args        []string
+}
+
+type mockExecutor struct {
+	calls  []mockCall
+	output []byte
+	err    error
+}
+
+func (m *mockExecutor) Run(_ context.Context, binary string, args ...string) ([]byte, error) {
+	m.calls = append(m.calls, mockCall{binary: binary, args: args})
+	return m.output, m.err
+}
+
+func (m *mockExecutor) RunInteractive(_ context.Context, binary string, args ...string) error {
+	m.calls = append(m.calls, mockCall{interactive: true, binary: binary, args: args})
+	return m.err
+}
+
+func TestCLIRuntime_DockerAndPodmanRunExecLifecycle(t *testing.T) {
+	for _, kind := range []Kind{KindDocker, KindPodman} {
+		t.Run(string(kind), func(t *testing.T) {
+			mx := &mockExecutor{output: []byte("abcdef1234567890\n")}
+			rt, err := NewCLIRuntime(kind, mx)
+			if err != nil {
+				t.Fatalf("NewCLIRuntime: %v", err)
+			}
+
+			id, err := rt.Run(context.Background(), RunSpec{
+				Name:     "aits-client1",
+				Image:    "aits/ad:latest",
+				Hostname: "client1",
+				Workdir:  "/workspace",
+				Network:  "bridge",
+				Detached: true,
+				Caps:     []string{"NET_ADMIN"},
+				Devices:  []string{"/dev/net/tun"},
+				Ports:    []PortSpec{{HostIP: "127.0.0.1", HostPort: 6080, ContainerPort: 6080}},
+				Mounts:   []MountSpec{{Source: "/ws", Target: "/workspace"}, {Source: "/res", Target: "/opt/resources", ReadOnly: true}},
+				Env:      map[string]string{"AITS_CONTAINER": "client1", "TZ": "UTC"},
+				Labels:   map[string]string{"aits.managed": "true"},
+			})
+			if err != nil {
+				t.Fatalf("Run failed: %v", err)
+			}
+			if id != "abcdef1234567890" {
+				t.Errorf("id = %q, want abcdef1234567890", id)
+			}
+			wantArgs := []string{
+				"run", "-d",
+				"--name", "aits-client1",
+				"--hostname", "client1",
+				"-w", "/workspace",
+				"--network", "bridge",
+				"--cap-add", "NET_ADMIN",
+				"--device", "/dev/net/tun",
+				"-p", "127.0.0.1:6080:6080/tcp",
+				"-v", "/ws:/workspace",
+				"-v", "/res:/opt/resources:ro",
+				"-e", "AITS_CONTAINER=client1",
+				"-e", "TZ=UTC",
+				"--label", "aits.managed=true",
+				"aits/ad:latest",
+			}
+			if mx.calls[0].binary != string(kind) {
+				t.Errorf("binary = %q, want %q", mx.calls[0].binary, kind)
+			}
+			if !reflect.DeepEqual(mx.calls[0].args, wantArgs) {
+				t.Errorf("run args:\ngot:  %v\nwant: %v", mx.calls[0].args, wantArgs)
+			}
+
+			if err := rt.Exec(context.Background(), ExecSpec{
+				Container:   "aits-client1",
+				Interactive: true,
+				TTY:         true,
+				Command:     []string{"/bin/zsh"},
+			}); err != nil {
+				t.Fatalf("Exec failed: %v", err)
+			}
+			last := mx.calls[len(mx.calls)-1]
+			if !last.interactive || !reflect.DeepEqual(last.args, []string{"exec", "-i", "-t", "aits-client1", "/bin/zsh"}) {
+				t.Errorf("unexpected exec call: %+v", last)
+			}
+
+			if err := rt.Start(context.Background(), "aits-client1"); err != nil {
+				t.Fatalf("Start: %v", err)
+			}
+			if err := rt.Stop(context.Background(), "aits-client1", 5); err != nil {
+				t.Fatalf("Stop: %v", err)
+			}
+			if err := rt.Remove(context.Background(), "aits-client1", true); err != nil {
+				t.Fatalf("Remove: %v", err)
+			}
+			if err := rt.Pull(context.Background(), "aits/base:latest"); err != nil {
+				t.Fatalf("Pull: %v", err)
+			}
+			if err := rt.Build(context.Background(), BuildSpec{
+				ContextDir: "/tmp/ctx",
+				Dockerfile: "/tmp/ctx/Dockerfile",
+				Tag:        "aits/base:latest",
+				BuildArgs:  map[string]string{"INSTALL_DESKTOP": "true"},
+			}); err != nil {
+				t.Fatalf("Build: %v", err)
+			}
+			if err := rt.RemoveImage(context.Background(), "aits/base:latest", false); err != nil {
+				t.Fatalf("RemoveImage: %v", err)
+			}
+		})
+	}
+}
+
+func TestCLIRuntime_ListAndImagesParsing(t *testing.T) {
+	// Docker NDJSON ps output
+	dockerPS := `{"ID":"1111222233334444","Names":"aits-web1","Image":"aits/web:latest","State":"running","Status":"Up 2 hours","Labels":"aits.managed=true,aits.name=web1","Ports":"127.0.0.1:6080->6080/tcp"}
+{"ID":"5555666677778888","Names":"aits-ad1","Image":"aits/ad:latest","State":"exited","Status":"Exited (0)","Labels":"aits.managed=true,aits.name=ad1","Ports":""}
+`
+	mx := &mockExecutor{output: []byte(dockerPS)}
+	rt, _ := NewCLIRuntime(KindDocker, mx)
+	list, err := rt.List(context.Background(), true, "aits.managed=true")
+	if err != nil {
+		t.Fatalf("Docker List failed: %v", err)
+	}
+	if len(list) != 2 || list[0].Name != "aits-web1" || list[0].Labels["aits.name"] != "web1" || list[1].State != "exited" {
+		t.Errorf("unexpected Docker ps parse: %+v", list)
+	}
+
+	// Podman JSON array ps output
+	podmanPS := `[{"Id":"aaaa1111bbbb2222","Names":["aits-osint"],"Image":"localhost/aits/osint:latest","State":"running","Status":"Up 5m","Labels":{"aits.managed":"true","aits.name":"osint"},"Ports":[{"host_ip":"127.0.0.1","host_port":6080,"container_port":6080,"protocol":"tcp"}]}]`
+	mx2 := &mockExecutor{output: []byte(podmanPS)}
+	rt2, _ := NewCLIRuntime(KindPodman, mx2)
+	list2, err := rt2.List(context.Background(), true, "aits.managed=true")
+	if err != nil {
+		t.Fatalf("Podman List failed: %v", err)
+	}
+	if len(list2) != 1 || list2[0].Name != "aits-osint" || !strings.Contains(list2[0].Ports, "127.0.0.1:6080->6080/tcp") {
+		t.Errorf("unexpected Podman ps parse: %+v", list2)
+	}
+
+	// Podman images output
+	podmanImages := `[{"Id":"sha256:abcdef1234567890","Names":["localhost/aits/base:latest"],"Size":524288000,"CreatedSince":"2 days ago"}]`
+	mx3 := &mockExecutor{output: []byte(podmanImages)}
+	rt3, _ := NewCLIRuntime(KindPodman, mx3)
+	imgs, err := rt3.Images(context.Background(), "aits/*")
+	if err != nil {
+		t.Fatalf("Podman Images failed: %v", err)
+	}
+	if len(imgs) != 1 || imgs[0].Repository != "localhost/aits/base" || imgs[0].Tag != "latest" || imgs[0].Size != "500.0MB" {
+		t.Errorf("unexpected Podman images parse: %+v", imgs)
+	}
+
+	// Inspect output
+	inspectJSON := `[{"Id":"abcdef1234567890","Name":"/aits-web1","State":{"Status":"running","Running":true},"Config":{"Image":"aits/web:latest","Labels":{"aits.managed":"true","aits.workspace":"/tmp/ws"}},"Mounts":[{"Source":"/tmp/ws","Destination":"/workspace","RW":true}],"NetworkSettings":{"Networks":{"bridge":{"IPAddress":"172.17.0.2"}}}}]`
+	mx4 := &mockExecutor{output: []byte(inspectJSON)}
+	rt4, _ := NewCLIRuntime(KindDocker, mx4)
+	info, err := rt4.Inspect(context.Background(), "aits-web1")
+	if err != nil {
+		t.Fatalf("Inspect failed: %v", err)
+	}
+	if info.Name != "aits-web1" || info.IPAddress != "172.17.0.2" || len(info.Mounts) != 1 || info.Labels["aits.workspace"] != "/tmp/ws" {
+		t.Errorf("unexpected Inspect parse: %+v", info)
+	}
+}

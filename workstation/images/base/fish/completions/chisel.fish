@@ -1,0 +1,20 @@
+# Fish completions for chisel
+complete -c chisel -n "not __fish_seen_subcommand_from server client" -a server -d "Run chisel in server mode"
+complete -c chisel -n "not __fish_seen_subcommand_from server client" -a client -d "Run chisel in client mode"
+
+complete -c chisel -n "__fish_seen_subcommand_from server" -s p -l port -r -d "Listening port (default 8080)"
+complete -c chisel -n "__fish_seen_subcommand_from server" -l host -r -d "Listening interface IP"
+complete -c chisel -n "__fish_seen_subcommand_from server" -l reverse -d "Allow reverse port forwarding"
+complete -c chisel -n "__fish_seen_subcommand_from server" -l socks5 -d "Enable internal SOCKS5 proxy"
+complete -c chisel -n "__fish_seen_subcommand_from server" -l auth -r -d "Single user:pass credential"
+complete -c chisel -n "__fish_seen_subcommand_from server" -l authfile -r -F -d "JSON users file"
+complete -c chisel -n "__fish_seen_subcommand_from server" -l key -r -d "ECDSA seed for TLS key"
+complete -c chisel -n "__fish_seen_subcommand_from server" -l tls-key -r -F -d "TLS private key PEM"
+complete -c chisel -n "__fish_seen_subcommand_from server" -l tls-cert -r -F -d "TLS certificate PEM"
+
+complete -c chisel -n "__fish_seen_subcommand_from client" -l fingerprint -r -d "Verify server public key fingerprint"
+complete -c chisel -n "__fish_seen_subcommand_from client" -l auth -r -d "user:pass credentials"
+complete -c chisel -n "__fish_seen_subcommand_from client" -l keepalive -r -d "Keepalive interval (e.g. 25s)"
+complete -c chisel -n "__fish_seen_subcommand_from client" -l proxy -r -d "Upstream HTTP/SOCKS5 proxy URL"
+complete -c chisel -n "__fish_seen_subcommand_from client" -l tls-ca -r -F -d "TLS CA certificate bundle"
+complete -c chisel -s v -d "Verbose logging"

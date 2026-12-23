@@ -1,0 +1,49 @@
+# AITS Trace — Built-in Trigger-Action Artifact Profile
+# Captures disk-backed contextual evidence artifacts linked via `artifact_id`
+# without bloating the primary NDJSON SIEM stream or blocking interactive shells.
+
+rules:
+  - name: kerberos-ticket-capture
+    description: Snapshot active Kerberos credential cache ($KRB5CCNAME) and ticket listing on Kerberos tooling execution
+    command_regex: "(getTGT|getST|certipy|kinit|impacket|nxc|netexec)"
+    binaries:
+      - getTGT.py
+      - getST.py
+      - impacket-getTGT
+      - impacket-getST
+      - certipy
+      - kinit
+      - nxc
+      - netexec
+    timeout_ms: 1500
+    snapshot_files:
+      - "$KRB5CCNAME"
+    env_dump: false
+    run_command: "klist"
+
+  - name: vpn-network-change
+    description: Snapshot /etc/hosts and interface routing state after VPN or network route changes
+    command_regex: "(openvpn|wg-quick|\\bwg\\b|ip\\s+route)"
+    binaries:
+      - openvpn
+      - wg
+      - wg-quick
+      - ip
+    timeout_ms: 1500
+    snapshot_files:
+      - "/etc/hosts"
+    env_dump: false
+    run_command: "ip -br addr"
+
+  - name: credential-access
+    description: Capture redacted operator environment snapshot on credential extraction or AITS credential manager activity
+    command_regex: "(secretsdump|lsassy|bloodyAD|aits-hist|\\baih\\b)"
+    binaries:
+      - secretsdump.py
+      - impacket-secretsdump
+      - lsassy
+      - bloodyAD
+      - aits-hist
+      - aih
+    timeout_ms: 1500
+    env_dump: true

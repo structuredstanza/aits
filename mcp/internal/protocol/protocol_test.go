@@ -1,0 +1,223 @@
+package protocol
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func newTestDispatcher() *Dispatcher {
+	d := NewDispatcher("aits-mcp", "0.1.0", "Use sandboxed AITS containers.")
+	d.RegisterTool(Tool{
+		Name:        "echo",
+		Description: "Echo input",
+		InputSchema: map[string]any{"type": "object"},
+	}, func(ctx context.Context, args json.RawMessage) (ToolCallResult, error) {
+		var p struct {
+			Msg string `json:"msg"`
+		}
+		_ = json.Unmarshal(args, &p)
+		return TextResult("echo:" + p.Msg), nil
+	})
+	d.RegisterResource(Resource{
+		URI:      "aits://test",
+		Name:     "Test Resource",
+		MimeType: "text/plain",
+	}, func(ctx context.Context, uri string) ([]ResourceContents, error) {
+		return []ResourceContents{{URI: uri, MimeType: "text/plain", Text: "hello-resource"}}, nil
+	})
+	d.RegisterPrompt(Prompt{
+		Name:        "recon",
+		Description: "Recon prompt",
+		Arguments:   []PromptArgument{{Name: "target", Required: true}},
+	}, func(ctx context.Context, args map[string]string) (*PromptGetResult, error) {
+		return &PromptGetResult{
+			Description: "Recon prompt",
+			Messages: []PromptMessage{{
+				Role:    "user",
+				Content: ContentBlock{Type: "text", Text: "Scan " + args["target"]},
+			}},
+		}, nil
+	})
+	return d
+}
+
+func TestStdioTransportAllMethods(t *testing.T) {
+	d := newTestDispatcher()
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"test","version":"1"}}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"ping"}`,
+		`{"jsonrpc":"2.0","id":3,"method":"tools/list"}`,
+		`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"echo","arguments":{"msg":"hi"}}}`,
+		`{"jsonrpc":"2.0","id":5,"method":"resources/list"}`,
+		`{"jsonrpc":"2.0","id":6,"method":"resources/read","params":{"uri":"aits://test"}}`,
+		`{"jsonrpc":"2.0","id":7,"method":"prompts/list"}`,
+		`{"jsonrpc":"2.0","id":8,"method":"prompts/get","params":{"name":"recon","arguments":{"target":"10.0.0.1"}}}`,
+		`{"jsonrpc":"2.0","id":9,"method":"unknown/method"}`,
+		`{not-valid-json`,
+	}, "\n") + "\n"
+
+	var out bytes.Buffer
+	if err := ServeStdio(context.Background(), strings.NewReader(input), &out, d); err != nil {
+		t.Fatalf("ServeStdio failed: %v", err)
+	}
+
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	// 11 input lines, 1 is a notification => 10 responses
+	if len(lines) != 10 {
+		t.Fatalf("expected 10 responses, got %d:\n%s", len(lines), out.String())
+	}
+
+	byID := make(map[string]Response)
+	var parseErrFound bool
+	for _, line := range lines {
+		var r Response
+		if err := json.Unmarshal([]byte(line), &r); err != nil {
+			t.Fatalf("invalid json response %q: %v", line, err)
+		}
+		if r.Error != nil && r.Error.Code == CodeParseError {
+			parseErrFound = true
+			continue
+		}
+		byID[string(r.ID)] = r
+	}
+	if !parseErrFound {
+		t.Fatalf("expected parse error response for malformed JSON")
+	}
+
+	if byID["1"].Error != nil {
+		t.Fatalf("initialize error: %+v", byID["1"].Error)
+	}
+	if byID["2"].Error != nil {
+		t.Fatalf("ping error: %+v", byID["2"].Error)
+	}
+	if byID["9"].Error == nil || byID["9"].Error.Code != CodeMethodNotFound {
+		t.Fatalf("expected method not found for id 9, got %+v", byID["9"])
+	}
+
+	// Verify tools/call result
+	resBytes, _ := json.Marshal(byID["4"].Result)
+	var tc ToolCallResult
+	_ = json.Unmarshal(resBytes, &tc)
+	if len(tc.Content) != 1 || tc.Content[0].Text != "echo:hi" {
+		t.Fatalf("unexpected tools/call result: %+v", tc)
+	}
+
+	// Verify resources/read
+	resBytes, _ = json.Marshal(byID["6"].Result)
+	var rr ResourcesReadResult
+	_ = json.Unmarshal(resBytes, &rr)
+	if len(rr.Contents) != 1 || rr.Contents[0].Text != "hello-resource" {
+		t.Fatalf("unexpected resources/read result: %+v", rr)
+	}
+
+	// Verify prompts/get
+	resBytes, _ = json.Marshal(byID["8"].Result)
+	var pg PromptGetResult
+	_ = json.Unmarshal(resBytes, &pg)
+	if len(pg.Messages) != 1 || pg.Messages[0].Content.Text != "Scan 10.0.0.1" {
+		t.Fatalf("unexpected prompts/get result: %+v", pg)
+	}
+}
+
+func TestStdioCancelUnblocksBlockingReader(t *testing.T) {
+	d := newTestDispatcher()
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var out bytes.Buffer
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- ServeStdio(ctx, pr, &out, d)
+	}()
+
+	time.Sleep(15 * time.Millisecond)
+	start := time.Now()
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if elapsed := time.Since(start); elapsed >= 200*time.Millisecond {
+			t.Fatalf("ServeStdio took too long to return after cancel: %v", elapsed)
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatal("ServeStdio blocked past 200ms after context cancellation")
+	}
+}
+
+func TestHTTPTransportAuthAndLocalhostGuard(t *testing.T) {
+	if err := ValidateHTTPConfig(HTTPConfig{Listen: "0.0.0.0:8787"}); err == nil {
+		t.Fatal("expected error binding 0.0.0.0 without --allow-non-localhost")
+	}
+	if err := ValidateHTTPConfig(HTTPConfig{Listen: "0.0.0.0:8787", AllowNonLocalhost: true}); err == nil {
+		t.Fatal("expected error binding 0.0.0.0 without auth token")
+	}
+	if err := ValidateHTTPConfig(HTTPConfig{Listen: "0.0.0.0:8787", AllowNonLocalhost: true, AuthToken: "secret"}); err != nil {
+		t.Fatalf("expected valid config with allow-non-localhost + token, got %v", err)
+	}
+	if err := ValidateHTTPConfig(HTTPConfig{Listen: "127.0.0.1:8787"}); err != nil {
+		t.Fatalf("expected valid localhost config, got %v", err)
+	}
+
+	d := newTestDispatcher()
+	h := NewHTTPHandler(HTTPConfig{Listen: "127.0.0.1:8787", AuthToken: "top-secret-token"}, d)
+
+	// Missing token -> 401
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without token, got %d", rec.Code)
+	}
+
+	// Wrong token -> 401
+	req = httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	req.Header.Set("Authorization", "Bearer wrong-token")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with wrong token, got %d", rec.Code)
+	}
+
+	// Correct token -> 200
+	req = httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	req.Header.Set("Authorization", "Bearer top-secret-token")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with valid token, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Notification with valid token -> 202 Accepted
+	req = httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
+	req.Header.Set("Authorization", "Bearer top-secret-token")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 for notification, got %d", rec.Code)
+	}
+
+	// GET /mcp -> 405
+	req = httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	req.Header.Set("Authorization", "Bearer top-secret-token")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for GET, got %d", rec.Code)
+	}
+}

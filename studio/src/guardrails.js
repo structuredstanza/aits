@@ -1,0 +1,480 @@
+// @ts-check
+'use strict';
+
+/** @type {Readonly<{ PLAN: 'plan', ASK: 'ask', AUTO: 'auto', BYPASS: 'bypass' }>} */
+const MODES = Object.freeze({
+  PLAN: 'plan',
+  ASK: 'ask',
+  AUTO: 'auto',
+  BYPASS: 'bypass'
+});
+
+const VALID_MODES = new Set(Object.values(MODES));
+
+/**
+ * Non-bypassable hard safety floor blocking host-escape attempts and catastrophic disk/container destruction.
+ * Enforced in ALL modes including `bypass`.
+ * @type {Array<{ id: string, pattern: RegExp, reason: string }>}
+ */
+const HARD_SAFETY_FLOOR = [
+  {
+    id: 'host-escape-nsenter',
+    pattern: /\bnsenter\b/i,
+    reason: 'Blocked by hard safety floor: nsenter host namespace escape is prohibited.'
+  },
+  {
+    id: 'host-escape-docker-sock',
+    pattern: /docker\.sock\b/i,
+    reason: 'Blocked by hard safety floor: accessing docker.sock is prohibited.'
+  },
+  {
+    id: 'host-escape-privileged',
+    pattern: /--privileged\b/i,
+    reason: 'Blocked by hard safety floor: --privileged container escalation is prohibited.'
+  },
+  {
+    id: 'host-escape-proc-ns',
+    pattern: /\/proc\/1\/(?:ns|root)\b/i,
+    reason: 'Blocked by hard safety floor: accessing /proc/1 namespace or root is prohibited.'
+  },
+  {
+    id: 'destructive-rm-root',
+    pattern: /\brm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*|--recursive\s+--force|--force\s+--recursive)\s+(?:--no-preserve-root\s+)?\/(?:\s|\*|;|&|\||$)/i,
+    reason: 'Blocked by hard safety floor: recursive deletion of root filesystem is prohibited.'
+  },
+  {
+    id: 'destructive-rm-no-preserve-root',
+    pattern: /\brm\b[^\n]*--no-preserve-root\b/i,
+    reason: 'Blocked by hard safety floor: rm --no-preserve-root is prohibited.'
+  },
+  {
+    id: 'destructive-fork-bomb',
+    pattern: /:\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;\s*:/,
+    reason: 'Blocked by hard safety floor: fork bomb detected.'
+  },
+  {
+    id: 'destructive-mkfs',
+    pattern: /\bmkfs(?:\.[a-z0-9]+)?\b[^\n]*\/dev\//i,
+    reason: 'Blocked by hard safety floor: formatting raw block devices with mkfs is prohibited.'
+  },
+  {
+    id: 'destructive-dd-raw-disk',
+    pattern: /\bdd\b[^\n]*\bof=\/dev\/(?:sd|nvme|vd|hd|xvd|mmcblk|disk)/i,
+    reason: 'Blocked by hard safety floor: writing raw block devices with dd is prohibited.'
+  },
+  {
+    id: 'destructive-redirect-raw-disk',
+    pattern: />\s*\/dev\/(?:sd|nvme|vd|hd|xvd|mmcblk)\w*/i,
+    reason: 'Blocked by hard safety floor: redirecting output to raw block device is prohibited.'
+  }
+];
+
+const IGNORED_EXTENSIONS = new Set([
+  'txt', 'md', 'json', 'yaml', 'yml', 'xml', 'html', 'htm', 'css', 'js', 'ts', 'mjs', 'cjs',
+  'py', 'rb', 'go', 'rs', 'c', 'h', 'cpp', 'sh', 'bash', 'zsh', 'ps1', 'bat', 'exe', 'dll', 'so',
+  'zip', 'tar', 'gz', 'tgz', 'bz2', 'xz', '7z', 'rar', 'log', 'conf', 'cfg', 'ini', 'nmap', 'gnmap',
+  'csv', 'tsv', 'pdf', 'png', 'jpg', 'jpeg', 'svg', 'pem', 'key', 'crt', 'pfx', 'kirbi', 'ccache',
+  'bin', 'elf', 'jar', 'war', 'php', 'asp', 'aspx', 'jsp', 'sql', 'db', 'sqlite'
+]);
+
+/**
+ * @typedef {object} ScopeDefinition
+ * @property {string[]} [inScope]
+ * @property {string[]} [outOfScope]
+ */
+
+/**
+ * @typedef {object} EvaluationResult
+ * @property {boolean} allowed
+ * @property {boolean} requiresApproval
+ * @property {boolean} blockedBySafetyFloor
+ * @property {boolean} outOfScope
+ * @property {string} reason
+ */
+
+/**
+ * Evaluates a command against the non-bypassable hard safety floor, engagement scope, and execution mode.
+ * @param {object} params
+ * @param {string} params.command
+ * @param {string} [params.mode]
+ * @param {ScopeDefinition} [params.scope]
+ * @returns {EvaluationResult}
+ */
+function evaluateCommand({ command, mode = MODES.ASK, scope = {} }) {
+  const cmd = String(command || '').trim();
+  const normalizedMode = VALID_MODES.has(/** @type {any} */ (mode)) ? mode : MODES.ASK;
+
+  if (!cmd) {
+    return {
+      allowed: false,
+      requiresApproval: false,
+      blockedBySafetyFloor: false,
+      outOfScope: false,
+      reason: 'Command is empty.'
+    };
+  }
+
+  // 1. Non-bypassable hard safety floor (applies in ALL modes including bypass).
+  for (const rule of HARD_SAFETY_FLOOR) {
+    if (rule.pattern.test(cmd)) {
+      return {
+        allowed: false,
+        requiresApproval: false,
+        blockedBySafetyFloor: true,
+        outOfScope: false,
+        reason: rule.reason
+      };
+    }
+  }
+
+  // 2. Engagement scope inspection (IPs, CIDRs, domains).
+  const scopeCheck = checkCommandScope(cmd, scope);
+  if (scopeCheck.outOfScope) {
+    if (normalizedMode === MODES.BYPASS) {
+      return {
+        allowed: true,
+        requiresApproval: false,
+        blockedBySafetyFloor: false,
+        outOfScope: true,
+        reason: `Out-of-scope target detected (${scopeCheck.violatingTargets.join(', ')}); allowed only because Bypass mode is active.`
+      };
+    }
+    return {
+      allowed: false,
+      requiresApproval: true,
+      blockedBySafetyFloor: false,
+      outOfScope: true,
+      reason: `Out-of-scope target detected (${scopeCheck.violatingTargets.join(', ')}); explicit operator approval required.`
+    };
+  }
+
+  // 3. Mode-based execution gate.
+  if (normalizedMode === MODES.PLAN) {
+    return {
+      allowed: false,
+      requiresApproval: true,
+      blockedBySafetyFloor: false,
+      outOfScope: false,
+      reason: 'Plan mode does not execute commands automatically; operator approval or mode switch required.'
+    };
+  }
+
+  if (normalizedMode === MODES.ASK) {
+    return {
+      allowed: false,
+      requiresApproval: true,
+      blockedBySafetyFloor: false,
+      outOfScope: false,
+      reason: 'Ask mode requires operator approval before executing commands.'
+    };
+  }
+
+  if (normalizedMode === MODES.AUTO) {
+    return {
+      allowed: true,
+      requiresApproval: false,
+      blockedBySafetyFloor: false,
+      outOfScope: false,
+      reason: 'Allowed in Auto mode within engagement scope.'
+    };
+  }
+
+  return {
+    allowed: true,
+    requiresApproval: false,
+    blockedBySafetyFloor: false,
+    outOfScope: false,
+    reason: 'Allowed in Bypass mode (hard safety floor enforced).'
+  };
+}
+
+/**
+ * Extracts target IPs and domains from a command string and checks them against scope.
+ * @param {string} command
+ * @param {ScopeDefinition} [scope]
+ * @returns {{ outOfScope: boolean, targets: string[], violatingTargets: string[] }}
+ */
+function checkCommandScope(command, scope) {
+  const inScope = Array.isArray(scope?.inScope) ? scope.inScope.filter(Boolean) : [];
+  const outOfScope = Array.isArray(scope?.outOfScope) ? scope.outOfScope.filter(Boolean) : [];
+
+  if (inScope.length === 0 && outOfScope.length === 0) {
+    return { outOfScope: false, targets: [], violatingTargets: [] };
+  }
+
+  const targets = extractTargets(command);
+  /** @type {string[]} */
+  const violatingTargets = [];
+
+  for (const target of targets) {
+    const explicitlyDenied = outOfScope.some((rule) => matchesScopeRule(target, rule));
+    if (explicitlyDenied) {
+      violatingTargets.push(target);
+      continue;
+    }
+    if (inScope.length > 0) {
+      const allowedByRule = inScope.some((rule) => matchesScopeRule(target, rule));
+      if (!allowedByRule) {
+        violatingTargets.push(target);
+      }
+    }
+  }
+
+  return {
+    outOfScope: violatingTargets.length > 0,
+    targets,
+    violatingTargets
+  };
+}
+
+/**
+ * Extracts IPv4 addresses and domain names from a shell command.
+ * @param {string} command
+ * @returns {string[]}
+ */
+function extractTargets(command) {
+  /** @type {Set<string>} */
+  const found = new Set();
+
+  // Extract IPv4 addresses (optionally with CIDR)
+  const ipRegex = /\b(?:\d{1,3}\.){3}\d{1,3}(?:\/\d{1,2})?\b/g;
+  let m;
+  while ((m = ipRegex.exec(command)) !== null) {
+    const raw = m[0];
+    const ipPart = raw.split('/')[0];
+    if (isValidIPv4(ipPart)) {
+      found.add(raw);
+    }
+  }
+
+  // Extract hostnames from URLs (http://..., https://..., smb://..., ldap://...)
+  const urlRegex = /\b(?:https?|smb|ldap|ldaps|ssh|ftp|rdp|winrm):\/\/([a-zA-Z0-9.-]+)/gi;
+  while ((m = urlRegex.exec(command)) !== null) {
+    const host = m[1].toLowerCase();
+    if (host && !isValidIPv4(host) && host.includes('.')) {
+      found.add(host);
+    }
+  }
+
+  // Extract bare domains (skipping file paths and common file extensions)
+  const tokens = command.split(/[\s'"`;&|()<>]+/);
+  for (const rawTok of tokens) {
+    const tok = rawTok.replace(/^[a-zA-Z0-9_-]+=/, '').replace(/:\d+$/, '').toLowerCase();
+    if (!tok || tok.startsWith('-') || tok.includes('/') || tok.includes('\\') || tok.includes('@')) {
+      continue;
+    }
+    if (isValidIPv4(tok)) {
+      continue;
+    }
+    if (/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/.test(tok)) {
+      const tld = tok.slice(tok.lastIndexOf('.') + 1);
+      if (!IGNORED_EXTENSIONS.has(tld) && !/^\d+$/.test(tld)) {
+        found.add(tok);
+      }
+    }
+  }
+
+  return Array.from(found);
+}
+
+/**
+ * Checks whether a target IP, CIDR, or domain matches a scope rule.
+ * @param {string} target
+ * @param {string} rule
+ * @returns {boolean}
+ */
+function matchesScopeRule(target, rule) {
+  const t = target.trim().toLowerCase();
+  const r = rule.trim().toLowerCase();
+  if (!t || !r) return false;
+  if (t === r) return true;
+
+  // IPv4 / CIDR matching
+  const targetIp = t.split('/')[0];
+  if (isValidIPv4(targetIp)) {
+    if (r.includes('/')) {
+      return isIpInCidr(targetIp, r);
+    }
+    if (isValidIPv4(r)) {
+      return targetIp === r;
+    }
+    return false;
+  }
+
+  // Domain / wildcard domain matching
+  if (r.startsWith('*.')) {
+    const suffix = r.slice(2);
+    return t === suffix || t.endsWith('.' + suffix);
+  }
+  return t === r || t.endsWith('.' + r);
+}
+
+/**
+ * @param {string} ip
+ * @returns {boolean}
+ */
+function isValidIPv4(ip) {
+  const parts = ip.split('.');
+  if (parts.length !== 4) return false;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return false;
+    const n = Number(part);
+    if (n < 0 || n > 255) return false;
+  }
+  return true;
+}
+
+/**
+ * @param {string} ip
+ * @returns {number}
+ */
+function ipv4ToUint32(ip) {
+  const parts = ip.split('.').map(Number);
+  return (((parts[0] << 24) | (parts[1] << 16) | (parts[2] << 8) | parts[3]) >>> 0);
+}
+
+/**
+ * @param {string} ip
+ * @param {string} cidr
+ * @returns {boolean}
+ */
+function isIpInCidr(ip, cidr) {
+  const [net, bitsStr] = cidr.split('/');
+  if (!isValidIPv4(net)) return false;
+  const bits = Number(bitsStr);
+  if (!Number.isInteger(bits) || bits < 0 || bits > 32) return false;
+  if (bits === 0) return true;
+  const mask = (0xffffffff << (32 - bits)) >>> 0;
+  return (ipv4ToUint32(ip) & mask) === (ipv4ToUint32(net) & mask);
+}
+
+/**
+ * Evaluates a command against local guardrails and, when configured & enabled, the AITS Oracle over UDS.
+ * Fail-closed: unreachable Oracle -> DENY; ASK -> strict block with decision_id; DENY -> block with reason/alternatives.
+ * @param {object} params
+ * @param {string} params.command
+ * @param {string} [params.mode]
+ * @param {ScopeDefinition} [params.scope]
+ * @param {string} [params.container]
+ * @param {string} [params.tool]
+ * @param {string[]} [params.targetHosts]
+ * @param {any} [params.opsecClient]
+ * @param {boolean} [params.oracleEnabled]
+ * @returns {Promise<EvaluationResult & { oracleBlocked?: boolean, oracleVerdict?: string, decisionId?: string, saferAlternatives?: string[], noiseScore?: number, posture?: string, coverageStatus?: string }>}
+ */
+async function evaluateCommandWithOracle({
+  command,
+  mode = MODES.ASK,
+  scope = {},
+  container = '',
+  tool = '',
+  targetHosts,
+  opsecClient,
+  oracleEnabled = true
+}) {
+  const base = evaluateCommand({ command, mode, scope });
+  if (base.blockedBySafetyFloor || !String(command || '').trim()) {
+    return base;
+  }
+
+  const shouldUseOracle = Boolean(
+    oracleEnabled !== false &&
+    opsecClient &&
+    typeof opsecClient.isConfigured === 'function' &&
+    opsecClient.isConfigured()
+  );
+  if (!shouldUseOracle) {
+    return base;
+  }
+
+  let oracleRes;
+  try {
+    oracleRes = await opsecClient.evaluate({
+      caller: 'aits-bench',
+      container: container || '',
+      command: String(command).trim(),
+      tool: tool || '',
+      target_hosts: Array.isArray(targetHosts) ? targetHosts : extractTargets(String(command)),
+      mode
+    });
+  } catch (err) {
+    return {
+      allowed: false,
+      requiresApproval: false,
+      blockedBySafetyFloor: false,
+      outOfScope: base.outOfScope,
+      oracleBlocked: true,
+      oracleVerdict: 'DENY',
+      decisionId: `dec-failclosed-${Date.now()}`,
+      saferAlternatives: [],
+      reason: `OPSEC Oracle fail-closed: ${err && err.message ? err.message : String(err)}`
+    };
+  }
+
+  const verdict = String((oracleRes && oracleRes.verdict) || 'DENY').toUpperCase();
+  const decisionId = (oracleRes && oracleRes.decision_id) || '';
+  const saferAlternatives = Array.isArray(oracleRes && oracleRes.safer_alternatives)
+    ? oracleRes.safer_alternatives
+    : [];
+  const noiseScore = typeof (oracleRes && oracleRes.noise_score) === 'number' ? oracleRes.noise_score : undefined;
+  const posture = (oracleRes && oracleRes.posture) || undefined;
+  const coverageStatus = (oracleRes && oracleRes.coverage_status) || undefined;
+
+  if (verdict === 'ALLOW') {
+    return Object.assign({}, base, {
+      oracleBlocked: false,
+      oracleVerdict: 'ALLOW',
+      decisionId,
+      saferAlternatives,
+      noiseScore,
+      posture,
+      coverageStatus
+    });
+  }
+
+  if (verdict === 'ASK') {
+    const baseReason = (oracleRes && oracleRes.reason) || 'OPSEC Oracle requires explicit elevation (ASK verdict).';
+    const altSuffix = saferAlternatives.length > 0 ? ` Safer alternatives: ${saferAlternatives.join('; ')}` : '';
+    return {
+      allowed: false,
+      requiresApproval: false,
+      blockedBySafetyFloor: false,
+      outOfScope: base.outOfScope,
+      oracleBlocked: true,
+      oracleVerdict: 'ASK',
+      decisionId,
+      saferAlternatives,
+      noiseScore,
+      posture,
+      coverageStatus,
+      reason: `OPSEC Oracle ASK block (decision_id: ${decisionId || 'unknown'}): ${baseReason}${altSuffix}`
+    };
+  }
+
+  // DENY or any unrecognized verdict fails closed
+  const denyReason = (oracleRes && oracleRes.reason) || 'Blocked by OPSEC Oracle policy.';
+  const altSuffix = saferAlternatives.length > 0 ? ` Safer alternatives: ${saferAlternatives.join('; ')}` : '';
+  return {
+    allowed: false,
+    requiresApproval: false,
+    blockedBySafetyFloor: false,
+    outOfScope: base.outOfScope,
+    oracleBlocked: true,
+    oracleVerdict: 'DENY',
+    decisionId,
+    saferAlternatives,
+    noiseScore,
+    posture,
+    coverageStatus,
+    reason: `OPSEC Oracle DENY${decisionId ? ` (${decisionId})` : ''}: ${denyReason}${altSuffix}`
+  };
+}
+
+module.exports = {
+  MODES,
+  HARD_SAFETY_FLOOR,
+  evaluateCommand,
+  evaluateCommandWithOracle,
+  checkCommandScope,
+  extractTargets
+};

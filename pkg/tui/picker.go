@@ -1,0 +1,285 @@
+package tui
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+)
+
+// ErrCanceled is returned when the user cancels the picker with Esc or Ctrl-C.
+var ErrCanceled = errors.New("picker canceled")
+
+// PickerItem represents a selectable entry in an inline Picker.
+type PickerItem struct {
+	ID            string
+	Columns       []string
+	Preview       string
+	MaskedPreview string
+	SearchText    string
+}
+
+// PickerConfig configures an inline /dev/tty Picker.
+type PickerConfig struct {
+	Title       string
+	Items       []PickerItem
+	AllowReveal bool
+	Theme       Theme
+}
+
+// Picker renders a compact inline selector without entering the alternate screen.
+type Picker struct {
+	cfg PickerConfig
+}
+
+// NewPicker creates a Picker with the given configuration.
+func NewPicker(cfg PickerConfig) *Picker {
+	return &Picker{cfg: cfg}
+}
+
+// RunTTY opens /dev/tty, enables raw mode, watches for SIGWINCH, and runs the picker.
+func (p *Picker) RunTTY() (PickerItem, error) {
+	tty, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
+	if err != nil {
+		return PickerItem{}, err
+	}
+	defer tty.Close()
+
+	restore, err := MakeRaw(tty.Fd())
+	if err != nil {
+		return PickerItem{}, err
+	}
+	defer restore()
+
+	_, stopResize := WatchResize()
+	defer stopResize()
+
+	cols, rows := Size(tty.Fd())
+	if p.cfg.Theme.Mode == ColorNone && ColorEnabled(tty) {
+		p.cfg.Theme = DetectTheme(tty)
+	}
+	return p.RunWithIO(tty, tty, cols, rows)
+}
+
+// RunWithIO runs the picker deterministically against the provided reader, writer,
+// and terminal dimensions.
+func (p *Picker) RunWithIO(in io.Reader, out io.Writer, width, height int) (PickerItem, error) {
+	if width <= 0 {
+		width = 80
+	}
+	if height <= 0 {
+		height = 24
+	}
+
+	maxRows := height - 6
+	if maxRows > 10 {
+		maxRows = 10
+	}
+	if maxRows < 1 {
+		maxRows = 1
+	}
+
+	var query []rune
+	cursor := 0
+	offset := 0
+	revealed := false
+	prevLines := 0
+
+	clearRegion := func() {
+		if prevLines > 0 {
+			_, _ = fmt.Fprintf(out, "\r\x1b[%dA\x1b[J", prevLines)
+			prevLines = 0
+		}
+	}
+
+	for {
+		filtered := p.filter(string(query))
+		if cursor >= len(filtered) {
+			cursor = len(filtered) - 1
+		}
+		if cursor < 0 {
+			cursor = 0
+		}
+		if cursor < offset {
+			offset = cursor
+		}
+		if cursor >= offset+maxRows {
+			offset = cursor - maxRows + 1
+		}
+		if offset < 0 {
+			offset = 0
+		}
+
+		lines := p.renderLines(filtered, query, cursor, offset, maxRows, revealed, width)
+		if prevLines > 0 {
+			_, _ = fmt.Fprintf(out, "\r\x1b[%dA\x1b[J", prevLines)
+		}
+		for _, line := range lines {
+			_, _ = fmt.Fprintf(out, "%s\r\n", line)
+		}
+		prevLines = len(lines)
+
+		k, err := ReadKey(in)
+		if err != nil {
+			clearRegion()
+			if err == io.EOF {
+				return PickerItem{}, ErrCanceled
+			}
+			return PickerItem{}, err
+		}
+
+		switch k.Kind {
+		case KeyEsc, KeyCtrlC:
+			clearRegion()
+			return PickerItem{}, ErrCanceled
+		case KeyEnter:
+			if len(filtered) > 0 {
+				chosen := filtered[cursor]
+				clearRegion()
+				return chosen, nil
+			}
+		case KeyUp, KeyCtrlP:
+			if cursor > 0 {
+				cursor--
+			}
+		case KeyDown, KeyCtrlN:
+			if cursor+1 < len(filtered) {
+				cursor++
+			}
+		case KeyBackspace:
+			if len(query) > 0 {
+				query = query[:len(query)-1]
+				cursor = 0
+				offset = 0
+			}
+		case KeyCtrlU:
+			if len(query) > 0 {
+				query = nil
+				cursor = 0
+				offset = 0
+			}
+		case KeyRune:
+			if p.cfg.AllowReveal && k.Rune == 'v' {
+				revealed = !revealed
+				continue
+			}
+			query = append(query, k.Rune)
+			cursor = 0
+			offset = 0
+		}
+	}
+}
+
+func (p *Picker) filter(q string) []PickerItem {
+	if q == "" {
+		return p.cfg.Items
+	}
+	lq := strings.ToLower(q)
+	out := make([]PickerItem, 0, len(p.cfg.Items))
+	for _, it := range p.cfg.Items {
+		hay := it.SearchText
+		if hay == "" {
+			hay = it.ID + " " + strings.Join(it.Columns, " ")
+		}
+		if strings.Contains(strings.ToLower(hay), lq) {
+			out = append(out, it)
+		}
+	}
+	return out
+}
+
+func (p *Picker) renderLines(filtered []PickerItem, query []rune, cursor, offset, maxRows int, revealed bool, width int) []string {
+	th := p.cfg.Theme
+	lines := make([]string, 0, maxRows+5)
+
+	// 1. Header line.
+	title := p.cfg.Title
+	if title == "" {
+		title = "select"
+	}
+	hints := "[↑/↓ · type filter · Enter · Esc]"
+	if p.cfg.AllowReveal {
+		hints = "[↑/↓ · type filter · v reveal · Enter · Esc]"
+	}
+	header := title + "  " + hints
+	if th.Color() {
+		header = th.Primary(title) + "  " + th.Dim(hints)
+	}
+	lines = append(lines, Truncate(header, width))
+
+	// 2. Filter line.
+	filterLine := "Filter> " + string(query)
+	if th.Color() {
+		filterLine = th.Accent("Filter> ") + th.Primary(string(query))
+	}
+	lines = append(lines, Truncate(filterLine, width))
+
+	// 3. Top hairline rule.
+	lines = append(lines, Rule(width, th))
+
+	// 4. Visible rows.
+	if len(filtered) == 0 {
+		msg := "  (no matches)"
+		if th.Color() {
+			msg = th.Dim(msg)
+		}
+		lines = append(lines, Truncate(msg, width))
+	} else {
+		end := offset + maxRows
+		if end > len(filtered) {
+			end = len(filtered)
+		}
+		for idx := offset; idx < end; idx++ {
+			it := filtered[idx]
+			rowText := strings.Join(it.Columns, "  ")
+			if rowText == "" {
+				rowText = it.ID
+			}
+			prefix := "  "
+			if idx == cursor {
+				prefix = "› "
+				if th.Color() {
+					prefix = th.Accent("› ")
+					rowText = th.Surface(rowText)
+				}
+			} else if th.Color() {
+				rowText = th.Muted(rowText)
+			}
+			lines = append(lines, Truncate(prefix+rowText, width))
+		}
+	}
+
+	// 5. Bottom hairline rule.
+	lines = append(lines, Rule(width, th))
+
+	// 6. Preview + count footer.
+	counter := fmt.Sprintf("[%d/%d]", len(filtered), len(p.cfg.Items))
+	preview := ""
+	if len(filtered) > 0 {
+		sel := filtered[cursor]
+		preview = sel.MaskedPreview
+		if revealed || preview == "" {
+			preview = sel.Preview
+		}
+	}
+	revealTag := ""
+	if p.cfg.AllowReveal {
+		if revealed {
+			revealTag = "[v:mask] "
+		} else {
+			revealTag = "[v:reveal] "
+		}
+	}
+	footer := preview
+	if footer != "" {
+		footer += "  "
+	}
+	footer += revealTag + counter
+	if th.Color() {
+		footer = th.Dim(footer)
+	}
+	lines = append(lines, Truncate(footer, width))
+
+	return lines
+}

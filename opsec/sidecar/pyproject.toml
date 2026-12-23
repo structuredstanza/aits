@@ -1,0 +1,11 @@
+[project]
+name = "aits-oracle-sidecar"
+version = "0.1.0"
+description = "Pure ONNX INT8 0600 UDS OPSEC Judge Sidecar for AITS"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "onnxruntime>=1.19.0",
+    "tokenizers>=0.20.0",
+    "numpy>=1.26.0",
+]

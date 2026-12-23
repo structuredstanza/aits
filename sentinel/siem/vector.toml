@@ -1,0 +1,68 @@
+# AITS Trace — Vector Host-Side SIEM Forwarder Configuration
+# Tails host-mirrored NDJSON audit logs from ~/.aits/sentinel/*/logs.json
+# without running as root or entering containers (use log_group_gid permissions).
+#
+# Usage:
+#   AITS_SENTINEL_ROOT="$HOME/.aits/sentinel" \
+#   SIEM_ENDPOINT="https://siem.corp.internal:8088/services/collector/event" \
+#   SIEM_TOKEN="replace-me" \
+#   vector --config sentinel/siem/vector.toml
+
+data_dir = "/var/lib/vector/aits-trace"
+
+[sources.aits_sentinel_ndjson]
+type = "file"
+include = ["${AITS_SENTINEL_ROOT:-/home/*/.aits/sentinel}/*/logs.json"]
+read_from = "beginning"
+fingerprint.strategy = "device_and_inode"
+# Tolerate copytruncate / inode-aware rotation cleanly
+ignore_older_secs = 0
+
+[transforms.parse_sentinel_json]
+type = "remap"
+inputs = ["aits_sentinel_ndjson"]
+source = '''
+parsed, err = parse_json(.message)
+if err != null {
+  log("Failed to parse AITS Trace NDJSON line: " + err, level: "warn")
+  abort
+}
+
+# Preserve core schema fields and artifact_id join key
+. = merge(., parsed)
+.source_file = del(.file)
+del(.message)
+
+# Normalize timestamp from timestamp_end (fallback to timestamp_start)
+ts_raw = string(.timestamp_end) ?? string(.timestamp_start) ?? ""
+if ts_raw != "" {
+  parsed_ts, ts_err = parse_timestamp(ts_raw, format: "%+")
+  if ts_err == null {
+    .timestamp = parsed_ts
+  }
+}
+
+.event_source = "aits.sentinel"
+.has_artifact = exists(.artifact_id) && is_string(.artifact_id) && .artifact_id != ""
+'''
+
+[transforms.dedupe_event_id]
+type = "dedupe"
+inputs = ["parse_sentinel_json"]
+fields.match = ["event_id"]
+cache.num_events = 100000
+
+# Example Sink 1: Splunk HEC (replace with elastic, loki, sentinel, or kafka as needed)
+[sinks.siem_hec]
+type = "splunk_hec_logs"
+inputs = ["dedupe_event_id"]
+endpoint = "${SIEM_ENDPOINT:-https://127.0.0.1:8088}"
+default_token = "${SIEM_TOKEN:-REPLACE_WITH_HEC_TOKEN}"
+index = "aits_sentinel"
+sourcetype = "aits:sentinel:ndjson"
+encoding.codec = "json"
+batch.max_events = 500
+batch.timeout_secs = 2
+buffer.type = "disk"
+buffer.max_size = 268435488
+buffer.when_full = "block"

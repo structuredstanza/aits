@@ -1,0 +1,168 @@
+{
+  "name": "aits-bench",
+  "displayName": "AITS Bench",
+  "description": "AITS Bench — Integrated Hacking Environment for VS Code, VSCodium, Cursor, and Windsurf with parallel AI Rooms, local/cloud LLMs, sandboxed MCP container execution, kill-chain tracking, and offline Atlas knowledge base.",
+  "version": "0.1.0",
+  "publisher": "aits",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.85.0",
+    "node": ">=18.0.0"
+  },
+  "categories": [
+    "Other",
+    "Visualization"
+  ],
+  "keywords": [
+    "security",
+    "pentest",
+    "red-team",
+    "mcp",
+    "aits",
+    "ollama",
+    "atlas"
+  ],
+  "activationEvents": [
+    "onView:aitsBench.containers",
+    "onView:aitsBench.projects",
+    "onView:aitsBench.killchain",
+    "onCommand:aitsBench.openCockpit",
+    "onCommand:aitsBench.newRoom",
+    "onCommand:aitsBench.searchAtlas",
+    "onCommand:aitsBench.setApiKey",
+    "onCommand:aitsBench.refresh"
+  ],
+  "main": "./src/extension.js",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "test:engine": "node --test test/engine.test.js",
+    "test:extension": "node --test test/extension.test.js",
+    "lint": "node --check src/*.js media/*.js bin/*.js"
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "aits-bench",
+          "title": "AITS Bench",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "aits-bench": [
+        {
+          "id": "aitsBench.containers",
+          "name": "Containers"
+        },
+        {
+          "id": "aitsBench.projects",
+          "name": "Projects & Rooms"
+        },
+        {
+          "id": "aitsBench.killchain",
+          "name": "Kill-Chain"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "aitsBench.openCockpit",
+        "title": "Open Cockpit",
+        "category": "AITS Bench"
+      },
+      {
+        "command": "aitsBench.newRoom",
+        "title": "New Room",
+        "category": "AITS Bench"
+      },
+      {
+        "command": "aitsBench.searchAtlas",
+        "title": "Search Offline Atlas",
+        "category": "AITS Bench"
+      },
+      {
+        "command": "aitsBench.setApiKey",
+        "title": "Set Provider API Key",
+        "category": "AITS Bench"
+      },
+      {
+        "command": "aitsBench.refresh",
+        "title": "Refresh",
+        "category": "AITS Bench"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "aitsBench.openCockpit",
+          "when": "view == aitsBench.projects",
+          "group": "navigation"
+        },
+        {
+          "command": "aitsBench.newRoom",
+          "when": "view == aitsBench.projects",
+          "group": "navigation"
+        },
+        {
+          "command": "aitsBench.refresh",
+          "when": "view == aitsBench.containers || view == aitsBench.projects || view == aitsBench.killchain",
+          "group": "navigation"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "AITS Bench",
+      "properties": {
+        "aitsBench.mcpBinaryPath": {
+          "type": "string",
+          "default": "aits-mcp",
+          "description": "Path to the aits-mcp binary used for sandboxed container execution over stdio JSON-RPC 2.0."
+        },
+        "aitsBench.defaultProvider": {
+          "type": "string",
+          "enum": [
+            "ollama",
+            "lmstudio",
+            "anthropic",
+            "openai",
+            "gemini",
+            "openrouter"
+          ],
+          "default": "ollama",
+          "description": "Default LLM provider for new Bench sessions. Local providers (ollama, lmstudio) keep all traffic on-host."
+        },
+        "aitsBench.defaultModel": {
+          "type": "string",
+          "default": "llama3.1",
+          "description": "Default model identifier for new Bench sessions."
+        },
+        "aitsBench.ollamaUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:11434",
+          "description": "Base URL for a local or self-hosted Ollama instance."
+        },
+        "aitsBench.lmStudioUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:1234",
+          "description": "Base URL for a local LM Studio OpenAI-compatible server."
+        },
+        "aitsBench.redactCloudOutput": {
+          "type": "boolean",
+          "default": true,
+          "description": "Automatically redact API keys, private keys, JWTs, NTLM hashes, and bearer tokens before sending prompts or tool output to cloud LLM providers."
+        },
+        "aitsBench.atlasDir": {
+          "type": "string",
+          "default": "",
+          "description": "Optional additional directory of Markdown files to index alongside the built-in offline Atlas knowledge base."
+        },
+        "aitsBench.opsecSocket": {
+          "type": "string",
+          "default": "",
+          "description": "Path to AITS Oracle 0600 UDS socket (e.g. ~/.aits/opsec.sock). When set, enforces fail-closed OPSEC gating and Cloud LLM scrubbing; when empty, runs standalone."
+        }
+      }
+    }
+  }
+}

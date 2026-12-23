@@ -1,0 +1,11 @@
+# Cloudflare Pages configuration for AITS (https://exploit.computer)
+# Bind custom domain `exploit.computer` in the Cloudflare Pages dashboard
+# under Project `aits-site` -> Custom domains.
+
+name = "aits-site"
+compatibility_date = "2026-01-01"
+pages_build_output_dir = "."
+
+[vars]
+SITE_DOMAIN = "exploit.computer"
+SITE_URL = "https://exploit.computer"
