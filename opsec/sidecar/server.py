@@ -416,6 +416,7 @@ class SidecarHTTPHandler(http.server.BaseHTTPRequestHandler):
     """HTTP/1.1 handler served strictly over Unix Domain Socket."""
 
     protocol_version = "HTTP/1.1"
+    timeout = 5.0
 
     def log_message(self, format: str, *args: Any) -> None:
         # Suppress default stderr access logs during tests unless verbose
@@ -525,6 +526,7 @@ class ThreadingUnixHTTPServer(
     """Multi-threaded Unix Domain Socket HTTP server with 0600 permissions."""
 
     daemon_threads = True
+    request_queue_size = 64
 
     def __init__(
         self,

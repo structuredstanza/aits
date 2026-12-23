@@ -19,6 +19,8 @@ const (
 	JobFailed    JobState = "failed"
 	JobKilled    JobState = "killed"
 	JobTimedOut  JobState = "timed_out"
+
+	maxCompletedJobs = 128
 )
 
 // RingBuffer is a concurrency-safe capped byte buffer with monotonic offset tracking.
@@ -52,7 +54,8 @@ func (rb *RingBuffer) Write(p []byte) (int, error) {
 	rb.buf = append(rb.buf, p...)
 	if len(rb.buf) > rb.maxSize {
 		drop := len(rb.buf) - rb.maxSize
-		rb.buf = append([]byte(nil), rb.buf[drop:]...)
+		copy(rb.buf, rb.buf[drop:])
+		rb.buf = rb.buf[:rb.maxSize]
 		rb.baseOff += int64(drop)
 	}
 	return n, nil
@@ -112,9 +115,10 @@ type JobManager struct {
 	pool       *Pool
 	bufferSize int
 
-	mu     sync.RWMutex
-	jobs   map[string]*backgroundJob
-	closed bool
+	mu        sync.RWMutex
+	jobs      map[string]*backgroundJob
+	completed []string
+	closed    bool
 }
 
 // NewJobManager creates a JobManager backed by Runtime and Pool.
@@ -147,11 +151,7 @@ func (jm *JobManager) StartJob(ctx context.Context, req ExecRequest) (string, er
 	timeout := jm.pool.ClampTimeout(req.Timeout)
 	jobCtx, cancel := context.WithTimeout(context.Background(), timeout)
 
-	args := []string{"exec"}
-	if req.WorkingDir != "" {
-		args = append(args, "-w", req.WorkingDir)
-	}
-	args = append(args, req.Container, "sh", "-c", req.Command)
+	args := buildExecArgs(req.Container, req.WorkingDir, req.Command, timeout)
 
 	stdoutBuf := NewRingBuffer(jm.bufferSize)
 	stderrBuf := NewRingBuffer(jm.bufferSize)
@@ -185,7 +185,6 @@ func (jm *JobManager) StartJob(ctx context.Context, req ExecRequest) (string, er
 		defer cancel()
 		exitCode, waitErr := proc.Wait()
 		job.mu.Lock()
-		defer job.mu.Unlock()
 		job.exitCode = exitCode
 		job.endedAt = time.Now().UTC()
 		if job.killed {
@@ -197,6 +196,22 @@ func (jm *JobManager) StartJob(ctx context.Context, req ExecRequest) (string, er
 		} else {
 			job.state = JobCompleted
 		}
+		job.mu.Unlock()
+
+		jm.mu.Lock()
+		jm.completed = append(jm.completed, id)
+		if len(jm.completed) > maxCompletedJobs {
+			excess := len(jm.completed) - maxCompletedJobs
+			for _, oldID := range jm.completed[:excess] {
+				delete(jm.jobs, oldID)
+			}
+			copy(jm.completed, jm.completed[excess:])
+			for i := maxCompletedJobs; i < len(jm.completed); i++ {
+				jm.completed[i] = ""
+			}
+			jm.completed = jm.completed[:maxCompletedJobs]
+		}
+		jm.mu.Unlock()
 	}()
 
 	return id, nil

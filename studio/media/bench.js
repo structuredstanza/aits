@@ -34,8 +34,8 @@
   let activeView = 'rooms';
   /** @type {string | null} */
   let selectedTargetId = null;
-  /** @type {Set<string>} */
-  const revealedCreds = new Set();
+  /** @type {Map<string, string>} */
+  const revealedSecrets = new Map();
 
   const els = {
     projectSelect: /** @type {HTMLSelectElement} */ (document.getElementById('project-select')),
@@ -273,6 +273,26 @@
   }
 
   function renderSessionGrid() {
+    /** @type {Map<string, { value: string, selStart: number | null, selEnd: number | null, focused: boolean, scrollTop: number, atBottom: boolean }>} */
+    const prevPanes = new Map();
+    for (const oldPane of Array.from(els.sessionGrid.querySelectorAll('.session-pane'))) {
+      const sid = oldPane.getAttribute('data-session-id');
+      if (!sid) continue;
+      const ta = /** @type {HTMLTextAreaElement | null} */ (oldPane.querySelector('textarea.session-input'));
+      const oldFeed = /** @type {HTMLElement | null} */ (oldPane.querySelector('.session-messages'));
+      const atBottom = oldFeed
+        ? (oldFeed.scrollHeight - oldFeed.scrollTop - oldFeed.clientHeight) <= 24
+        : true;
+      prevPanes.set(sid, {
+        value: ta ? ta.value : '',
+        selStart: ta ? ta.selectionStart : null,
+        selEnd: ta ? ta.selectionEnd : null,
+        focused: Boolean(ta && document.activeElement === ta),
+        scrollTop: oldFeed ? oldFeed.scrollTop : 0,
+        atBottom
+      });
+    }
+
     clearEl(els.sessionGrid);
     const room = getActiveRoom();
     const sessions = room && Array.isArray(room.sessions) ? room.sessions : [];
@@ -549,7 +569,23 @@
       pane.appendChild(composer);
 
       els.sessionGrid.appendChild(pane);
-      feed.scrollTop = feed.scrollHeight;
+      const prev = prevPanes.get(session.id);
+      if (prev) {
+        input.value = prev.value;
+        if (prev.focused) {
+          input.focus();
+          if (typeof prev.selStart === 'number' && typeof prev.selEnd === 'number') {
+            try {
+              input.setSelectionRange(prev.selStart, prev.selEnd);
+            } catch (_) {
+              // ignore selection errors
+            }
+          }
+        }
+        feed.scrollTop = prev.atBottom ? feed.scrollHeight : prev.scrollTop;
+      } else {
+        feed.scrollTop = feed.scrollHeight;
+      }
     }
   }
 
@@ -780,14 +816,17 @@
         const userLabel = c.domain ? `${c.domain}\\${c.username}` : c.username;
         row.appendChild(createEl('span', '', userLabel));
         row.appendChild(createEl('span', '', c.service || c.notes || '—'));
-        const isShown = revealedCreds.has(c.id);
-        row.appendChild(createEl('span', '', isShown ? (c.secretRaw || '—') : (c.secretPreview || '••••')));
+        const isShown = revealedSecrets.has(c.id);
+        row.appendChild(createEl('span', '', isShown ? (revealedSecrets.get(c.id) || '—') : (c.secretPreview || '••••')));
         const toggleBtn = createEl('button', 'btn-compact', isShown ? 'Hide' : 'Reveal');
         toggleBtn.setAttribute('type', 'button');
         toggleBtn.addEventListener('click', () => {
-          if (revealedCreds.has(c.id)) revealedCreds.delete(c.id);
-          else revealedCreds.add(c.id);
-          renderTargetMap();
+          if (revealedSecrets.has(c.id)) {
+            revealedSecrets.delete(c.id);
+            renderTargetMap();
+          } else {
+            vscode.postMessage({ type: 'revealCred', credId: c.id });
+          }
         });
         row.appendChild(toggleBtn);
         els.tmapCredsList.appendChild(row);
@@ -927,6 +966,7 @@
 
   // Event bindings
   els.projectSelect.addEventListener('change', () => {
+    revealedSecrets.clear();
     vscode.postMessage({ type: 'selectProject', projectId: els.projectSelect.value });
   });
 
@@ -1054,6 +1094,12 @@
             }
           });
           renderSessionGrid();
+        }
+        break;
+      case 'credRevealed':
+        if (msg.credId) {
+          revealedSecrets.set(String(msg.credId), String(msg.secret || ''));
+          renderTargetMap();
         }
         break;
       case 'openApiKeyModal':

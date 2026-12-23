@@ -378,31 +378,3 @@ func TaxonomyRules() []Rule {
 	}
 	return rules
 }
-
-// TaxonomyTools returns a map of every tool name covered by the host-interacting
-// taxonomy (plus dedicated builtin offensive tools) to its class ID.
-func TaxonomyTools() map[string]string {
-	out := make(map[string]string, 320)
-	for _, cls := range hostInteractingTaxonomy {
-		for _, t := range cls.Tools {
-			out[strings.ToLower(strings.TrimSpace(t))] = cls.ID
-		}
-	}
-	for _, r := range builtinRules() {
-		t := strings.ToLower(strings.TrimSpace(r.Tool))
-		if t != "" {
-			if _, exists := out[t]; !exists {
-				out[t] = "builtin"
-			}
-		}
-		for _, a := range r.Aliases {
-			la := strings.ToLower(strings.TrimSpace(a))
-			if la != "" {
-				if _, exists := out[la]; !exists {
-					out[la] = "builtin"
-				}
-			}
-		}
-	}
-	return out
-}

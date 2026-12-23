@@ -250,19 +250,27 @@ func (a *App) cmdStart(ctx context.Context, st Styler, args []string) error {
 	}
 
 	resolvedImage := image
+	if resolvedImage == "" && profileRef != "" {
+		prof, pErr := profile.Find(cfg.Paths.Profiles, profileRef)
+		if pErr != nil {
+			return fmt.Errorf("load profile %q: %w", profileRef, pErr)
+		}
+		if prof.Image != "" {
+			resolvedImage = prof.Image
+		}
+	}
 	if resolvedImage == "" {
 		resolvedImage = cfg.DefaultImage
 	}
 	resolvedImage = container.ResolveImageAlias(resolvedImage, cfg.DefaultImage)
 
-	if ephemeral {
+	autoEphemeralName := ephemeral && name == ""
+	if autoEphemeralName {
 		// Ephemeral boxes do not prompt for a name: always <base>-temp (auto-suffixed only on collision).
-		if name == "" {
-			name = container.EphemeralName(resolvedImage, func(cand string) bool {
-				info, iErr := mgr.Runtime.Inspect(ctx, container.ContainerName(cand))
-				return iErr == nil && info != nil
-			})
-		}
+		name = container.EphemeralName(resolvedImage, func(cand string) bool {
+			info, iErr := mgr.Runtime.Inspect(ctx, container.ContainerName(cand))
+			return iErr == nil && info != nil
+		})
 	} else if needsNamePrompt {
 		// Ensure image is present first (auto-pull if missing), then prompt for container name on TTY.
 		pulledImg, err := mgr.EnsureImage(ctx, resolvedImage, func(img string) {
@@ -323,7 +331,15 @@ func (a *App) cmdStart(ctx context.Context, st Styler, args []string) error {
 		opts.LogCompress = &v
 	}
 
-	meta, err := mgr.Start(ctx, opts)
+	var meta *container.EngagementMeta
+	for attempt := 0; attempt < 5; attempt++ {
+		meta, err = mgr.Start(ctx, opts)
+		if err == nil || !autoEphemeralName || !isContainerNameConflict(err) {
+			break
+		}
+		// Another ephemeral launch claimed the name between check and create; retry with a random suffix.
+		opts.Name = container.RandomEphemeralName(resolvedImage)
+	}
 	if err != nil {
 		return err
 	}
@@ -469,7 +485,7 @@ func (a *App) cmdList(ctx context.Context, st Styler, args []string) error {
 		return nil
 	}
 
-	th, _, _ := detectRenderContext(a.Stdout)
+	th, _, _ := tui.DetectRenderContext(a.Stdout)
 	rows := make([][]string, 0, len(list))
 	for _, c := range list {
 		engName := c.Labels[container.LabelName]
@@ -506,7 +522,7 @@ func (a *App) cmdList(ctx context.Context, st Styler, args []string) error {
 			th.Muted(c.Status),
 		})
 	}
-	renderTable(a.Stdout, []tui.Column{
+	tui.RenderTable(a.Stdout, []tui.Column{
 		{Header: "NAME", Priority: tui.P0, MinWidth: 8},
 		{Header: "STATE", Priority: tui.P0, MinWidth: 7},
 		{Header: "IMAGE", Priority: tui.P1, MinWidth: 12},
@@ -544,7 +560,7 @@ func (a *App) cmdInfo(ctx context.Context, st Styler, args []string) error {
 		return err
 	}
 
-	th, width, _ := detectRenderContext(a.Stdout)
+	th, width, _ := tui.DetectRenderContext(a.Stdout)
 	engName := info.Labels[container.LabelName]
 	if engName == "" {
 		engName = container.EngagementName(info.Name)
@@ -632,7 +648,7 @@ func (a *App) cmdImage(ctx context.Context, st Styler, args []string) error {
 			fmt.Fprintln(a.Stdout, st.Dim("No matching images found."))
 			return nil
 		}
-		th, _, _ := detectRenderContext(a.Stdout)
+		th, _, _ := tui.DetectRenderContext(a.Stdout)
 		rows := make([][]string, 0, len(imgs))
 		for _, img := range imgs {
 			rows = append(rows, []string{
@@ -643,7 +659,7 @@ func (a *App) cmdImage(ctx context.Context, st Styler, args []string) error {
 				th.Muted(img.Created),
 			})
 		}
-		renderTable(a.Stdout, []tui.Column{
+		tui.RenderTable(a.Stdout, []tui.Column{
 			{Header: "REPOSITORY", Priority: tui.P0, MinWidth: 12},
 			{Header: "TAG", Priority: tui.P0, MinWidth: 6},
 			{Header: "IMAGE ID", Priority: tui.P1, MinWidth: 10},
@@ -743,7 +759,7 @@ func (a *App) cmdProfile(st Styler, args []string) error {
 			fmt.Fprintln(a.Stdout, st.Dim("No profiles found. Create one with `aits profile init <name>`."))
 			return nil
 		}
-		th, _, _ := detectRenderContext(a.Stdout)
+		th, _, _ := tui.DetectRenderContext(a.Stdout)
 		rows := make([][]string, 0, len(list))
 		for _, p := range list {
 			netStr := p.Network
@@ -757,7 +773,7 @@ func (a *App) cmdProfile(st Styler, args []string) error {
 				th.Muted(p.Description),
 			})
 		}
-		renderTable(a.Stdout, []tui.Column{
+		tui.RenderTable(a.Stdout, []tui.Column{
 			{Header: "PROFILE", Priority: tui.P0, MinWidth: 10},
 			{Header: "IMAGE", Priority: tui.P1, MinWidth: 12},
 			{Header: "NETWORK", Priority: tui.P2, MinWidth: 7},
@@ -817,7 +833,7 @@ func (a *App) showProfile(st Styler, ref string) error {
 	if err != nil {
 		return err
 	}
-	th, width, _ := detectRenderContext(a.Stdout)
+	th, width, _ := tui.DetectRenderContext(a.Stdout)
 	fmt.Fprintf(a.Stdout, "%s %s\n", th.Accent("Profile:"), th.Primary(p.Source+"/"+p.Name))
 	fmt.Fprintln(a.Stdout, tui.Rule(width, th))
 
@@ -994,6 +1010,18 @@ func (s *stringSliceFlag) Set(v string) error {
 
 func isHelpArg(s string) bool {
 	return s == "-h" || s == "--help" || s == "help"
+}
+
+func isContainerNameConflict(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "already in use") ||
+		strings.Contains(msg, "already exists") ||
+		strings.Contains(msg, "name is in use") ||
+		strings.Contains(msg, "conflict") ||
+		strings.Contains(msg, "cannot use --rm on existing container")
 }
 
 // reorderFlags moves flags before positional arguments so operators can write

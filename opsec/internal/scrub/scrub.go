@@ -1,6 +1,7 @@
 package scrub
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"unicode/utf8"
 
 	"github.com/aits/opsec/internal/roe"
@@ -83,8 +85,10 @@ type Scrubber struct {
 	customRegexes   []*regexp.Regexp
 	dynRegexCache   map[string]*regexp.Regexp
 	redactionSeq    int
-	secretCache     map[string]string // in-memory per-run dedup only, never written to disk
+	secretCache     map[[32]byte]string // in-memory per-run dedup only (hashed, capped), never written to disk
 }
+
+const maxSecretCacheEntries = 4096
 
 // New initializes a Scrubber, loading any existing pseudonym map and optional aits-hist context.
 func New(opts Options) (*Scrubber, error) {
@@ -107,7 +111,7 @@ func New(opts Options) (*Scrubber, error) {
 			Reverse:  make(map[string]string),
 		},
 		dynRegexCache: make(map[string]*regexp.Regexp),
-		secretCache:   make(map[string]string),
+		secretCache:   make(map[[32]byte]string),
 	}
 
 	if opts.RoE != nil {
@@ -231,7 +235,7 @@ var secretRules = []secretRule{
 	{name: "labeled_nt_hash", kind: "secret", re: regexp.MustCompile(`(?i)(?:ntlm|nt_hash|nthash|lmhash|hash|\bnt|\blm)\s*[:=]\s*([a-fA-F0-9]{32})\b`), groupIdx: 1},
 	{name: "kerberos_roast_hash", kind: "secret", re: regexp.MustCompile(`\$krb5(?:tgs|asrep)\$\d+\$[^\s'"]+`)},
 	{name: "db_connection_uri", kind: "secret", re: regexp.MustCompile(`(?i)\b(?:postgres|postgresql|mysql|mongodb|mongodb\+srv|redis|amqp|mssql)://[^\s'"<>]+`)},
-	{name: "url_inline_cred", kind: "secret", re: regexp.MustCompile(`(?i)\b(?:https?|ftp|sftp|ldaps?|smb|ssh|rdp|winrm)://[^\s:/@'"]+:([^\s/@'"]+)@[^\s'"<>]+`), groupIdx: 1},
+	{name: "url_inline_cred", kind: "secret", re: regexp.MustCompile(`(?i)\b(?:https?|ftp|sftp|ldaps?|smb|ssh|rdp|winrm)://[^\s:/@'"]+:([^\s/'"<>]+)@[^\s/@'"<>]+`), groupIdx: 1},
 	{name: "cli_basic_auth_flag", kind: "secret", re: regexp.MustCompile(`(?:^|\s)(?:-u|--user|--proxy-user)(?:\s+|=)['"]?[^\s:'"]+:([^\s'"]+)['"]?`), groupIdx: 1},
 	{name: "cli_percent_auth_flag", kind: "secret", re: regexp.MustCompile(`(?:^|\s)(?:-U|--user)(?:\s+|=)['"]?[^\s%'"]+%([^\s'"]+)['"]?`), groupIdx: 1},
 	{name: "bearer_token", kind: "secret", re: regexp.MustCompile(`(?i)\b(?:Bearer|Basic)\s+([A-Za-z0-9\-._~+/=]{12,})`), groupIdx: 1},
@@ -354,12 +358,17 @@ func (s *Scrubber) Scrub(text string) Result {
 	pseudonyms := 0
 
 	nextSecretPlaceholder := func(secret string) string {
-		if existing, ok := s.secretCache[secret]; ok {
+		sum := sha256.Sum256([]byte(secret))
+		if existing, ok := s.secretCache[sum]; ok {
 			return existing
 		}
 		s.redactionSeq++
 		ph := fmt.Sprintf("[REDACTED_SECRET_%02d]", s.redactionSeq)
-		s.secretCache[secret] = ph
+		if len(s.secretCache) >= maxSecretCacheEntries {
+			// shortcut: clear on cap hit instead of LRU; upgrade if steady-state reuse across >4096 secrets matters
+			clear(s.secretCache)
+		}
+		s.secretCache[sum] = ph
 		return ph
 	}
 
@@ -666,7 +675,7 @@ func (s *Scrubber) Scrub(text string) Result {
 			if strings.TrimSpace(host) == "" {
 				continue
 			}
-			re := s.compiledDynRegex(`(?i)\b` + regexp.QuoteMeta(host) + `\b`)
+			re := s.compiledDynRegex(wordBoundPattern(host, true))
 			out = re.ReplaceAllStringFunc(out, func(m string) string {
 				alias := s.aliasUnlocked("HOST", strings.ToLower(host), m)
 				mapDirty = true
@@ -742,7 +751,7 @@ func (s *Scrubber) Scrub(text string) Result {
 			if strings.TrimSpace(user) == "" {
 				continue
 			}
-			re := s.compiledDynRegex(`\b` + regexp.QuoteMeta(user) + `\b`)
+			re := s.compiledDynRegex(wordBoundPattern(user, false))
 			out = re.ReplaceAllStringFunc(out, func(m string) string {
 				alias := s.aliasUnlocked("USER", strings.ToLower(user), user)
 				mapDirty = true
@@ -766,7 +775,12 @@ func (s *Scrubber) Scrub(text string) Result {
 	}
 
 	if mapDirty && s.mapPath != "" {
-		_ = s.saveMapUnlocked()
+		if err := s.saveMapUnlocked(); err != nil {
+			return Result{
+				Blocked: true,
+				Reason:  fmt.Sprintf("fail-closed: persist pseudonym map: %v", err),
+			}
+		}
 	}
 
 	return Result{
@@ -798,8 +812,8 @@ func (s *Scrubber) Rehydrate(text string) string {
 	out := text
 	for _, alias := range aliases {
 		realVal := s.data.Reverse[alias]
-		re := regexp.MustCompile(`\b` + regexp.QuoteMeta(alias) + `\b`)
-		out = re.ReplaceAllString(out, realVal)
+		re := s.compiledDynRegex(`\b` + regexp.QuoteMeta(alias) + `\b`)
+		out = re.ReplaceAllLiteralString(out, realVal)
 	}
 	return out
 }
@@ -859,6 +873,26 @@ func (s *Scrubber) saveMapUnlocked() error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create map dir: %w", err)
 	}
+
+	lockPath := s.mapPath + ".lock"
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return fmt.Errorf("open map lock: %w", err)
+	}
+	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
+		_ = lockFile.Close()
+		return fmt.Errorf("lock pseudonym map: %w", err)
+	}
+	defer func() {
+		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
+		_ = lockFile.Close()
+	}()
+
+	// Reload and merge any concurrent mappings written by another process before atomic rename.
+	if err := s.mergeDiskMapLocked(); err != nil {
+		return err
+	}
+
 	payload, err := json.MarshalIndent(s.data, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal pseudonym map: %w", err)
@@ -894,6 +928,44 @@ func (s *Scrubber) saveMapUnlocked() error {
 		return err
 	}
 	return os.Chmod(s.mapPath, 0o600)
+}
+
+func (s *Scrubber) mergeDiskMapLocked() error {
+	raw, err := os.ReadFile(s.mapPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("reload pseudonym map %s: %w", s.mapPath, err)
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	var disk mapData
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		return fmt.Errorf("parse pseudonym map %s: %w", s.mapPath, err)
+	}
+	for cat, cnt := range disk.Counters {
+		if cnt > s.data.Counters[cat] {
+			s.data.Counters[cat] = cnt
+		}
+	}
+	for fwdKey, alias := range disk.Forward {
+		if _, exists := s.data.Forward[fwdKey]; !exists {
+			if _, aliasUsed := s.data.Reverse[alias]; !aliasUsed {
+				s.data.Forward[fwdKey] = alias
+				if rv, ok := disk.Reverse[alias]; ok {
+					s.data.Reverse[alias] = rv
+				}
+			}
+		}
+	}
+	for alias, rv := range disk.Reverse {
+		if _, exists := s.data.Reverse[alias]; !exists {
+			s.data.Reverse[alias] = rv
+		}
+	}
+	return nil
 }
 
 // ShannonEntropy computes the Shannon entropy in bits per byte of s.
@@ -1261,6 +1333,21 @@ func replaceSubmatch(src string, re *regexp.Regexp, groupIdx int, repl func(stri
 		last = end
 	}
 	b.WriteString(src[last:])
+	return b.String()
+}
+
+func wordBoundPattern(literal string, caseInsensitive bool) string {
+	var b strings.Builder
+	if caseInsensitive {
+		b.WriteString("(?i)")
+	}
+	if len(literal) > 0 && isASCIIWordByte(literal[0]) {
+		b.WriteString(`\b`)
+	}
+	b.WriteString(regexp.QuoteMeta(literal))
+	if len(literal) > 0 && isASCIIWordByte(literal[len(literal)-1]) {
+		b.WriteString(`\b`)
+	}
 	return b.String()
 }
 

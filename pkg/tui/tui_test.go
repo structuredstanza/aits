@@ -164,6 +164,19 @@ func TestTableResponsiveWidths(t *testing.T) {
 			t.Fatalf("plain table emitted decoration/ANSI: %q", line)
 		}
 	}
+
+	// DetectRenderContext & RenderTable on non-TTY writer respect $COLUMNS and stay plain.
+	t.Setenv("COLUMNS", "60")
+	var buf bytes.Buffer
+	th, cols, isTTY := DetectRenderContext(&buf)
+	if isTTY || th.Color() || cols != 60 {
+		t.Fatalf("DetectRenderContext(bytes.Buffer) = (color=%v, cols=%d, isTTY=%v), want (false, 60, false)", th.Color(), cols, isTTY)
+	}
+	RenderTable(&buf, tbl.Columns, tbl.Rows)
+	out := buf.String()
+	if strings.Contains(out, "COUNT") || !strings.Contains(out, "ad-corp") || strings.Contains(out, "\x1b[") {
+		t.Fatalf("RenderTable unexpected output at 60 cols:\n%s", out)
+	}
 }
 
 func TestNoiseMeterAndKVLine(t *testing.T) {

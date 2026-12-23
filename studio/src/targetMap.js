@@ -7,6 +7,7 @@ const path = require('node:path');
 
 const IPV4_RE = /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g;
 const PORT_LIST_RE = /(?:-p|--ports?)\s+([0-9,]+)\b/i;
+const NDJSON_TAIL_BYTES = 256 * 1024;
 
 /**
  * Computes a /24 subnet label for an IPv4 address (or 'DOMAIN / EXTERNAL' for non-IPv4 targets).
@@ -34,15 +35,33 @@ function readJsonSafe(filePath) {
 }
 
 /**
- * Safely reads an NDJSON file (one JSON object per line), skipping invalid lines.
+ * Safely reads the tail of an NDJSON file (up to 256 KiB), skipping partial first and invalid lines.
  * @param {string} filePath
  * @param {number} [maxLines]
  * @returns {any[]}
  */
 function readNdjsonSafe(filePath, maxLines = 400) {
+  let fd = null;
   try {
     if (!fs.existsSync(filePath)) return [];
-    const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/).filter((l) => l.trim());
+    fd = fs.openSync(filePath, 'r');
+    const stat = fs.fstatSync(fd);
+    if (!stat.isFile() || stat.size === 0) return [];
+    const bytesToRead = Math.min(stat.size, NDJSON_TAIL_BYTES);
+    const offset = stat.size - bytesToRead;
+    const buf = Buffer.allocUnsafe(bytesToRead);
+    let totalRead = 0;
+    while (totalRead < bytesToRead) {
+      const n = fs.readSync(fd, buf, totalRead, bytesToRead - totalRead, offset + totalRead);
+      if (n <= 0) break;
+      totalRead += n;
+    }
+    let text = buf.subarray(0, totalRead).toString('utf8');
+    if (offset > 0) {
+      const firstNl = text.indexOf('\n');
+      text = firstNl === -1 ? '' : text.slice(firstNl + 1);
+    }
+    const lines = text.split(/\r?\n/).filter((l) => l.trim());
     const slice = lines.slice(-maxLines);
     const out = [];
     for (const line of slice) {
@@ -56,6 +75,14 @@ function readNdjsonSafe(filePath, maxLines = 400) {
     return out;
   } catch (_) {
     return [];
+  } finally {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch (_) {
+        // ignore close error
+      }
+    }
   }
 }
 
@@ -178,29 +205,39 @@ function buildTargetEnvironment(opts = {}) {
     }
   }
 
+  /** @type {any[]} */
+  const hostList = [];
   /** @type {Map<string, any>} */
-  const hostMap = new Map();
+  const hostByKey = new Map();
   /** @type {any[]} */
   const creds = [];
-  /** @type {Set<string>} */
-  const seenCredKeys = new Set();
 
   /**
-   * Ensures a host entry exists and returns it.
+   * Ensures a host entry exists, matching by IP or hostname before creating a new entry.
    * @param {string} key
    * @param {Record<string, any>} [defaults]
    */
   function ensureHost(key, defaults = {}) {
     const cleanKey = String(key || '').trim().toLowerCase();
-    if (!cleanKey) return null;
-    let host = hostMap.get(cleanKey);
+    const isIp = /^(?:\d{1,3}\.){3}\d{1,3}$/.test(cleanKey);
+    const ipVal = isIp ? cleanKey : String(defaults.ip || '').trim();
+    const hostnameVal = isIp ? String(defaults.hostname || '').trim() : String(defaults.hostname || key || '').trim();
+    const ipKey = ipVal.toLowerCase();
+    const hostKey = hostnameVal.toLowerCase();
+    if (!cleanKey && !ipKey && !hostKey) return null;
+
+    let host = (cleanKey && hostByKey.get(cleanKey))
+      || (ipKey && hostByKey.get(ipKey))
+      || (hostKey && hostByKey.get(hostKey))
+      || null;
+
     if (!host) {
-      const isIp = /^(?:\d{1,3}\.){3}\d{1,3}$/.test(cleanKey);
+      const primaryKey = ipKey || hostKey || cleanKey;
       host = {
-        id: defaults.id || `host_${cleanKey.replace(/[^a-z0-9]+/g, '_')}`,
-        ip: isIp ? cleanKey : String(defaults.ip || '').trim(),
-        hostname: isIp ? String(defaults.hostname || '').trim() : (defaults.hostname || key),
-        subnet: inferSubnet(isIp ? cleanKey : defaults.ip || ''),
+        id: defaults.id || `host_${primaryKey.replace(/[^a-z0-9]+/g, '_')}`,
+        ip: ipVal,
+        hostname: hostnameVal,
+        subnet: inferSubnet(ipVal),
         role: String(defaults.role || '').trim(),
         os: String(defaults.os || '').trim(),
         domain: String(defaults.domain || '').trim(),
@@ -217,11 +254,11 @@ function buildTargetEnvironment(opts = {}) {
         credsCount: 0,
         status: String(defaults.status || 'discovered')
       };
-      hostMap.set(cleanKey, host);
+      hostList.push(host);
     } else {
-      if (defaults.hostname && !host.hostname) host.hostname = String(defaults.hostname).trim();
-      if (defaults.ip && !host.ip) {
-        host.ip = String(defaults.ip).trim();
+      if (hostnameVal && !host.hostname) host.hostname = hostnameVal;
+      if (ipVal && !host.ip) {
+        host.ip = ipVal;
         host.subnet = inferSubnet(host.ip);
       }
       if (defaults.role && !host.role) host.role = String(defaults.role).trim();
@@ -230,6 +267,9 @@ function buildTargetEnvironment(opts = {}) {
       if (defaults.notes && !host.notes) host.notes = String(defaults.notes).trim();
       if (defaults.status && defaults.status !== 'discovered') host.status = String(defaults.status);
     }
+    if (cleanKey) hostByKey.set(cleanKey, host);
+    if (host.ip) hostByKey.set(host.ip.toLowerCase(), host);
+    if (host.hostname) hostByKey.set(host.hostname.toLowerCase(), host);
     if (defaults.source) host.sources.add(defaults.source);
     if (Array.isArray(defaults.ports)) {
       for (const p of defaults.ports) {
@@ -239,7 +279,7 @@ function buildTargetEnvironment(opts = {}) {
     return host;
   }
 
-  // 2. Load `.aits-history.json` hosts & creds
+  // 2. Load `.aits-history.json` hosts & creds (masked only — never include plaintext secrets)
   for (const hp of historyPaths) {
     const data = readJsonSafe(hp);
     if (!data || typeof data !== 'object') continue;
@@ -257,28 +297,9 @@ function buildTargetEnvironment(opts = {}) {
       });
       if (host && h.created_at) host.lastSeen = h.created_at;
     }
-    const cList = Array.isArray(data.creds) ? data.creds : [];
-    for (const c of cList) {
-      if (!c || !c.username) continue;
-      const dedupeKey = `${c.domain || ''}|${c.username}|${c.service || ''}|${Boolean(c.password)}|${Boolean(c.nt_hash)}`;
-      if (seenCredKeys.has(dedupeKey)) continue;
-      seenCredKeys.add(dedupeKey);
-      creds.push({
-        id: c.id || `cred_${creds.length + 1}`,
-        username: String(c.username || ''),
-        domain: String(c.domain || ''),
-        service: String(c.service || ''),
-        notes: String(c.notes || ''),
-        hasPassword: Boolean(c.password),
-        hasNtHash: Boolean(c.nt_hash),
-        secretPreview: c.password
-          ? maskSecret(String(c.password))
-          : (c.nt_hash ? `NT:${maskSecret(String(c.nt_hash))}` : ''),
-        secretRaw: c.password ? String(c.password) : (c.nt_hash ? String(c.nt_hash) : ''),
-        source: 'aits-hist',
-        createdAt: c.created_at || ''
-      });
-    }
+  }
+  for (const { record } of collectHistoryCreds(historyPaths)) {
+    creds.push(record);
   }
 
   // 3. Load manually added project targets
@@ -310,18 +331,41 @@ function buildTargetEnvironment(opts = {}) {
 
   for (const node of killChain) {
     if (!node) continue;
-    const combined = `${node.target || ''} ${node.title || ''} ${node.detail || ''}`;
-    const ips = combined.match(IPV4_RE) || [];
-    let targetKey = ips[0] || String(node.target || '').trim();
-    if (!targetKey && node.title) {
-      const hostMatch = /\b([A-Za-z][A-Za-z0-9_-]{1,20}(?:\.[A-Za-z0-9_-]+)*)\b/.exec(node.title);
-      if (hostMatch) targetKey = hostMatch[1];
+    let targetKey = '';
+    let ip = '';
+    let hostname = '';
+    const rawTarget = String(node.target || '').trim();
+    if (rawTarget) {
+      const targetIps = rawTarget.match(IPV4_RE) || [];
+      if (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(rawTarget)) {
+        targetKey = rawTarget;
+        ip = rawTarget;
+      } else if (targetIps[0]) {
+        targetKey = targetIps[0];
+        ip = targetIps[0];
+      } else {
+        targetKey = rawTarget;
+        hostname = rawTarget;
+      }
+    } else {
+      const fallbackText = `${node.title || ''} ${node.detail || ''}`;
+      const ips = fallbackText.match(IPV4_RE) || [];
+      if (ips[0]) {
+        targetKey = ips[0];
+        ip = ips[0];
+      } else if (node.title) {
+        const hostMatch = /\b([A-Za-z][A-Za-z0-9_-]{1,20}(?:\.[A-Za-z0-9_-]+)*)\b/.exec(node.title);
+        if (hostMatch) {
+          targetKey = hostMatch[1];
+          hostname = hostMatch[1];
+        }
+      }
     }
     if (!targetKey) continue;
 
     const host = ensureHost(targetKey, {
-      hostname: ips[0] ? '' : targetKey,
-      ip: ips[0] || '',
+      hostname,
+      ip,
       notes: node.detail || '',
       source: 'kill-chain'
     });
@@ -408,7 +452,7 @@ function buildTargetEnvironment(opts = {}) {
 
   // Link credentials to hosts by domain/notes/service match
   for (const cred of creds) {
-    for (const host of hostMap.values()) {
+    for (const host of hostList) {
       const domMatch = cred.domain && host.domain && cred.domain.toLowerCase() === host.domain.toLowerCase();
       const noteMatch = cred.notes && ((host.ip && cred.notes.includes(host.ip)) || (host.hostname && cred.notes.toLowerCase().includes(host.hostname.toLowerCase())));
       if (domMatch || noteMatch) {
@@ -423,7 +467,7 @@ function buildTargetEnvironment(opts = {}) {
   /** @type {Map<string, any[]>} */
   const subnetGroups = new Map();
 
-  for (const h of hostMap.values()) {
+  for (const h of hostList) {
     const derived = h.status && h.status !== 'discovered'
       ? h.status
       : deriveHostStatus(h.stages, h.credsCount, h.lastVerdict);
@@ -525,9 +569,73 @@ function maskSecret(s) {
   return `${s.slice(0, 2)}${'•'.repeat(Math.min(10, s.length - 2))}`;
 }
 
+/**
+ * Collects deduplicated credential records (masked) alongside their raw secrets from history files.
+ * Raw secrets are never returned by `buildTargetEnvironment`; use `revealCredentialSecret` on demand.
+ * @param {string[]} historyPaths
+ * @returns {Array<{ record: any, secret: string }>}
+ */
+function collectHistoryCreds(historyPaths) {
+  /** @type {Array<{ record: any, secret: string }>} */
+  const entries = [];
+  /** @type {Set<string>} */
+  const seenCredKeys = new Set();
+  for (const hp of historyPaths) {
+    const data = readJsonSafe(hp);
+    if (!data || typeof data !== 'object') continue;
+    const cList = Array.isArray(data.creds) ? data.creds : [];
+    for (const c of cList) {
+      if (!c || !c.username) continue;
+      const dedupeKey = `${c.domain || ''}|${c.username}|${c.service || ''}|${Boolean(c.password)}|${Boolean(c.nt_hash)}`;
+      if (seenCredKeys.has(dedupeKey)) continue;
+      seenCredKeys.add(dedupeKey);
+      const secret = c.password ? String(c.password) : (c.nt_hash ? String(c.nt_hash) : '');
+      entries.push({
+        secret,
+        record: {
+          id: c.id || `cred_${entries.length + 1}`,
+          username: String(c.username || ''),
+          domain: String(c.domain || ''),
+          service: String(c.service || ''),
+          notes: String(c.notes || ''),
+          hasPassword: Boolean(c.password),
+          hasNtHash: Boolean(c.nt_hash),
+          secretPreview: c.password
+            ? maskSecret(String(c.password))
+            : (c.nt_hash ? `NT:${maskSecret(String(c.nt_hash))}` : ''),
+          source: 'aits-hist',
+          createdAt: c.created_at || ''
+        }
+      });
+    }
+  }
+  return entries;
+}
+
+/**
+ * Looks up a single credential's plaintext secret on demand from `.aits-history.json`.
+ * @param {string} credId
+ * @param {{ workspaceDir?: string, aitsHome?: string, historyPaths?: string[] }} [opts]
+ * @returns {string}
+ */
+function revealCredentialSecret(credId, opts = {}) {
+  const id = String(credId || '').trim();
+  if (!id) return '';
+  const aitsHome = opts.aitsHome || path.join(os.homedir(), '.aits');
+  const historyPaths = Array.isArray(opts.historyPaths)
+    ? opts.historyPaths
+    : discoverHistoryPaths(opts.workspaceDir, aitsHome);
+  for (const entry of collectHistoryCreds(historyPaths)) {
+    if (entry.record.id === id) {
+      return entry.secret;
+    }
+  }
+  return '';
+}
+
 module.exports = {
   buildTargetEnvironment,
-  discoverHistoryPaths,
-  discoverTraceLogPaths,
+  revealCredentialSecret,
+  readNdjsonSafe,
   inferSubnet
 };

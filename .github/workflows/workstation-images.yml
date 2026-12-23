@@ -92,6 +92,18 @@ jobs:
           CONTAINER_RUNTIME: podman
         run: bash workstation/images/scripts/smoke-test.sh aits/base:smoke base
 
+      - name: Export local base image artifact for dry-run builds
+        if: github.event.inputs.push_images == 'false'
+        run: podman save -o /tmp/aits-base-smoke.tar aits/base:smoke
+
+      - name: Upload local base image artifact
+        if: github.event.inputs.push_images == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: aits-base-smoke
+          path: /tmp/aits-base-smoke.tar
+          retention-days: 1
+
       - name: Build and push multi-arch base OCI manifest via Podman
         if: github.event.inputs.push_images != 'false'
         run: |
@@ -133,11 +145,26 @@ jobs:
         run: |
           echo "${GHCR_TOKEN}" | podman login "${REGISTRY}" -u "${{ github.actor }}" --password-stdin
 
+      - name: Download local base image artifact (dry-run)
+        if: github.event.inputs.push_images == 'false'
+        uses: actions/download-artifact@v4
+        with:
+          name: aits-base-smoke
+          path: /tmp
+
+      - name: Load local base image (dry-run)
+        if: github.event.inputs.push_images == 'false'
+        run: podman load -i /tmp/aits-base-smoke.tar
+
       - name: Build local amd64 ${{ matrix.profile }} image for smoke testing
         run: |
+          BASE_REF="${{ needs.build-base.outputs.image_prefix }}-base:${{ needs.build-base.outputs.tag }}"
+          if [[ "${{ github.event.inputs.push_images }}" == "false" ]]; then
+            BASE_REF="localhost/aits/base:smoke"
+          fi
           podman build \
             --platform linux/amd64 \
-            --build-arg "BASE_IMAGE=${{ needs.build-base.outputs.image_prefix }}-base:${{ needs.build-base.outputs.tag }}" \
+            --build-arg "BASE_IMAGE=${BASE_REF}" \
             -t "aits/${{ matrix.profile }}:smoke" \
             -f "workstation/images/${{ matrix.profile }}/Dockerfile" \
             "workstation/images/${{ matrix.profile }}"
@@ -184,11 +211,26 @@ jobs:
         run: |
           echo "${GHCR_TOKEN}" | podman login "${REGISTRY}" -u "${{ github.actor }}" --password-stdin
 
+      - name: Download local base image artifact (dry-run)
+        if: github.event.inputs.push_images == 'false'
+        uses: actions/download-artifact@v4
+        with:
+          name: aits-base-smoke
+          path: /tmp
+
+      - name: Load local base image (dry-run)
+        if: github.event.inputs.push_images == 'false'
+        run: podman load -i /tmp/aits-base-smoke.tar
+
       - name: Build local amd64 full image for smoke testing
         run: |
+          BASE_REF="${{ needs.build-base.outputs.image_prefix }}-base:${{ needs.build-base.outputs.tag }}"
+          if [[ "${{ github.event.inputs.push_images }}" == "false" ]]; then
+            BASE_REF="localhost/aits/base:smoke"
+          fi
           podman build \
             --platform linux/amd64 \
-            --build-arg "BASE_IMAGE=${{ needs.build-base.outputs.image_prefix }}-base:${{ needs.build-base.outputs.tag }}" \
+            --build-arg "BASE_IMAGE=${BASE_REF}" \
             -t aits/full:smoke \
             -f workstation/images/full/Dockerfile \
             workstation/images/full

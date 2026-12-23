@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/aits/sentinel/internal/event"
@@ -278,6 +279,14 @@ func copyBoundedFile(src, dst string, maxBytes int64) error {
 
 func runBoundedCommand(ctx context.Context, command string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, "sh", "-c", command)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process != nil && cmd.Process.Pid > 0 {
+			return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		}
+		return nil
+	}
+	cmd.WaitDelay = 200 * time.Millisecond
 	var buf limitedBuffer
 	buf.limit = maxCmdOutputBytes
 	cmd.Stdout = &buf

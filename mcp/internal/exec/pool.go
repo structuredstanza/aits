@@ -9,7 +9,6 @@ import (
 // Pool limits concurrent command executions and enforces default/max timeouts.
 type Pool struct {
 	sem            chan struct{}
-	inUse          atomic.Int64
 	defaultTimeout time.Duration
 	maxTimeout     time.Duration
 }
@@ -40,11 +39,9 @@ func NewPool(maxConcurrency int, defaultTimeout, maxTimeout time.Duration) *Pool
 func (p *Pool) Acquire(ctx context.Context) (func(), error) {
 	select {
 	case p.sem <- struct{}{}:
-		p.inUse.Add(1)
 		var released atomic.Bool
 		return func() {
 			if released.CompareAndSwap(false, true) {
-				p.inUse.Add(-1)
 				<-p.sem
 			}
 		}, nil
@@ -62,9 +59,4 @@ func (p *Pool) ClampTimeout(requested time.Duration) time.Duration {
 		return p.maxTimeout
 	}
 	return requested
-}
-
-// Stats returns current in-use slots and total capacity.
-func (p *Pool) Stats() (inUse, capacity int) {
-	return int(p.inUse.Load()), cap(p.sem)
 }

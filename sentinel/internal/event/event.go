@@ -86,18 +86,14 @@ func ComputeHash(ev *Event) (string, error) {
 // envRefPattern matches $VAR and ${VAR...} references in shell commands.
 var envRefPattern = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?:[^}]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)`)
 
-// ShouldRedact reports whether an environment variable name matches any redaction pattern.
+// ShouldRedact reports whether an environment variable name matches any default or custom redaction pattern.
 func ShouldRedact(name string, patterns []string) bool {
-	if len(patterns) == 0 {
-		patterns = DefaultRedactPatterns
-	}
 	upper := strings.ToUpper(name)
-	for _, p := range patterns {
-		if p == "" {
-			continue
-		}
-		if strings.Contains(upper, strings.ToUpper(p)) {
-			return true
+	for _, list := range [][]string{DefaultRedactPatterns, patterns} {
+		for _, p := range list {
+			if p != "" && strings.Contains(upper, strings.ToUpper(p)) {
+				return true
+			}
 		}
 	}
 	return false

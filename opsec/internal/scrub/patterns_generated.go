@@ -16,7 +16,6 @@ type gitleaksRuleDef struct {
 	ID          string
 	Description string
 	Regex       *regexp.Regexp
-	PathRegex   *regexp.Regexp
 	Entropy     float64
 	SecretGroup int
 	Keywords    []string
@@ -579,7 +578,6 @@ var gitleaksRules = []gitleaksRuleDef{
 		ID:          "freemius-secret-key",
 		Description: "Detected a Freemius secret key, potentially exposing sensitive information.",
 		Regex:       regexp.MustCompile("(?i)[\"']secret_key[\"']\\s*=>\\s*[\"'](sk_[\\S]{29})[\"']"),
-		PathRegex:   regexp.MustCompile("(?i)\\.php$"),
 		SecretGroup: 1,
 		Keywords:    []string{"secret_key"},
 	},
@@ -801,7 +799,6 @@ var gitleaksRules = []gitleaksRuleDef{
 		ID:          "hashicorp-tf-password",
 		Description: "Identified a HashiCorp Terraform password field, risking unauthorized infrastructure configuration and security breaches.",
 		Regex:       regexp.MustCompile("(?i)[\\w.-]{0,50}?(?:administrator_login_password|password)(?:[ \\t\\w.-]{0,20})[\\s'\"]{0,3}(?:=|>|:{1,3}=|\\|\\||:|=>|\\?=|,)[\\x60'\"\\s=]{0,5}(\"[a-z0-9=_\\-]{8,20}\")(?:[\\x60'\"\\s;]|\\\\[nr]|$)"),
-		PathRegex:   regexp.MustCompile("(?i)\\.(?:tf|hcl)$"),
 		Entropy:     2,
 		SecretGroup: 1,
 		Keywords:    []string{"administrator_login_password", "password"},
@@ -908,7 +905,6 @@ var gitleaksRules = []gitleaksRuleDef{
 		ID:          "kubernetes-secret-yaml",
 		Description: "Possible Kubernetes Secret detected, posing a risk of leaking credentials/tokens from your deployments",
 		Regex:       regexp.MustCompile("(?i)(?:\\bkind:[ \\t]*[\"']?\\bsecret\\b[\"']?(?s:.){0,200}?\\bdata:(?s:.){0,100}?\\s+([\\w.-]+:(?:[ \\t]*(?:\\||>[-+]?)\\s+)?[ \\t]*(?:[\"']?[a-z0-9+/]{10,}={0,3}[\"']?|\\{\\{[ \\t\\w\"|$:=,.-]+}}|\"\"|''))|\\bdata:(?s:.){0,100}?\\s+([\\w.-]+:(?:[ \\t]*(?:\\||>[-+]?)\\s+)?[ \\t]*(?:[\"']?[a-z0-9+/]{10,}={0,3}[\"']?|\\{\\{[ \\t\\w\"|$:=,.-]+}}|\"\"|''))(?s:.){0,200}?\\bkind:[ \\t]*[\"']?\\bsecret\\b[\"']?)"),
-		PathRegex:   regexp.MustCompile("(?i)\\.ya?ml$"),
 		SecretGroup: 1,
 		Keywords:    []string{"secret"},
 	},
@@ -1118,7 +1114,6 @@ var gitleaksRules = []gitleaksRuleDef{
 		ID:          "nuget-config-password",
 		Description: "Identified a password within a Nuget config file, potentially compromising package management access.",
 		Regex:       regexp.MustCompile("(?i)<add key=\\\"(?:(?:ClearText)?Password)\\\"\\s*value=\\\"(.{8,})\\\"\\s*/>"),
-		PathRegex:   regexp.MustCompile("(?i)nuget\\.config$"),
 		Entropy:     1,
 		SecretGroup: 1,
 		Keywords:    []string{"<add key="},
@@ -1173,7 +1168,6 @@ var gitleaksRules = []gitleaksRuleDef{
 	{
 		ID:          "pkcs12-file",
 		Description: "Found a PKCS #12 file, which commonly contain bundled private keys.",
-		PathRegex:   regexp.MustCompile("(?i)(?:^|\\/)[^\\/]+\\.p(?:12|fx)$"),
 	},
 	{
 		ID:          "plaid-api-token",

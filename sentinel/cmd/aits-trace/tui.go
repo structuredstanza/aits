@@ -142,9 +142,19 @@ type tuiState struct {
 	events    []event.Event
 	verifyRes *event.VerifyResult
 	verifyErr error
+
+	hasStat     bool
+	lastSize    int64
+	lastModTime time.Time
 }
 
 func (s *tuiState) reload(reverify bool) {
+	if info, err := os.Stat(s.logFile); err == nil {
+		s.hasStat = true
+		s.lastSize = info.Size()
+		s.lastModTime = info.ModTime()
+	}
+
 	f := event.Filter{
 		Query:         s.filter,
 		Container:     s.container,
@@ -172,6 +182,18 @@ func (s *tuiState) reload(reverify bool) {
 	if reverify {
 		s.verifyRes, s.verifyErr = event.VerifyChain(s.logFile)
 	}
+}
+
+func (s *tuiState) reloadIfChanged() bool {
+	info, err := os.Stat(s.logFile)
+	if err != nil {
+		return false
+	}
+	if s.hasStat && info.Size() == s.lastSize && info.ModTime().Equal(s.lastModTime) {
+		return false
+	}
+	s.reload(false)
+	return true
 }
 
 func (s *tuiState) maxVisibleRows(termRows int) int {
@@ -474,8 +496,9 @@ func runTUI(args []string, stdout, stderr io.Writer) int {
 			cols, rows = tui.Size(outFile.Fd())
 			region.Render(state.renderLines(cols, rows, theme), cols)
 		case <-ticker.C:
-			state.reload(true)
-			region.Render(state.renderLines(cols, rows, theme), cols)
+			if state.reloadIfChanged() {
+				region.Render(state.renderLines(cols, rows, theme), cols)
+			}
 		case k, ok := <-keyCh:
 			if !ok {
 				return 0

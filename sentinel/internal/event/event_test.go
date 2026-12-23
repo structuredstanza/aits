@@ -70,13 +70,22 @@ func TestExtractReferencedEnvVarsAndRedaction(t *testing.T) {
 		t.Errorf("unredacted PASSWORD = %q, want SuperSecret123!", raw["PASSWORD"])
 	}
 
-	// Custom redaction pattern.
-	custom := ExtractReferencedEnvVarsWithLookup(`echo $TARGET_IP $DOMAIN`, true, []string{"TARGET"}, lookup)
+	// Custom redaction pattern adds to (never replaces) default patterns.
+	custom := ExtractReferencedEnvVarsWithLookup(`echo $TARGET_IP $DOMAIN $PASSWORD $JWT_TOKEN`, true, []string{"TARGET"}, lookup)
 	if custom["TARGET_IP"] != RedactedPlaceholder {
 		t.Errorf("custom redacted TARGET_IP = %q, want %q", custom["TARGET_IP"], RedactedPlaceholder)
 	}
 	if custom["DOMAIN"] != "corp.local" {
 		t.Errorf("DOMAIN = %q, want corp.local", custom["DOMAIN"])
+	}
+	if custom["PASSWORD"] != RedactedPlaceholder {
+		t.Errorf("PASSWORD must remain redacted with custom patterns, got %q", custom["PASSWORD"])
+	}
+	if custom["JWT_TOKEN"] != RedactedPlaceholder {
+		t.Errorf("JWT_TOKEN must remain redacted with custom patterns, got %q", custom["JWT_TOKEN"])
+	}
+	if !ShouldRedact("CORP_ID", []string{"CORP_ID"}) || !ShouldRedact("PASSWORD", []string{"CORP_ID"}) || !ShouldRedact("AUTH_TOKEN", []string{"CORP_ID"}) {
+		t.Errorf("ShouldRedact with custom CORP_ID must redact CORP_ID, PASSWORD, and AUTH_TOKEN")
 	}
 }
 
@@ -404,5 +413,40 @@ func TestOpsecCorrelationFieldsHashChainAndTamper(t *testing.T) {
 				t.Fatalf("expected VerifyChain to fail when tampering with %s", tc.name)
 			}
 		})
+	}
+}
+
+func TestVerifyChainAndQueryLargeLineOver4MiB(t *testing.T) {
+	tmp := t.TempDir()
+	logPath := filepath.Join(tmp, "large.json")
+
+	hugeCmd := "echo " + strings.Repeat("X", 4*1024*1024+1024)
+	ev := &Event{
+		TimestampStart:  FormatTimestamp(1700000000_000000000),
+		TimestampEnd:    FormatTimestamp(1700000000_050000000),
+		DurationMS:      50,
+		ContainerName:   "big-box",
+		RawCommand:      hugeCmd,
+		ResolvedCommand: hugeCmd,
+		ExitCode:        0,
+	}
+	if err := Append(logPath, ev, true); err != nil {
+		t.Fatalf("Append large event: %v", err)
+	}
+
+	vr, err := VerifyChain(logPath)
+	if err != nil {
+		t.Fatalf("VerifyChain on >4MiB line failed: %v", err)
+	}
+	if !vr.Valid || vr.TotalEvents != 1 || vr.HashChained != 1 {
+		t.Fatalf("unexpected VerifyChain result on >4MiB line: %+v", vr)
+	}
+
+	got, err := Query(logPath, Filter{Container: "big-box"})
+	if err != nil {
+		t.Fatalf("Query on >4MiB line failed: %v", err)
+	}
+	if len(got) != 1 || len(got[0].RawCommand) != len(hugeCmd) {
+		t.Fatalf("unexpected Query result on >4MiB line: len=%d", len(got))
 	}
 }

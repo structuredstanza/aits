@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -527,5 +528,61 @@ func TestCLIRecordOpsecCorrelationFlagsEnvAndTamper(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "FAIL  ") {
 		t.Errorf("expected FAIL output on tampered opsec_context_hash, got %q", out.String())
+	}
+}
+
+func TestBashHookPromptCommandTrailingSemicolonAndSpace(t *testing.T) {
+	hookPath, err := filepath.Abs(filepath.Join("..", "..", "hooks", "sentinel.bash"))
+	if err != nil {
+		t.Fatalf("resolve hook path: %v", err)
+	}
+	script := `PROMPT_COMMAND="history -a; "
+source "$1"
+bash -n -c "$PROMPT_COMMAND"
+printf '%s' "$PROMPT_COMMAND"`
+	cmd := exec.Command("bash", "-c", script, "_", hookPath)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("sentinel.bash failed with trailing '; ' in PROMPT_COMMAND: %v\noutput: %s", err, string(out))
+	}
+	got := string(out)
+	if strings.Contains(got, "; ;") || got != "_aits_sentinel_prompt_command; history -a; _aits_sentinel_prompt_done" {
+		t.Fatalf("unexpected PROMPT_COMMAND: %q", got)
+	}
+}
+
+func TestTUIReloadIfChangedSkipsUnchangedAndReverify(t *testing.T) {
+	tmp := t.TempDir()
+	logPath := filepath.Join(tmp, "logs.json")
+	var out, errBuf bytes.Buffer
+	_ = run([]string{"record", "--raw", "id", "--log-file", logPath, "--hash-chain"}, &out, &errBuf)
+
+	st := &tuiState{logFile: logPath}
+	st.reload(true)
+	if len(st.events) != 1 || st.verifyRes == nil || st.verifyRes.TotalEvents != 1 {
+		t.Fatalf("unexpected initial reload: events=%d verify=%+v", len(st.events), st.verifyRes)
+	}
+
+	// Unchanged file skips reload.
+	if st.reloadIfChanged() {
+		t.Fatal("expected reloadIfChanged=false when file unchanged")
+	}
+
+	// Appending a second event triggers reload without re-running VerifyChain.
+	_ = run([]string{"record", "--raw", "whoami", "--log-file", logPath, "--hash-chain"}, &out, &errBuf)
+	if !st.reloadIfChanged() {
+		t.Fatal("expected reloadIfChanged=true after new event appended")
+	}
+	if len(st.events) != 2 {
+		t.Fatalf("expected 2 events after reloadIfChanged, got %d", len(st.events))
+	}
+	if st.verifyRes.TotalEvents != 1 {
+		t.Fatalf("expected VerifyChain not to re-run on tick reload, got TotalEvents=%d", st.verifyRes.TotalEvents)
+	}
+
+	// Manual 'v' re-runs VerifyChain.
+	st.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'v'}, 10)
+	if st.verifyRes.TotalEvents != 2 || !st.verifyRes.Valid {
+		t.Fatalf("expected manual 'v' to re-verify 2 events, got %+v", st.verifyRes)
 	}
 }

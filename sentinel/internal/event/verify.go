@@ -2,10 +2,12 @@ package event
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
-	"strings"
 )
 
 // VerifyResult summarizes the integrity check of an NDJSON audit log.
@@ -31,21 +33,33 @@ func VerifyChain(logPath string) (*VerifyResult, error) {
 	var prevHash string
 	var seenChained bool
 
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	reader := bufio.NewReaderSize(f, 64*1024)
 
 	lineNum := 0
-	for scanner.Scan() {
+	for {
+		rawLine, readErr := reader.ReadBytes('\n')
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return nil, fmt.Errorf("read log file: %w", readErr)
+		}
+		if len(rawLine) == 0 && errors.Is(readErr, io.EOF) {
+			break
+		}
 		lineNum++
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+		line := bytes.TrimSpace(rawLine)
+		if len(line) == 0 {
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
 			continue
 		}
 
 		var ev Event
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+		if err := json.Unmarshal(line, &ev); err != nil {
 			res.Valid = false
 			res.Errors = append(res.Errors, fmt.Sprintf("line %d: invalid JSON: %v", lineNum, err))
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
 			continue
 		}
 
@@ -95,10 +109,9 @@ func VerifyChain(logPath string) (*VerifyResult, error) {
 			}
 			prevHash = ""
 		}
-	}
-
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("scan log file: %w", err)
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
 	}
 
 	return res, nil

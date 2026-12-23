@@ -507,6 +507,22 @@ func splitRepoTag(ref string) (string, string, bool) {
 	return ref[:idx], ref[idx+1:], true
 }
 
+func buildExecArgs(container, workingDir, command string, timeout time.Duration) []string {
+	args := []string{"exec"}
+	if workingDir != "" {
+		args = append(args, "-w", workingDir)
+	}
+	if timeout > 0 {
+		sec := int((timeout + time.Second - 1) / time.Second)
+		if sec < 1 {
+			sec = 1
+		}
+		wrapper := fmt.Sprintf(`if command -v timeout >/dev/null 2>&1; then exec timeout -k 5 %d sh -c "$1"; else exec sh -c "$1"; fi`, sec)
+		return append(args, container, "sh", "-c", wrapper, "_", command)
+	}
+	return append(args, container, "sh", "-c", command)
+}
+
 // Exec runs a command strictly inside the target container via `docker/podman exec`.
 // Zero host execution is ever performed.
 func (r *Runtime) Exec(ctx context.Context, req ExecRequest) (*ExecResult, error) {
@@ -517,11 +533,7 @@ func (r *Runtime) Exec(ctx context.Context, req ExecRequest) (*ExecResult, error
 		defer cancel()
 	}
 
-	args := []string{"exec"}
-	if req.WorkingDir != "" {
-		args = append(args, "-w", req.WorkingDir)
-	}
-	args = append(args, req.Container, "sh", "-c", req.Command)
+	args := buildExecArgs(req.Container, req.WorkingDir, req.Command, req.Timeout)
 
 	start := time.Now()
 	stdout, stderr, exitCode, err := r.Runner.Run(execCtx, r.Binary, args...)

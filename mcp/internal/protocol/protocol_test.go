@@ -178,7 +178,8 @@ func TestHTTPTransportAuthAndLocalhostGuard(t *testing.T) {
 	h := NewHTTPHandler(HTTPConfig{Listen: "127.0.0.1:8787", AuthToken: "top-secret-token"}, d)
 
 	// Missing token -> 401
-	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	req.Header.Set("Content-Type", "application/json")
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusUnauthorized {
@@ -186,7 +187,8 @@ func TestHTTPTransportAuthAndLocalhostGuard(t *testing.T) {
 	}
 
 	// Wrong token -> 401
-	req = httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer wrong-token")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -195,7 +197,8 @@ func TestHTTPTransportAuthAndLocalhostGuard(t *testing.T) {
 	}
 
 	// Correct token -> 200
-	req = httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer top-secret-token")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -204,7 +207,8 @@ func TestHTTPTransportAuthAndLocalhostGuard(t *testing.T) {
 	}
 
 	// Notification with valid token -> 202 Accepted
-	req = httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/mcp", strings.NewReader(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
+	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", "Bearer top-secret-token")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
@@ -213,11 +217,69 @@ func TestHTTPTransportAuthAndLocalhostGuard(t *testing.T) {
 	}
 
 	// GET /mcp -> 405
-	req = httptest.NewRequest(http.MethodGet, "/mcp", nil)
+	req = httptest.NewRequest(http.MethodGet, "http://127.0.0.1:8787/mcp", nil)
 	req.Header.Set("Authorization", "Bearer top-secret-token")
 	rec = httptest.NewRecorder()
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("expected 405 for GET, got %d", rec.Code)
+	}
+}
+
+func TestHTTPTransportCSRFHostContentTypeAndMaxBody(t *testing.T) {
+	d := newTestDispatcher()
+	h := NewHTTPHandler(HTTPConfig{
+		Listen:       "127.0.0.1:8787",
+		MaxBodyBytes: 64,
+	}, d)
+
+	pingBody := `{"jsonrpc":"2.0","id":1,"method":"ping"}`
+
+	// Evil Origin -> 403
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/mcp", strings.NewReader(pingBody))
+	req.Header.Set("Origin", "https://evil.example")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for evil Origin, got %d", rec.Code)
+	}
+
+	// Evil Host (DNS rebinding) -> 403
+	req = httptest.NewRequest(http.MethodPost, "http://rebind.attacker.example:8787/mcp", strings.NewReader(pingBody))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for evil Host, got %d", rec.Code)
+	}
+
+	// text/plain POST -> 415
+	req = httptest.NewRequest(http.MethodPost, "http://localhost:8787/mcp", strings.NewReader(pingBody))
+	req.Header.Set("Content-Type", "text/plain")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnsupportedMediaType {
+		t.Fatalf("expected 415 for text/plain POST, got %d", rec.Code)
+	}
+
+	// Valid loopback Origin + Host + application/json; charset=utf-8 -> 200
+	req = httptest.NewRequest(http.MethodPost, "http://localhost:8787/mcp", strings.NewReader(pingBody))
+	req.Header.Set("Origin", "http://127.0.0.1:3000")
+	req.Header.Set("Content-Type", "application/json; charset=utf-8")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for valid application/json POST, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// Body exceeding MaxBodyBytes -> 413
+	bigBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{"msg":"` + strings.Repeat("A", 128) + `"}}}`
+	req = httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/mcp", strings.NewReader(bigBody))
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized body, got %d: %s", rec.Code, rec.Body.String())
 	}
 }

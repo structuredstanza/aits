@@ -363,12 +363,6 @@ func LoadFile(path string) (*Profile, error) {
 	return Parse(data, source, name, path)
 }
 
-// ValidateFile validates a profile file without returning the full struct.
-func ValidateFile(path string) error {
-	_, err := LoadFile(path)
-	return err
-}
-
 // List discovers all profiles stored under <profilesDir>/<source>/<name>.yml.
 func List(profilesDir string) ([]*Profile, error) {
 	entries, err := os.ReadDir(profilesDir)

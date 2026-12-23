@@ -118,13 +118,9 @@ func detectFormat(raw string) string {
 
 	// Check for NetExec / CrackMapExec lines.
 	clean := stripANSI(trimmed)
-	nxcMatches := 0
 	for _, line := range strings.Split(clean, "\n") {
 		if netexecLineRegex.MatchString(line) {
-			nxcMatches++
-			if nxcMatches >= 1 {
-				return "netexec"
-			}
+			return "netexec"
 		}
 	}
 

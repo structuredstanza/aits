@@ -1,6 +1,12 @@
 package tui
 
-import "strings"
+import (
+	"fmt"
+	"io"
+	"os"
+	"strconv"
+	"strings"
+)
 
 // Priority controls responsive column dropping when terminal width is constrained.
 type Priority int
@@ -258,4 +264,37 @@ func (t Table) budget(width, gap int) (active []int, widths []int, usedGap int) 
 	}
 
 	return active, widths, usedGap
+}
+
+// DetectRenderContext returns the Theme, terminal width, and whether w is a TTY.
+// For non-TTY writers it defaults to 120 columns (or $COLUMNS if positive).
+func DetectRenderContext(w io.Writer) (Theme, int, bool) {
+	if f, ok := w.(*os.File); ok {
+		th := DetectTheme(f)
+		isTTY := IsTTY(f)
+		cols, _ := Size(f.Fd())
+		if cols <= 0 {
+			cols = 80
+		}
+		return th, cols, isTTY
+	}
+	cols := 120
+	if v, err := strconv.Atoi(os.Getenv("COLUMNS")); err == nil && v > 0 {
+		cols = v
+	}
+	return PlainTheme(), cols, false
+}
+
+// RenderTable renders a responsive Table to w using DetectRenderContext.
+func RenderTable(w io.Writer, cols []Column, rows [][]string) {
+	th, width, isTTY := DetectRenderContext(w)
+	tbl := Table{
+		Columns: cols,
+		Rows:    rows,
+		Theme:   th,
+		Plain:   !isTTY,
+	}
+	if out := tbl.Render(width); out != "" {
+		fmt.Fprintln(w, out)
+	}
 }

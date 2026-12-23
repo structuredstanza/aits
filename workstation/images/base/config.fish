@@ -145,6 +145,15 @@ function aih --wraps=aits-hist --description "AITS credential & host environment
             set -l _rc $status
             if test $_rc -eq 0 -a -n "$_out"
                 eval "$_out"
+                if test -n "$TMUX"; and command -q tmux
+                    for _v in TARGET IP DOMAIN USER AITS_CRED_ID
+                        if set -q $_v; and test -n "$$_v"
+                            command tmux setenv "$_v" "$$_v" >/dev/null 2>&1
+                        else
+                            command tmux setenv -u "$_v" >/dev/null 2>&1
+                        end
+                    end
+                end
                 if test "$argv[1]" = "set"
                     command aits-hist env
                 else
@@ -168,8 +177,6 @@ abbr -a -- s-tcp 'tcpdump -nn -i any'
 function oracle --wraps='aits-oracle session' --description "Manage OPSEC Oracle session state"
     if command -q aits-oracle
         command aits-oracle session $argv
-    else if command -q aits-oracle
-        command aits-oracle session $argv
     else
         echo "[aits] aits-oracle binary not found in container" >&2
         return 127
@@ -183,8 +190,6 @@ function aits-roe --description "Inspect or validate /workspace/roe.yml"
         return 1
     end
     if command -q aits-oracle
-        command aits-oracle validate-roe --file "$roe_file" $argv
-    else if command -q aits-oracle
         command aits-oracle validate-roe --file "$roe_file" $argv
     else
         grep -E '^(engagement_name|posture|require_vpn|cloud_llm_policy|in_scope|out_of_scope|time_window):' "$roe_file"
@@ -382,8 +387,6 @@ function _aits_sentinel_fish_postexec --on-event fish_postexec
     set -l bin ""
     if set -q AITS_SENTINEL_BIN; and command -q "$AITS_SENTINEL_BIN"
         set bin "$AITS_SENTINEL_BIN"
-    else if command -q aits-trace
-        set bin aits-trace
     else if command -q aits-trace
         set bin aits-trace
     end

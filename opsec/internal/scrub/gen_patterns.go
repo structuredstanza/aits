@@ -838,7 +838,6 @@ type gitleaksRuleDef struct {
 	ID          string
 	Description string
 	Regex       *regexp.Regexp
-	PathRegex   *regexp.Regexp
 	Entropy     float64
 	SecretGroup int
 	Keywords    []string
@@ -862,9 +861,6 @@ type presidioPatternDef struct {
 		fmt.Fprintf(&buf, "\t\tDescription: %q,\n", r.Description)
 		if r.Regex != "" {
 			fmt.Fprintf(&buf, "\t\tRegex:       regexp.MustCompile(%q),\n", r.Regex)
-		}
-		if r.Path != "" {
-			fmt.Fprintf(&buf, "\t\tPathRegex:   regexp.MustCompile(%q),\n", r.Path)
 		}
 		if r.Entropy > 0 {
 			fmt.Fprintf(&buf, "\t\tEntropy:     %v,\n", r.Entropy)

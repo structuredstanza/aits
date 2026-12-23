@@ -201,6 +201,10 @@ func (c *OpsecClient) Screen(ctx context.Context, head, text string) (ScreenResp
 		return ScreenResponse{Verdict: VerdictDeny, Blocked: true, Reason: err.Error()}, err
 	}
 	out.Verdict = strings.ToUpper(strings.TrimSpace(out.Verdict))
+	if out.Verdict == "" {
+		err := errors.New("oracle returned empty screen verdict")
+		return ScreenResponse{Verdict: VerdictDeny, Blocked: true, Reason: err.Error()}, err
+	}
 	return out, nil
 }
 

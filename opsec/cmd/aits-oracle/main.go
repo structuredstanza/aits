@@ -134,6 +134,27 @@ func loadKB(dir string) (*kb.Index, error) {
 	return kb.LoadIndex(dir)
 }
 
+func judgeConfigFromRoE(r *roe.RoE) judge.Config {
+	jCfg := judge.DefaultConfig()
+	if r != nil && r.Judge != nil {
+		jCfg.Enabled = r.Judge.Enabled
+		jCfg.Required = r.Judge.Required
+		if strings.TrimSpace(r.Judge.Socket) != "" {
+			jCfg.SocketPath = r.Judge.Socket
+		}
+		if r.Judge.TimeoutMS > 0 {
+			jCfg.Timeout = time.Duration(r.Judge.TimeoutMS) * time.Millisecond
+		}
+		if r.Judge.TauLow > 0 {
+			jCfg.TauLow = r.Judge.TauLow
+		}
+		if r.Judge.TauHigh > 0 {
+			jCfg.TauHigh = r.Judge.TauHigh
+		}
+	}
+	return jCfg
+}
+
 func cmdServe(args []string) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	sock := fs.String("socket", server.DefaultSocketPath(), "Unix domain socket path (0600)")
@@ -183,23 +204,7 @@ func cmdServe(args []string) int {
 	ev := eval.NewEvaluator(r, roeErr, idx)
 	ev.AuditLogPath = *auditLog
 
-	jCfg := judge.DefaultConfig()
-	if r != nil && r.Judge != nil {
-		jCfg.Enabled = r.Judge.Enabled
-		jCfg.Required = r.Judge.Required
-		if strings.TrimSpace(r.Judge.Socket) != "" {
-			jCfg.SocketPath = r.Judge.Socket
-		}
-		if r.Judge.TimeoutMS > 0 {
-			jCfg.Timeout = time.Duration(r.Judge.TimeoutMS) * time.Millisecond
-		}
-		if r.Judge.TauLow > 0 {
-			jCfg.TauLow = r.Judge.TauLow
-		}
-		if r.Judge.TauHigh > 0 {
-			jCfg.TauHigh = r.Judge.TauHigh
-		}
-	}
+	jCfg := judgeConfigFromRoE(r)
 	if visited["judge-socket"] {
 		jCfg.SocketPath = *judgeSock
 	}
@@ -290,11 +295,23 @@ func cmdEvaluate(args []string) int {
 		}
 		idx, err := loadKB(*kbDir)
 		if err != nil {
+			if strings.TrimSpace(*kbDir) != "" {
+				fmt.Fprintf(os.Stderr, "error loading KB: %v\n", err)
+				return 1
+			}
 			idx = kb.DefaultIndex()
 		}
 		r, roeErr := roe.LoadFile(rp)
 		ev := eval.NewEvaluator(r, roeErr, idx)
 		ev.AuditLogPath = *auditLog
+		if r != nil && r.Judge != nil && r.Judge.Enabled {
+			jc, err := judge.NewClient(judgeConfigFromRoE(r))
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "error configuring tier-2 judge: %v\n", err)
+				return 1
+			}
+			ev.Judge = jc
+		}
 		resp = ev.Evaluate(req)
 	}
 
@@ -334,10 +351,6 @@ var (
 func isAgentCaller(caller string) bool {
 	lc := strings.ToLower(strings.TrimSpace(caller))
 	return strings.Contains(lc, "mcp") || strings.Contains(lc, "agent") || strings.Contains(lc, "studio")
-}
-
-func handleAskVerdict(resp eval.Response, caller string, interactive, nonInteractive bool, auditLogPath string, in io.Reader, errOut io.Writer) int {
-	return handleAskVerdictWithTTY(resp, caller, interactive, nonInteractive, auditLogPath, in, errOut, false)
 }
 
 func handleAskVerdictWithTTY(resp eval.Response, caller string, interactive, nonInteractive bool, auditLogPath string, in io.Reader, errOut io.Writer, renderedTTY bool) int {

@@ -29,12 +29,18 @@ type stubRuntime struct {
 	inspectInfo *runtime.ContainerInfo
 	inspectErr  error
 	images      []runtime.ImageInfo
+	runFn       func(spec runtime.RunSpec) error
 }
 
 func (s *stubRuntime) Kind() runtime.Kind { return runtime.KindPodman }
 func (s *stubRuntime) Binary() string     { return "podman" }
 func (s *stubRuntime) Run(_ context.Context, spec runtime.RunSpec) (string, error) {
 	s.runSpecs = append(s.runSpecs, spec)
+	if s.runFn != nil {
+		if err := s.runFn(spec); err != nil {
+			return "", err
+		}
+	}
 	return "cid001", nil
 }
 func (s *stubRuntime) Exec(_ context.Context, spec runtime.ExecSpec) error {
@@ -455,5 +461,54 @@ func TestCLI_StartShorthandEphemeralAndNamePrompt(t *testing.T) {
 	}
 	if len(rt3.runSpecs) != 1 || rt3.runSpecs[0].Name != "aits-acme" || rt3.runSpecs[0].Image != "ghcr.io/structuredstanza/aits-full:latest" {
 		t.Fatalf("expected aits-acme with ghcr.io/structuredstanza/aits-full:latest, got %+v", rt3.runSpecs)
+	}
+}
+
+func TestCLI_StartProfilePreservesImageAndEphemeralRace(t *testing.T) {
+	// 1. `aits start --profile web-custom` without a positional name must pull and use prof.Image.
+	rt1 := &stubRuntime{}
+	app1, _, err1, tmp1 := newTestApp(t, rt1)
+	profPath := filepath.Join(tmp1, "profiles", "local", "web-custom.yml")
+	if err := os.MkdirAll(filepath.Dir(profPath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(profPath, []byte("image: aits/web:latest\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	app1.Stdin = strings.NewReader("bounty-box\n")
+	if code := app1.Run(context.Background(), []string{"start", "--profile", "web-custom", "--detach"}); code != 0 {
+		t.Fatalf("start --profile web-custom exited %d: %s", code, err1.String())
+	}
+	if len(rt1.runSpecs) != 1 || rt1.runSpecs[0].Name != "aits-bounty-box" || rt1.runSpecs[0].Image != "ghcr.io/structuredstanza/aits-web:latest" {
+		t.Fatalf("expected aits-bounty-box with ghcr.io/structuredstanza/aits-web:latest, got %+v", rt1.runSpecs)
+	}
+
+	// 2. `aits start --profile web-custom --rm` names the ephemeral box web-temp (not base-temp).
+	rt2 := &stubRuntime{}
+	app2, _, err2, tmp2 := newTestApp(t, rt2)
+	profPath2 := filepath.Join(tmp2, "profiles", "local", "web-custom.yml")
+	_ = os.MkdirAll(filepath.Dir(profPath2), 0o750)
+	_ = os.WriteFile(profPath2, []byte("image: aits/web:latest\n"), 0o600)
+	if code := app2.Run(context.Background(), []string{"start", "--profile", "web-custom", "--rm"}); code != 0 {
+		t.Fatalf("start --profile web-custom --rm exited %d: %s", code, err2.String())
+	}
+	if len(rt2.runSpecs) != 1 || rt2.runSpecs[0].Name != "aits-web-temp" || rt2.runSpecs[0].Image != "ghcr.io/structuredstanza/aits-web:latest" {
+		t.Fatalf("expected aits-web-temp with ghcr.io/structuredstanza/aits-web:latest, got %+v", rt2.runSpecs)
+	}
+
+	// 3. Concurrent ephemeral `--rm` name-in-use race retries cleanly with a random suffix.
+	rt3 := &stubRuntime{}
+	rt3.runFn = func(spec runtime.RunSpec) error {
+		if spec.Name == "aits-ad-temp" {
+			return errors.New(`the container name "aits-ad-temp" is already in use`)
+		}
+		return nil
+	}
+	app3, _, err3, _ := newTestApp(t, rt3)
+	if code := app3.Run(context.Background(), []string{"start", "ad", "--rm"}); code != 0 {
+		t.Fatalf("ephemeral race retry exited %d: %s", code, err3.String())
+	}
+	if len(rt3.runSpecs) != 2 || rt3.runSpecs[0].Name != "aits-ad-temp" || !strings.HasPrefix(rt3.runSpecs[1].Name, "aits-ad-temp-") {
+		t.Fatalf("expected retry with random suffix after aits-ad-temp conflict, got %+v", rt3.runSpecs)
 	}
 }

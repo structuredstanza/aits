@@ -2,8 +2,11 @@ package event
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"strings"
@@ -35,37 +38,35 @@ func Query(logPath string, f Filter) ([]Event, error) {
 	containerLower := strings.ToLower(f.Container)
 
 	var results []Event
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	reader := bufio.NewReaderSize(file, 64*1024)
 
 	lineNum := 0
-	for scanner.Scan() {
+	for {
+		rawLine, readErr := reader.ReadBytes('\n')
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return nil, fmt.Errorf("read log file: %w", readErr)
+		}
+		if len(rawLine) == 0 && errors.Is(readErr, io.EOF) {
+			break
+		}
 		lineNum++
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
-			continue
-		}
-		var ev Event
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			return nil, fmt.Errorf("line %d: parse event: %w", lineNum, err)
-		}
+		line := bytes.TrimSpace(rawLine)
+		if len(line) > 0 {
+			var ev Event
+			if err := json.Unmarshal(line, &ev); err != nil {
+				return nil, fmt.Errorf("line %d: parse event: %w", lineNum, err)
+			}
 
-		if f.ArtifactsOnly && ev.ArtifactID == "" {
-			continue
+			if (!f.ArtifactsOnly || ev.ArtifactID != "") &&
+				(f.ExitCode == nil || ev.ExitCode == *f.ExitCode) &&
+				(containerLower == "" || strings.Contains(strings.ToLower(ev.ContainerName), containerLower)) &&
+				(f.Query == "" || matchesQuery(&ev, queryRe, queryLower)) {
+				results = append(results, ev)
+			}
 		}
-		if f.ExitCode != nil && ev.ExitCode != *f.ExitCode {
-			continue
+		if errors.Is(readErr, io.EOF) {
+			break
 		}
-		if containerLower != "" && !strings.Contains(strings.ToLower(ev.ContainerName), containerLower) {
-			continue
-		}
-		if f.Query != "" && !matchesQuery(&ev, queryRe, queryLower) {
-			continue
-		}
-		results = append(results, ev)
-	}
-	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("scan log file: %w", err)
 	}
 	return results, nil
 }

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"strconv"
 	"strings"
 
 	"github.com/aits/tui"
@@ -391,42 +390,12 @@ func maskCreds(creds []history.Credential, reveal bool) []history.Credential {
 	return out
 }
 
-func detectRenderContext(w io.Writer) (tui.Theme, int, bool) {
-	if f, ok := w.(*os.File); ok {
-		th := tui.DetectTheme(f)
-		isTTY := tui.IsTTY(f)
-		cols, _ := tui.Size(f.Fd())
-		if cols <= 0 {
-			cols = 80
-		}
-		return th, cols, isTTY
-	}
-	cols := 120
-	if v, err := strconv.Atoi(os.Getenv("COLUMNS")); err == nil && v > 0 {
-		cols = v
-	}
-	return tui.PlainTheme(), cols, false
-}
-
-func renderHistTable(w io.Writer, cols []tui.Column, rows [][]string) {
-	th, width, isTTY := detectRenderContext(w)
-	tbl := tui.Table{
-		Columns: cols,
-		Rows:    rows,
-		Theme:   th,
-		Plain:   !isTTY,
-	}
-	if out := tbl.Render(width); out != "" {
-		fmt.Fprintln(w, out)
-	}
-}
-
 func renderCredsTable(w io.Writer, creds []history.Credential, reveal bool, activeID string) {
 	if len(creds) == 0 {
 		fmt.Fprintln(w, "(no credentials)")
 		return
 	}
-	th, _, _ := detectRenderContext(w)
+	th, _, _ := tui.DetectRenderContext(w)
 	rows := make([][]string, 0, len(creds))
 	for _, c := range creds {
 		active := ""
@@ -452,7 +421,7 @@ func renderCredsTable(w io.Writer, creds []history.Credential, reveal bool, acti
 			th.Muted(c.Notes),
 		})
 	}
-	renderHistTable(w, []tui.Column{
+	tui.RenderTable(w, []tui.Column{
 		{Header: "*", Priority: tui.P0, MinWidth: 1, MaxWidth: 1},
 		{Header: "ID", Priority: tui.P0, MinWidth: 3},
 		{Header: "USERNAME", Priority: tui.P0, MinWidth: 8},
@@ -469,7 +438,7 @@ func renderHostsTable(w io.Writer, hosts []history.Host, activeID string) {
 		fmt.Fprintln(w, "(no hosts)")
 		return
 	}
-	th, _, _ := detectRenderContext(w)
+	th, _, _ := tui.DetectRenderContext(w)
 	rows := make([][]string, 0, len(hosts))
 	for _, h := range hosts {
 		active := ""
@@ -486,7 +455,7 @@ func renderHostsTable(w io.Writer, hosts []history.Host, activeID string) {
 			th.Muted(h.Notes),
 		})
 	}
-	renderHistTable(w, []tui.Column{
+	tui.RenderTable(w, []tui.Column{
 		{Header: "*", Priority: tui.P0, MinWidth: 1, MaxWidth: 1},
 		{Header: "ID", Priority: tui.P0, MinWidth: 3},
 		{Header: "IP", Priority: tui.P0, MinWidth: 7},
@@ -780,7 +749,7 @@ func cmdEnv(args []string, stdout, stderr io.Writer, getenv func(string) string)
 		return err
 	}
 
-	th, _, _ := detectRenderContext(stdout)
+	th, _, _ := tui.DetectRenderContext(stdout)
 	vars := make([]string, 0, len(history.CredEnvVars)+len(history.HostEnvVars))
 	vars = append(vars, history.CredEnvVars...)
 	vars = append(vars, history.HostEnvVars...)
@@ -801,7 +770,7 @@ func cmdEnv(args []string, stdout, stderr io.Writer, getenv func(string) string)
 		fmt.Fprintln(stdout, "(no active AITS target environment variables)")
 		return nil
 	}
-	renderHistTable(stdout, []tui.Column{
+	tui.RenderTable(stdout, []tui.Column{
 		{Header: "VARIABLE", Priority: tui.P0, MinWidth: 10},
 		{Header: "VALUE", Priority: tui.P0, MinWidth: 12},
 	}, rows)

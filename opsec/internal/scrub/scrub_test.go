@@ -1,6 +1,7 @@
 package scrub
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -664,9 +665,9 @@ func TestScrub_StructuralDLPFixes(t *testing.T) {
 		t.Errorf("expected real IPv6 to be pseudonymized, got: %+v", v6)
 	}
 
-	// 3. CLI inline credentials and Kerberoast hashes MUST be redacted.
+	// 3. CLI inline credentials and Kerberoast hashes MUST be redacted (including '@' in password).
 	credRes := sc.Scrub("curl -u deploy:Tr0ub4dor&3! https://admin:P@ssw0rd99@10.10.20.14/api")
-	if credRes.Blocked || strings.Contains(credRes.Scrubbed, "Tr0ub4dor&3!") || strings.Contains(credRes.Scrubbed, "P@ssw0rd99") {
+	if credRes.Blocked || strings.Contains(credRes.Scrubbed, "Tr0ub4dor&3!") || strings.Contains(credRes.Scrubbed, "P@ssw0rd99") || strings.Contains(credRes.Scrubbed, "ssw0rd99") {
 		t.Errorf("expected inline CLI/URL passwords to be redacted, got: %s", credRes.Scrubbed)
 	}
 
@@ -699,5 +700,88 @@ func TestScrub_StructuralDLPFixes(t *testing.T) {
 	genericCluster := "User: svc_deploy\nDomain: ACME\nNTLM: 8846f7eaee8fb117ad06bdd830b7586c\nSHA1: a94a8fe5ccb19ba61c4c0873d391e987982fbbd3\n"
 	if res := sc.Scrub(genericCluster); !res.Blocked {
 		t.Errorf("expected generic 10-line credential cluster to be hard-blocked, got: %+v", res)
+	}
+}
+
+func TestScrub_MapSaveFailureFailClosedAndMerge(t *testing.T) {
+	dir := t.TempDir()
+	mapPath := filepath.Join(dir, ".aits-oracle-map.json")
+
+	// 1. Save error must fail closed (Blocked=true) rather than silently ignoring persistence error.
+	scFail, err := New(Options{RoE: testRoE(t), MapPath: mapPath, Policy: roe.CloudPolicyPseudonymize})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Replace target map path with a directory after init so saveMapUnlocked fails reliably even as root.
+	if err := os.Mkdir(mapPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	resFail := scFail.Scrub("target host 10.10.20.14 responded")
+	if !resFail.Blocked || !strings.Contains(resFail.Reason, "persist pseudonym map") {
+		t.Fatalf("expected fail-closed block on map save failure, got %+v", resFail)
+	}
+
+	// 2. Two independent Scrubber instances sharing a mapPath merge mappings without clobbering.
+	sharedMap := filepath.Join(t.TempDir(), ".aits-oracle-map.json")
+	scA, err := New(Options{RoE: testRoE(t), MapPath: sharedMap, Policy: roe.CloudPolicyPseudonymize})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scB, err := New(Options{RoE: testRoE(t), MapPath: sharedMap, Policy: roe.CloudPolicyPseudonymize})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resA := scA.Scrub("target 10.10.20.14")
+	resB := scB.Scrub("client Acme Corp")
+	if resA.Blocked || resB.Blocked {
+		t.Fatalf("unexpected block during concurrent map writes: A=%+v B=%+v", resA, resB)
+	}
+	reloaded, err := New(Options{RoE: testRoE(t), MapPath: sharedMap, Policy: roe.CloudPolicyPseudonymize})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := reloaded.Rehydrate(resA.Scrubbed + " | " + resB.Scrubbed)
+	if !strings.Contains(got, "10.10.20.14") || !strings.Contains(got, "Acme Corp") {
+		t.Fatalf("expected reload-merge to preserve both processes' mappings, got %q", got)
+	}
+}
+
+func TestScrub_RehydrateDollarAndSecretCacheCap(t *testing.T) {
+	dir := t.TempDir()
+	histPath := filepath.Join(dir, ".aits-history.json")
+	hist := `{"creds":[{"username":"svc$admin","password":"SuperSecretValue1!"}],"hosts":[{"ip":"10.10.20.10","hostname":"DC01$"}]}`
+	if err := os.WriteFile(histPath, []byte(hist), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	sc, err := New(Options{
+		RoE:         testRoE(t),
+		MapPath:     filepath.Join(dir, "map.json"),
+		HistoryPath: histPath,
+		Policy:      roe.CloudPolicyPseudonymize,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	in := "Machine DC01$ authenticated as svc$admin"
+	res := sc.Scrub(in)
+	if res.Blocked {
+		t.Fatalf("unexpected block: %s", res.Reason)
+	}
+	if strings.Contains(res.Scrubbed, "DC01$") || strings.Contains(res.Scrubbed, "svc$admin") {
+		t.Fatalf("expected DC01$ and svc$admin to be pseudonymized, got %q", res.Scrubbed)
+	}
+	rehydrated := sc.Rehydrate(res.Scrubbed)
+	if rehydrated != in {
+		t.Fatalf("Rehydrate corrupted '$' values: got %q, want %q", rehydrated, in)
+	}
+
+	// Secret cache must stay capped at maxSecretCacheEntries.
+	for i := 0; i < maxSecretCacheEntries+25; i++ {
+		_ = sc.Scrub(fmt.Sprintf("token=AKIA%016d", i))
+	}
+	if len(sc.secretCache) > maxSecretCacheEntries {
+		t.Fatalf("secretCache exceeded cap %d: got %d", maxSecretCacheEntries, len(sc.secretCache))
 	}
 }

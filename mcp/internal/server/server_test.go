@@ -97,8 +97,11 @@ func newMockServer(t *testing.T, redact bool) (*Server, *mockRunner, *bytes.Buff
 		case "images":
 			return []byte(`{"ID":"img1","Repository":"aits/web","Tag":"latest","Size":"1GB"}`), nil, 0, nil
 		case "exec":
-			// Handle head/ls/mkdir/tee
+			// Handle realpath/head/ls/mkdir/tee
 			for _, a := range args {
+				if a == "realpath" {
+					return []byte(args[len(args)-1] + "\n"), nil, 0, nil
+				}
 				if a == "head" {
 					return []byte("secret=TopSecret999\nhello"), nil, 0, nil
 				}
@@ -107,6 +110,9 @@ func newMockServer(t *testing.T, redact bool) (*Server, *mockRunner, *bytes.Buff
 				}
 			}
 			cmdStr := args[len(args)-1]
+			if strings.Contains(cmdStr, "FAIL_STEP") {
+				return []byte("partial-stdout"), []byte("fatal-stderr"), 2, nil
+			}
 			if strings.Contains(cmdStr, "BIG_OUTPUT") {
 				return []byte(strings.Repeat("A", 5000)), nil, 0, nil
 			}
@@ -301,5 +307,50 @@ func TestServerAllToolsAndGuardrails(t *testing.T) {
 	// Audit log recorded blocked events
 	if !strings.Contains(auditBuf.String(), `"blocked":true`) {
 		t.Fatalf("expected blocked audit events in log:\n%s", auditBuf.String())
+	}
+}
+
+func TestServerRunWorkflowFailureDiagnosticsAndUniqueLogs(t *testing.T) {
+	srv, mr, _ := newMockServer(t, false)
+	defer srv.Close()
+	d := srv.Dispatcher()
+
+	// Failing step preserves runRes diagnostics (stdout/stderr/exit_code) with IsError=true.
+	res := callTool(t, d, "run_workflow", map[string]any{
+		"container_name": "aits-acme",
+		"workflow_name":  "quick_recon",
+		"variables":      map[string]string{"target": "FAIL_STEP"},
+	})
+	if !res.IsError {
+		t.Fatalf("expected IsError=true on failing workflow step, got: %+v", res)
+	}
+	txt := res.Content[0].Text
+	for _, want := range []string{"partial-stdout", "fatal-stderr", `"exit_code": 2`, `"success": false`} {
+		if !strings.Contains(txt, want) {
+			t.Fatalf("expected %q in failing workflow diagnostics, got:\n%s", want, txt)
+		}
+	}
+
+	// Truncated workflow runs produce unique log paths (with random hex suffix).
+	callTool(t, d, "run_workflow", map[string]any{
+		"container_name": "aits-acme",
+		"workflow_name":  "quick_recon",
+		"variables":      map[string]string{"target": "BIG_OUTPUT"},
+	})
+	callTool(t, d, "run_workflow", map[string]any{
+		"container_name": "aits-acme",
+		"workflow_name":  "quick_recon",
+		"variables":      map[string]string{"target": "BIG_OUTPUT"},
+	})
+	mr.mu.Lock()
+	wfLogs := 0
+	for p := range mr.written {
+		if strings.HasPrefix(p, "/workspace/mcp-logs/wf-quick_recon-ping_target-") {
+			wfLogs++
+		}
+	}
+	mr.mu.Unlock()
+	if wfLogs != 2 {
+		t.Fatalf("expected 2 distinct workflow log files with random hex suffix, got %d (%v)", wfLogs, mr.written)
 	}
 }

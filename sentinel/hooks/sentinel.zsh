@@ -8,7 +8,7 @@
 #   AITS_SENTINEL_TRIGGERS   Path to Trigger-Action YAML profile (optional)
 #   AITS_SENTINEL_HASH_CHAIN Enable SHA-256 hash chaining: 1|0 (default: 1)
 #   AITS_SENTINEL_REDACT     Enable sensitive env-var redaction: 1|0 (default: 1)
-#   AITS_SENTINEL_BIN        Override binary name/path (default: aits-trace, fallback: aits-trace)
+#   AITS_SENTINEL_BIN        Override binary name/path (default: aits-trace)
 
 # Guard against non-interactive shells and double-sourcing.
 [[ -o interactive ]] || return 0
@@ -79,12 +79,10 @@ _aits_sentinel_precmd() {
   _AITS_SENTINEL_RESOLVED=""
   _AITS_SENTINEL_START_NS="0"
 
-  # Prefer aits-trace (falling back to aits-trace), or honor AITS_SENTINEL_BIN.
+  # Prefer AITS_SENTINEL_BIN if set, otherwise aits-trace on PATH.
   local _bin=""
   if [[ -n "${AITS_SENTINEL_BIN:-}" ]]; then
     command -v "${AITS_SENTINEL_BIN}" >/dev/null 2>&1 && _bin="${AITS_SENTINEL_BIN}"
-  elif command -v aits-trace >/dev/null 2>&1; then
-    _bin="aits-trace"
   elif command -v aits-trace >/dev/null 2>&1; then
     _bin="aits-trace"
   fi
@@ -124,8 +122,8 @@ _aits_sentinel_precmd() {
     --pid "$$"
     --cwd "${PWD}"
     --container "${AITS_CONTAINER_NAME:-${_AITS_SENTINEL_HOST}}"
-    --image "${AITS_IMAGE_TAG:-unknown}"
-    --operator "${AITS_OPERATOR_USER:-${USER:-unknown}}"
+    --image "${AITS_IMAGE_TAG:-${AITS_IMAGE:-unknown}}"
+    --operator "${AITS_OPERATOR_USER:-${AITS_OPERATOR:-${USER:-unknown}}}"
     --log-file "${_log_file}"
     --artifacts-dir "${_artifacts_dir}"
     "${_hash_flag}"

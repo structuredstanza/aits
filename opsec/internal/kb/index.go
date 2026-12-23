@@ -725,8 +725,12 @@ var (
 		"taskset": true, "chrt": true, "ionice": true, "script": true,
 		"wine": true, "mono": true, "dotnet": true,
 		"python": true, "python2": true, "python3": true, "ruby": true, "perl": true, "php": true,
-		"bash": true, "sh": true, "zsh": true, "pwsh": true, "powershell": true,
+		"bash": true, "sh": true, "zsh": true, "dash": true, "ash": true, "pwsh": true, "powershell": true, "cmd": true,
 		"java": true, "uv": true, "pipx": true, "poetry": true, "npx": true,
+	}
+	shellCommandWrappers = map[string]bool{
+		"bash": true, "sh": true, "zsh": true, "dash": true, "ash": true,
+		"pwsh": true, "powershell": true, "cmd": true,
 	}
 	// Wrapper flags that consume one following value argument before the wrapped command.
 	wrapperFlagsWithArg = map[string]map[string]bool{
@@ -790,10 +794,18 @@ func tokenBasename(lt string) string {
 }
 
 func tokenizeCommand(cmd string) (tokens, lowerTokens, basenames, cmdPositions []string) {
+	return tokenizeCommandDepth(cmd, 0)
+}
+
+func tokenizeCommandDepth(cmd string, depth int) (tokens, lowerTokens, basenames, cmdPositions []string) {
 	// Split respecting simple single/double quotes and shell segment separators,
 	// tracking command-position tokens per segment (including through execution wrappers).
-	var segments [][]string
-	var curSeg []string
+	type segToken struct {
+		orig  string
+		lower string
+	}
+	var segments [][]segToken
+	var curSeg []segToken
 	var cur strings.Builder
 	inSingle := false
 	inDouble := false
@@ -810,7 +822,7 @@ func tokenizeCommand(cmd string) (tokens, lowerTokens, basenames, cmdPositions [
 		if base := tokenBasename(lt); base != "" {
 			basenames = append(basenames, base)
 		}
-		curSeg = append(curSeg, lt)
+		curSeg = append(curSeg, segToken{orig: tok, lower: lt})
 	}
 	flushSeg := func() {
 		flushToken()
@@ -869,7 +881,7 @@ func tokenizeCommand(cmd string) (tokens, lowerTokens, basenames, cmdPositions [
 	for _, seg := range segments {
 		i := 0
 		for i < len(seg) {
-			tok := seg[i]
+			tok := seg[i].lower
 			// Skip leading KEY=VAL environment assignments.
 			if isEnvAssign(tok) {
 				i++
@@ -885,14 +897,32 @@ func tokenizeCommand(cmd string) (tokens, lowerTokens, basenames, cmdPositions [
 			// Advance past wrapper flags/arguments to capture the wrapped command too.
 			i++
 			flagArgs := wrapperFlagsWithArg[stem]
-			if wrapperSubcmdRun[stem] && i < len(seg) && (seg[i] == "run" || seg[i] == "tool") {
+			if wrapperSubcmdRun[stem] && i < len(seg) && (seg[i].lower == "run" || seg[i].lower == "tool") {
 				i++
-				if i < len(seg) && seg[i] == "run" {
+				if i < len(seg) && seg[i].lower == "run" {
 					i++
 				}
 			}
+			unwrappedSubshell := false
 			for i < len(seg) {
-				t := seg[i]
+				t := seg[i].lower
+				if shellCommandWrappers[stem] && (t == "-c" || t == "-command" || t == "/c") && i+1 < len(seg) {
+					if depth < 3 {
+						subToks, subLowers, subBases, subCmds := tokenizeCommandDepth(seg[i+1].orig, depth+1)
+						tokens = append(tokens, subToks...)
+						lowerTokens = append(lowerTokens, subLowers...)
+						basenames = append(basenames, subBases...)
+						for _, sc := range subCmds {
+							addCmdPos(sc)
+						}
+					}
+					unwrappedSubshell = true
+					break
+				}
+				if stem == "cmd" && strings.HasPrefix(t, "/") {
+					i++
+					continue
+				}
 				if stem == "env" && isEnvAssign(t) {
 					i++
 					continue
@@ -902,12 +932,12 @@ func tokenizeCommand(cmd string) (tokens, lowerTokens, basenames, cmdPositions [
 					continue
 				}
 				if stem == "java" && t == "-jar" && i+1 < len(seg) {
-					addCmdPos(seg[i+1])
+					addCmdPos(seg[i+1].lower)
 					i = len(seg)
 					break
 				}
 				if (stem == "python" || stem == "python2" || stem == "python3") && t == "-m" && i+1 < len(seg) {
-					mod := seg[i+1]
+					mod := seg[i+1].lower
 					addCmdPos(mod)
 					if dot := strings.LastIndexByte(mod, '.'); dot >= 0 && dot+1 < len(mod) {
 						addCmdPos(mod[dot+1:])
@@ -922,6 +952,9 @@ func tokenizeCommand(cmd string) (tokens, lowerTokens, basenames, cmdPositions [
 					}
 					continue
 				}
+				break
+			}
+			if unwrappedSubshell {
 				break
 			}
 		}

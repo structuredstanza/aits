@@ -291,18 +291,6 @@ func engagementName(c runtime.ContainerInfo) string {
 	return container.EngagementName(c.Name)
 }
 
-func buildUILines(
-	list []runtime.ContainerInfo,
-	cursor int,
-	offset *int,
-	showInfo bool,
-	statusMsg string,
-	cols, rows int,
-	th tui.Theme,
-) []string {
-	return buildUILinesWithStatus(list, UIStatus{}, cursor, offset, showInfo, statusMsg, cols, rows, th)
-}
-
 func buildUILinesWithStatus(
 	list []runtime.ContainerInfo,
 	uiStatus UIStatus,

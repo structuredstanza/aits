@@ -7,8 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -42,11 +44,18 @@ func ValidateHTTPConfig(cfg HTTPConfig) error {
 }
 
 func isLocalhost(host string) bool {
-	if host == "localhost" {
+	if strings.EqualFold(host, "localhost") {
 		return true
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+func requestHostname(hostHeader string) string {
+	if h, _, err := net.SplitHostPort(hostHeader); err == nil {
+		return h
+	}
+	return strings.Trim(hostHeader, "[]")
 }
 
 // NewHTTPHandler constructs an http.Handler implementing MCP Streamable HTTP with bearer auth.
@@ -56,9 +65,22 @@ func NewHTTPHandler(cfg HTTPConfig, d *Dispatcher) http.Handler {
 		maxBody = 10 << 20 // 10 MiB
 	}
 	tokenBytes := []byte(cfg.AuthToken)
+	listenHost, _, _ := net.SplitHostPort(cfg.Listen)
+	localhostOnly := isLocalhost(listenHost)
 
 	mux := http.NewServeMux()
 	mcpHandler := func(w http.ResponseWriter, r *http.Request) {
+		if origin := r.Header.Get("Origin"); origin != "" {
+			u, err := url.Parse(origin)
+			if err != nil || u.Hostname() == "" || !isLocalhost(u.Hostname()) {
+				http.Error(w, `{"error":"forbidden origin"}`, http.StatusForbidden)
+				return
+			}
+		}
+		if localhostOnly && !isLocalhost(requestHostname(r.Host)) {
+			http.Error(w, `{"error":"forbidden host"}`, http.StatusForbidden)
+			return
+		}
 		if len(tokenBytes) > 0 && !checkBearerAuth(r.Header.Get("Authorization"), tokenBytes) {
 			w.Header().Set("WWW-Authenticate", `Bearer realm="aits-mcp"`)
 			http.Error(w, `{"error":"unauthorized"}`, http.StatusUnauthorized)
@@ -67,10 +89,20 @@ func NewHTTPHandler(cfg HTTPConfig, d *Dispatcher) http.Handler {
 
 		switch r.Method {
 		case http.MethodPost:
+			mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if err != nil || mediaType != "application/json" {
+				http.Error(w, `{"error":"unsupported media type"}`, http.StatusUnsupportedMediaType)
+				return
+			}
 			r.Body = http.MaxBytesReader(w, r.Body, maxBody)
 			body, err := io.ReadAll(r.Body)
 			if err != nil {
-				writeJSON(w, http.StatusBadRequest, &Response{
+				status := http.StatusBadRequest
+				var maxErr *http.MaxBytesError
+				if errors.As(err, &maxErr) {
+					status = http.StatusRequestEntityTooLarge
+				}
+				writeJSON(w, status, &Response{
 					JSONRPC: JSONRPCVersion,
 					ID:      json.RawMessage("null"),
 					Error:   &RPCError{Code: CodeParseError, Message: fmt.Sprintf("read body: %v", err)},

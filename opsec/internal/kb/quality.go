@@ -178,11 +178,6 @@ func isValidUnscopedPattern(p string) bool {
 	return true
 }
 
-// isRegexPattern returns true if p uses the "re:" prefix.
-func isRegexPattern(p string) bool {
-	return strings.HasPrefix(strings.TrimSpace(p), "re:")
-}
-
 // sanitizeExternalRule enforces Tier-1 precision invariants on compiled external rules
 // (Sigma, Elastic, Atomic Red Team, GTFOBins, LOLBAS, WADComs).
 func sanitizeExternalRule(r Rule) (Rule, bool) {

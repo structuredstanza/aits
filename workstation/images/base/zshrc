@@ -113,6 +113,16 @@ aih() {
       _rc=$?
       if (( _rc == 0 )) && [[ -n "${_out}" ]]; then
         eval "${_out}"
+        if [[ -n "${TMUX:-}" ]] && command -v tmux >/dev/null 2>&1; then
+          local _v
+          for _v in TARGET IP DOMAIN USER AITS_CRED_ID; do
+            if [[ -n "${(P)_v:-}" ]]; then
+              command tmux setenv "${_v}" "${(P)_v}" >/dev/null 2>&1
+            else
+              command tmux setenv -u "${_v}" >/dev/null 2>&1
+            fi
+          done
+        fi
         if [[ "${1}" == "set" ]]; then
           command aits-hist env
         else

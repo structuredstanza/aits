@@ -272,6 +272,5 @@ class OpsecClient {
 
 module.exports = {
   OpsecClient,
-  expandSocketPath,
-  DEFAULT_TIMEOUT_MS
+  expandSocketPath
 };

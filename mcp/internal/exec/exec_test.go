@@ -1,8 +1,10 @@
 package exec
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -134,11 +136,6 @@ func TestPoolSemaphoreAndCancellation(t *testing.T) {
 		t.Fatalf("acquire 2: %v", err)
 	}
 
-	inUse, capSlots := p.Stats()
-	if inUse != 2 || capSlots != 2 {
-		t.Fatalf("expected 2/2, got %d/%d", inUse, capSlots)
-	}
-
 	// Third acquire must block and respect context timeout.
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
@@ -149,9 +146,18 @@ func TestPoolSemaphoreAndCancellation(t *testing.T) {
 	r1()
 	r1() // idempotent release
 	r2()
-	if inUse, _ := p.Stats(); inUse != 0 {
-		t.Fatalf("expected 0 inUse after release, got %d", inUse)
+
+	// Both slots are available again after release.
+	r3, err := p.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("re-acquire 1: %v", err)
 	}
+	r4, err := p.Acquire(context.Background())
+	if err != nil {
+		t.Fatalf("re-acquire 2: %v", err)
+	}
+	r3()
+	r4()
 }
 
 func TestOSRunnerTimeoutKillsProcessGroup(t *testing.T) {
@@ -274,6 +280,9 @@ func TestJobManagerLifecycleAndRingBuffer(t *testing.T) {
 func TestWorkspaceOperationsAndTraversalRejection(t *testing.T) {
 	fr := &fakeRunner{
 		runFn: func(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, []byte, int, error) {
+			if len(args) >= 3 && args[2] == "realpath" {
+				return []byte(args[len(args)-1] + "\n"), nil, 0, nil
+			}
 			if len(args) >= 3 && args[2] == "head" {
 				return []byte("hello-world"), nil, 0, nil
 			}
@@ -315,5 +324,183 @@ func TestWorkspaceOperationsAndTraversalRejection(t *testing.T) {
 	logPath, err := rt.SaveLog(context.Background(), "aits-acme", "exec-42", "full raw output")
 	if err != nil || logPath != "/workspace/mcp-logs/exec-42.log" {
 		t.Fatalf("SaveLog failed: %q err=%v", logPath, err)
+	}
+}
+
+func TestWorkspaceSymlinkEscapeRejection(t *testing.T) {
+	var ranAction bool
+	fr := &fakeRunner{
+		runFn: func(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, []byte, int, error) {
+			if len(args) >= 3 && args[2] == "realpath" {
+				target := args[len(args)-1]
+				switch target {
+				case "/workspace/escape_read":
+					return []byte("/etc/passwd\n"), nil, 0, nil
+				case "/workspace/escape_write":
+					return []byte("/etc/cron.d/pwn\n"), nil, 0, nil
+				case "/workspace/escape_list":
+					return []byte("/etc\n"), nil, 0, nil
+				}
+			}
+			ranAction = true
+			return nil, nil, 0, nil
+		},
+	}
+	rt := NewRuntime("docker", fr)
+
+	if _, _, err := rt.WorkspaceRead(context.Background(), "aits-acme", "escape_read", 1024); err == nil {
+		t.Fatal("expected symlink escape rejection on WorkspaceRead")
+	}
+	if _, err := rt.WorkspaceWrite(context.Background(), "aits-acme", "escape_write", "evil"); err == nil {
+		t.Fatal("expected symlink escape rejection on WorkspaceWrite")
+	}
+	if _, err := rt.WorkspaceList(context.Background(), "aits-acme", "escape_list"); err == nil {
+		t.Fatal("expected symlink escape rejection on WorkspaceList")
+	}
+	if ranAction {
+		t.Fatal("file operation should never execute after realpath escape detection")
+	}
+}
+
+func TestRuntimeExecTimeoutWrapper(t *testing.T) {
+	fr := &fakeRunner{}
+	rt := NewRuntime("docker", fr)
+
+	cmdWithQuotes := `echo 'hello "world"' && printf "$HOME"`
+	if _, err := rt.Exec(context.Background(), ExecRequest{
+		Container:  "aits-acme",
+		Command:    cmdWithQuotes,
+		WorkingDir: "/workspace",
+		Timeout:    15 * time.Second,
+	}); err != nil {
+		t.Fatalf("Exec with timeout: %v", err)
+	}
+	call := fr.calls[0]
+	if call[len(call)-1] != cmdWithQuotes {
+		t.Fatalf("expected raw command as positional $1, got %q", call[len(call)-1])
+	}
+	if !strings.Contains(strings.Join(call, " "), "timeout -k 5 15 sh -c") {
+		t.Fatalf("expected timeout wrapper in args: %v", call)
+	}
+
+	if _, err := rt.Exec(context.Background(), ExecRequest{
+		Container: "aits-acme",
+		Command:   "id",
+	}); err != nil {
+		t.Fatalf("Exec without timeout: %v", err)
+	}
+	callNoTimeout := fr.calls[1]
+	if strings.Contains(strings.Join(callNoTimeout, " "), "timeout -k") {
+		t.Fatalf("unexpected timeout wrapper when Timeout==0: %v", callNoTimeout)
+	}
+}
+
+func TestOSRunnerRunWithStdin(t *testing.T) {
+	stdout, stderr, code, err := (OSRunner{}).RunWithStdin(context.Background(), strings.NewReader("payload-123\n"), "cat")
+	if err != nil || code != 0 || string(stdout) != "payload-123\n" || len(stderr) != 0 {
+		t.Fatalf("RunWithStdin unexpected result: stdout=%q stderr=%q code=%d err=%v", stdout, stderr, code, err)
+	}
+}
+
+func TestOSRunnerStartAndKillProcessGroup(t *testing.T) {
+	pidFile := filepath.Join(t.TempDir(), "bg.pid")
+	var outBuf, errBuf bytes.Buffer
+	script := "sleep 30 & echo $! > " + pidFile + "; wait"
+
+	proc, err := (OSRunner{}).Start(context.Background(), &outBuf, &errBuf, "sh", "-c", script)
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	// Wait until grandchild PID is written.
+	var pid int
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if data, readErr := os.ReadFile(pidFile); readErr == nil {
+			if p, convErr := strconv.Atoi(strings.TrimSpace(string(data))); convErr == nil && p > 0 {
+				pid = p
+				break
+			}
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if pid == 0 {
+		_ = proc.Kill()
+		t.Fatal("grandchild pid file was not written")
+	}
+
+	if err := proc.Kill(); err != nil {
+		t.Fatalf("Kill failed: %v", err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		_, _ = proc.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("proc.Wait hung after Kill")
+	}
+
+	time.Sleep(50 * time.Millisecond)
+	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
+		statusBytes, _ := os.ReadFile(filepath.Join("/proc", strconv.Itoa(pid), "status"))
+		if !strings.Contains(string(statusBytes), "State:\tZ") {
+			_ = syscall.Kill(pid, syscall.SIGKILL)
+			t.Fatalf("grandchild pid %d survived osProcess.Kill", pid)
+		}
+	}
+}
+
+func TestJobManagerEvictsOldestCompletedJobs(t *testing.T) {
+	fr := &fakeRunner{
+		startFn: func(ctx context.Context, stdout, stderr io.Writer, name string, args ...string) (Process, error) {
+			done := make(chan struct{})
+			close(done)
+			return &mockProcess{stdout: stdout, stderr: stderr, done: done}, nil
+		},
+	}
+	rt := NewRuntime("docker", fr)
+	pool := NewPool(16, 10*time.Second, 30*time.Second)
+	jm := NewJobManager(rt, pool, 256)
+	defer jm.Close()
+
+	total := maxCompletedJobs + 10
+	ids := make([]string, 0, total)
+	for i := 0; i < total; i++ {
+		id, err := jm.StartJob(context.Background(), ExecRequest{
+			Container: "aits-acme",
+			Command:   fmt.Sprintf("echo %d", i),
+		})
+		if err != nil {
+			t.Fatalf("StartJob %d: %v", i, err)
+		}
+		ids = append(ids, id)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		jm.mu.RLock()
+		n := len(jm.jobs)
+		jm.mu.RUnlock()
+		if n == maxCompletedJobs {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	jm.mu.RLock()
+	retained := len(jm.jobs)
+	jm.mu.RUnlock()
+	if retained != maxCompletedJobs {
+		t.Fatalf("expected %d retained jobs, got %d", maxCompletedJobs, retained)
+	}
+	if _, err := jm.PollJob(ids[0], 0, 0); err == nil {
+		t.Fatalf("expected oldest completed job %s to be evicted", ids[0])
+	}
+	if _, err := jm.PollJob(ids[len(ids)-1], 0, 0); err != nil {
+		t.Fatalf("expected newest completed job %s to be retained: %v", ids[len(ids)-1], err)
 	}
 }

@@ -172,4 +172,17 @@ func TestOpsecClientFailClosedOnErrors(t *testing.T) {
 	if sr, err := c2.Screen(ctx, "indirect_prompt_injection", "hello"); err == nil || !sr.Blocked || sr.Verdict != VerdictDeny {
 		t.Fatalf("expected fail-closed DENY on HTTP 404 screen, got %+v err=%v", sr, err)
 	}
+
+	// 3. HTTP 200 {} with empty verdict on /v1/screen must fail closed
+	emptyMux := http.NewServeMux()
+	emptyMux.HandleFunc("/v1/screen", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{}`))
+	})
+	emptySock := startMockUDSOracle(t, emptyMux)
+	c3, _ := NewOpsecClient(emptySock, time.Second)
+	if sr, err := c3.Screen(ctx, "indirect_prompt_injection", "hello"); err == nil || !sr.Blocked || sr.Verdict != VerdictDeny {
+		t.Fatalf("expected fail-closed DENY on empty 200 {} screen response, got %+v err=%v", sr, err)
+	}
 }

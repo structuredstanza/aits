@@ -2,7 +2,6 @@ package config
 
 import (
 	"fmt"
-	"sort"
 	"strconv"
 	"strings"
 )
@@ -427,85 +426,6 @@ func QuoteYAMLString(s string) string {
 		return strconv.Quote(s)
 	}
 	return s
-}
-
-// FormatYAML serializes a map[string]any into deterministic indented YAML.
-func FormatYAML(m map[string]any) string {
-	var b strings.Builder
-	writeYAMLMap(&b, m, 0)
-	return b.String()
-}
-
-func writeYAMLMap(b *strings.Builder, m map[string]any, indent int) {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	prefix := strings.Repeat(" ", indent)
-	for _, k := range keys {
-		v := m[k]
-		switch val := v.(type) {
-		case nil:
-			fmt.Fprintf(b, "%s%s: null\n", prefix, QuoteYAMLString(k))
-		case map[string]any:
-			if len(val) == 0 {
-				fmt.Fprintf(b, "%s%s: {}\n", prefix, QuoteYAMLString(k))
-			} else {
-				fmt.Fprintf(b, "%s%s:\n", prefix, QuoteYAMLString(k))
-				writeYAMLMap(b, val, indent+2)
-			}
-		case map[string]string:
-			if len(val) == 0 {
-				fmt.Fprintf(b, "%s%s: {}\n", prefix, QuoteYAMLString(k))
-			} else {
-				fmt.Fprintf(b, "%s%s:\n", prefix, QuoteYAMLString(k))
-				sub := make(map[string]any, len(val))
-				for sk, sv := range val {
-					sub[sk] = sv
-				}
-				writeYAMLMap(b, sub, indent+2)
-			}
-		case []any:
-			if len(val) == 0 {
-				fmt.Fprintf(b, "%s%s: []\n", prefix, QuoteYAMLString(k))
-			} else {
-				fmt.Fprintf(b, "%s%s:\n", prefix, QuoteYAMLString(k))
-				for _, item := range val {
-					fmt.Fprintf(b, "%s  - %s\n", prefix, formatYAMLScalar(item))
-				}
-			}
-		case []string:
-			if len(val) == 0 {
-				fmt.Fprintf(b, "%s%s: []\n", prefix, QuoteYAMLString(k))
-			} else {
-				fmt.Fprintf(b, "%s%s:\n", prefix, QuoteYAMLString(k))
-				for _, item := range val {
-					fmt.Fprintf(b, "%s  - %s\n", prefix, QuoteYAMLString(item))
-				}
-			}
-		default:
-			fmt.Fprintf(b, "%s%s: %s\n", prefix, QuoteYAMLString(k), formatYAMLScalar(val))
-		}
-	}
-}
-
-func formatYAMLScalar(v any) string {
-	switch t := v.(type) {
-	case string:
-		return QuoteYAMLString(t)
-	case bool:
-		if t {
-			return "true"
-		}
-		return "false"
-	case int:
-		return strconv.Itoa(t)
-	case int64:
-		return strconv.FormatInt(t, 10)
-	default:
-		return QuoteYAMLString(fmt.Sprint(t))
-	}
 }
 
 // Helper extractors for typed access to parsed YAML maps.

@@ -153,7 +153,7 @@ func ValidateWorkspacePath(raw string) (string, error) {
 		return "", errors.New("path contains NUL byte")
 	}
 	raw = strings.TrimSpace(raw)
-	if raw == "" || raw == "." || raw == "/" && false {
+	if raw == "" || raw == "." {
 		return WorkspaceRoot, nil
 	}
 

@@ -257,3 +257,19 @@ rules:
 		t.Fatalf("expected timeout error recorded in manifest, got %+v", manifest)
 	}
 }
+
+func TestRunBoundedCommandKillsProcessGroupOnTimeout(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 150*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err := runBoundedCommand(ctx, "sleep 30 | cat")
+	elapsed := time.Since(start)
+
+	if err == nil {
+		t.Fatal("expected error when subshell pipeline times out")
+	}
+	if elapsed > 1200*time.Millisecond {
+		t.Fatalf("runBoundedCommand hung on pipeline timeout: elapsed=%v", elapsed)
+	}
+}

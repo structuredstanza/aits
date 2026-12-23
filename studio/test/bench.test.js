@@ -4,6 +4,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const http = require('node:http');
 const os = require('node:os');
 const path = require('node:path');
 const Module = require('node:module');
@@ -11,7 +12,8 @@ const Module = require('node:module');
 const { BenchStore } = require('../src/projects');
 const { BUILTIN_PERSONAS, buildSystemPrompt } = require('../src/personas');
 const { listProviderModels } = require('../src/providers');
-const { buildTargetEnvironment, inferSubnet } = require('../src/targetMap');
+const { buildTargetEnvironment, readNdjsonSafe, inferSubnet } = require('../src/targetMap');
+const { createStandaloneServer } = require('../bin/aits-bench-web');
 
 test('BenchStore deleteRoom, deleteSession, and addTargetHost persist atomically', () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aits-bench-store-'));
@@ -180,6 +182,86 @@ test('buildTargetEnvironment merges aits-hist, Kill-Chain, Trace logs, and Oracl
     assert.equal(dc.status, 'compromised');
     assert.ok(env.edges.some((e) => e.kind === 'pivot' && e.from === web.id && e.to === dc.id));
     assert.match(env.creds[0].secretPreview, /^Su•+$/);
+    assert.equal('secretRaw' in env.creds[0], false, 'buildTargetEnvironment must never include secretRaw');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('targetMap deduplicates IP+hostname hosts, prioritizes Kill-Chain node.target over detail IP, and tail-reads NDJSON', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aits-bench-tmap-dedupe-'));
+  try {
+    const histPath = path.join(tmpDir, '.aits-history.json');
+    fs.writeFileSync(histPath, JSON.stringify({
+      version: 1,
+      hosts: [
+        { id: 'H1', ip: '10.10.20.10', hostname: 'dc01.acme.local', role: 'DC' }
+      ],
+      creds: []
+    }));
+
+    const env = buildTargetEnvironment({
+      historyPaths: [histPath],
+      traceLogPaths: [],
+      auditLogPath: path.join(tmpDir, 'missing.ndjson'),
+      killChain: [
+        {
+          id: 'kc_dc',
+          stage: 'credential-access',
+          target: 'dc01.acme.local',
+          title: 'Kerberoast on DC01',
+          detail: 'Pivoted from jumpbox 10.10.99.5 to extract TGS'
+        }
+      ]
+    });
+
+    assert.equal(env.hosts.length, 1, 'IP+hostname host and Kill-Chain hostname target must merge into one host card');
+    assert.equal(env.hosts[0].ip, '10.10.20.10');
+    assert.equal(env.hosts[0].hostname, 'dc01.acme.local');
+    assert.ok(env.hosts[0].stages.includes('credential-access'));
+    assert.ok(!env.hosts.some((h) => h.ip === '10.10.99.5'), 'Kill-Chain node.target must take precedence over IP in detail');
+
+    // Tail read > 256 KiB NDJSON file: ignores early lines before tail window and skips partial first line cleanly
+    const bigNdjson = path.join(tmpDir, 'big.ndjson');
+    const pad = 'x'.repeat(200);
+    const lines = [JSON.stringify({ idx: 0, marker: 'EARLY_RECORD', pad })];
+    for (let i = 1; i <= 1500; i += 1) {
+      lines.push(JSON.stringify({ idx: i, pad }));
+    }
+    lines.push(JSON.stringify({ idx: 9999, marker: 'TAIL_RECORD' }));
+    fs.writeFileSync(bigNdjson, lines.join('\n') + '\n');
+    assert.ok(fs.statSync(bigNdjson).size > 256 * 1024, 'Fixture NDJSON must exceed 256 KiB tail window');
+
+    const parsed = readNdjsonSafe(bigNdjson, 100);
+    assert.ok(parsed.length > 0 && parsed.length <= 100);
+    assert.equal(parsed[parsed.length - 1].marker, 'TAIL_RECORD');
+    assert.ok(!parsed.some((r) => r.marker === 'EARLY_RECORD'), 'Tail read must not load lines before the 256 KiB tail');
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('BenchStore.appendMessage caps individual message length at 64 KiB and session history at 500 messages', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aits-bench-cap-'));
+  try {
+    const store = new BenchStore(tmpDir);
+    const proj = store.createProject({ name: 'Long Op' });
+    const room = store.createRoom(proj.id, 'Main');
+    const sess = store.createSession(proj.id, room.id, { title: 'S1' });
+
+    const huge = 'A'.repeat(70 * 1024);
+    const entry = store.appendMessage(sess.id, { role: 'tool', content: huge });
+    assert.ok(entry.content.length < 66 * 1024);
+    assert.ok(entry.content.endsWith('\n[truncated]'));
+
+    for (let i = 0; i < 510; i += 1) {
+      store.appendMessage(sess.id, { role: 'user', content: `msg-${i}` });
+    }
+    const updated = store.getSession(sess.id);
+    assert.ok(updated);
+    assert.equal(updated.messages.length, 500);
+    assert.equal(updated.messages[updated.messages.length - 1].content, 'msg-509');
+    assert.equal(updated.messages[0].content, 'msg-10');
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
@@ -228,6 +310,10 @@ test('BenchController handles deleteRoom, deleteSession, saveApiKey + probeModel
 
     const controller = new BenchController(context, {
       workspaceDir: '',
+      mcpBridge: {
+        listContainers: async () => [],
+        stop: async () => {}
+      },
       llmRouter: {
         chat: async () => ({ content: 'ok' }),
         listModels: async (provider) => ({ provider, models: ['claude-sonnet-4-5'], live: true })
@@ -260,10 +346,223 @@ test('BenchController handles deleteRoom, deleteSession, saveApiKey + probeModel
     });
     const afterTarget = controller.buildStateSnapshot();
     assert.ok(afterTarget.targetMap.hosts.some((h) => h.ip === '10.10.30.5'));
+
+    // selectProject rebuilds Target Map for the selected project
+    const firstProjId = controller.activeProjectId;
+    await controller.handleWebviewMessage({ type: 'createProject', name: 'Second Engagement' });
+    const secondProjId = controller.activeProjectId;
+    assert.notEqual(secondProjId, firstProjId);
+    await controller.handleWebviewMessage({
+      type: 'addTargetHost',
+      target: { ip: '10.20.40.8', hostname: 'db02.corp' }
+    });
+    assert.ok(controller.buildStateSnapshot().targetMap.hosts.some((h) => h.ip === '10.20.40.8'));
+    assert.ok(!controller.buildStateSnapshot().targetMap.hosts.some((h) => h.ip === '10.10.30.5'));
+
+    await controller.handleWebviewMessage({ type: 'selectProject', projectId: firstProjId });
+    const switchedSnap = controller.buildStateSnapshot();
+    assert.ok(switchedSnap.targetMap.hosts.some((h) => h.ip === '10.10.30.5'));
+    assert.ok(!switchedSnap.targetMap.hosts.some((h) => h.ip === '10.20.40.8'));
+
+    // ready & refreshAll sync opsecClient.status() cleanly and handle unreachable gracefully
+    let failOracle = false;
+    controller.opsecClient = {
+      socketPath: '/tmp/fake.sock',
+      isConfigured: () => true,
+      status: async () => {
+        if (failOracle) throw new Error('ECONNREFUSED');
+        return { posture: 'stealth', judge_enabled: true, kb_rule_count: 42, vpn_ok: true, roe_loaded: true };
+      }
+    };
+    await controller.handleWebviewMessage({ type: 'ready' });
+    let oSnap = controller.buildStateSnapshot().oracle;
+    assert.equal(oSnap.posture, 'stealth');
+    assert.equal(oSnap.judgeEnabled, true);
+    assert.equal(oSnap.kbRuleCount, 42);
+    assert.equal(oSnap.vpnOk, true);
+    assert.equal(oSnap.coverageStatus, 'ROE LOADED');
+
+    failOracle = true;
+    await controller.refreshAll();
+    oSnap = controller.buildStateSnapshot().oracle;
+    assert.equal(oSnap.coverageStatus, 'OFFLINE');
   } finally {
     Module._resolveFilename = originalResolve;
     delete require.cache[fakeId];
     delete require.cache[require.resolve('../src/extension')];
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Helper to issue raw HTTP requests against a local test server.
+ * @param {{ port: number, method: string, path: string, headers?: Record<string, string>, body?: string }} reqOpts
+ * @returns {Promise<{ status: number, body: string }>}
+ */
+function rawHttpRequest(reqOpts) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        host: '127.0.0.1',
+        port: reqOpts.port,
+        method: reqOpts.method,
+        path: reqOpts.path,
+        agent: false,
+        headers: reqOpts.headers || {}
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (c) => chunks.push(c));
+        res.on('end', () => resolve({ status: res.statusCode || 0, body: Buffer.concat(chunks).toString('utf8') }));
+      }
+    );
+    req.on('error', reject);
+    if (reqOpts.body !== undefined) {
+      req.write(reqOpts.body);
+    }
+    req.end();
+  });
+}
+
+test('createStandaloneServer enforces HTTP hardening, Oracle toggles, masked creds, and on-demand revealCred', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aits-bench-web-'));
+  const aitsHome = path.join(tmpDir, '.aits');
+  const workspaceDir = path.join(tmpDir, 'ws');
+  fs.mkdirSync(workspaceDir, { recursive: true });
+  fs.writeFileSync(path.join(workspaceDir, '.aits-history.json'), JSON.stringify({
+    version: 1,
+    hosts: [{ id: 'H1', ip: '10.10.20.10', hostname: 'dc01.acme.local', role: 'DC' }],
+    creds: [{ id: 'C1', username: 'svc_sql', password: 'UltraSecretPassword!99', domain: 'acme.local', service: 'MSSQL' }]
+  }));
+
+  const server = createStandaloneServer({
+    host: '127.0.0.1',
+    port: 0,
+    workspaceDir,
+    aitsHome,
+    listContainers: async () => [],
+    llmRouter: {
+      chat: async () => ({ content: 'Run check:\n```bash\nwhoami\n```' }),
+      listModels: async (p) => ({ provider: p, models: ['llama3.1'], live: true }),
+      setOracleEnabled() {}
+    }
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = /** @type {import('node:net').AddressInfo} */ (server.address());
+  const port = addr.port;
+  const hostHeader = `127.0.0.1:${port}`;
+
+  try {
+    // 1. Wrong Host header -> 403
+    const badHost = await rawHttpRequest({
+      port,
+      method: 'GET',
+      path: '/',
+      headers: { Host: `evil.attacker:${port}` }
+    });
+    assert.equal(badHost.status, 403);
+
+    // 2. Malformed URL -> 400
+    const badUrl = await rawHttpRequest({
+      port,
+      method: 'GET',
+      path: 'http://[invalid',
+      headers: { Host: hostHeader }
+    });
+    assert.equal(badUrl.status, 400);
+
+    // 3. CSRF wrong Origin on POST /api/message -> 403
+    const badOrigin = await rawHttpRequest({
+      port,
+      method: 'POST',
+      path: '/api/message',
+      headers: {
+        Host: hostHeader,
+        Origin: 'https://evil.example',
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ type: 'ready' })
+    });
+    assert.equal(badOrigin.status, 403);
+
+    // 4. Non-JSON Content-Type -> 415
+    const badCt = await rawHttpRequest({
+      port,
+      method: 'POST',
+      path: '/api/message',
+      headers: {
+        Host: hostHeader,
+        Origin: `http://${hostHeader}`,
+        'Content-Type': 'text/plain'
+      },
+      body: 'hello'
+    });
+    assert.equal(badCt.status, 415);
+
+    // 5. Oversized payload (> 1 MiB) -> 413
+    const hugeBody = JSON.stringify({ type: 'ready', pad: 'x'.repeat(1024 * 1024 + 64) });
+    const tooBig = await rawHttpRequest({
+      port,
+      method: 'POST',
+      path: '/api/message',
+      headers: {
+        Host: hostHeader,
+        Origin: `http://${hostHeader}`,
+        'Content-Type': 'application/json',
+        'Content-Length': String(Buffer.byteLength(hugeBody))
+      },
+      body: hugeBody
+    });
+    assert.equal(tooBig.status, 413);
+
+    /** @param {any} msg */
+    const postApi = async (msg) => {
+      const body = JSON.stringify(msg);
+      const r = await rawHttpRequest({
+        port,
+        method: 'POST',
+        path: '/api/message',
+        headers: {
+          Host: hostHeader,
+          Origin: `http://${hostHeader}`,
+          'Content-Type': 'application/json',
+          'Content-Length': String(Buffer.byteLength(body))
+        },
+        body
+      });
+      assert.equal(r.status, 200);
+      return JSON.parse(r.body).messages;
+    };
+
+    // 6. ready stateUpdate must never contain secretRaw or plaintext credential password
+    const readyMsgs = await postApi({ type: 'ready' });
+    const stateMsg = readyMsgs.find((m) => m.type === 'stateUpdate');
+    assert.ok(stateMsg);
+    assert.ok(!JSON.stringify(stateMsg).includes('UltraSecretPassword!99'), 'Plaintext password must never be broadcast in stateUpdate');
+    assert.ok(!JSON.stringify(stateMsg).includes('secretRaw'), 'secretRaw must not exist in stateUpdate');
+    assert.equal(stateMsg.state.targetMap.creds.length, 1);
+    assert.equal(stateMsg.state.targetMap.creds[0].id, 'C1');
+
+    // 7. revealCred returns ONLY that credential's secret on demand
+    const revealMsgs = await postApi({ type: 'revealCred', credId: 'C1' });
+    assert.deepEqual(revealMsgs, [{ type: 'credRevealed', credId: 'C1', secret: 'UltraSecretPassword!99' }]);
+
+    const unknownReveal = await postApi({ type: 'revealCred', credId: 'NO_SUCH_CRED' });
+    assert.deepEqual(unknownReveal, [{ type: 'credRevealed', credId: 'NO_SUCH_CRED', secret: '' }]);
+
+    // 8. /oracle off and /oracle tier2 on slash commands work in standalone mode
+    const sessionId = stateMsg.state.projects[0].rooms[0].sessions[0].id;
+    const offMsgs = await postApi({ type: 'sendPrompt', sessionId, prompt: '/oracle off' });
+    const offState = offMsgs.find((m) => m.type === 'stateUpdate');
+    assert.equal(offState.state.oracle.enabled, false);
+
+    const tier2Msgs = await postApi({ type: 'sendPrompt', sessionId, prompt: '/oracle tier2 on' });
+    const tier2State = tier2Msgs.find((m) => m.type === 'stateUpdate');
+    assert.equal(tier2State.state.oracle.judgeEnabled, true);
+  } finally {
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

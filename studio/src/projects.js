@@ -60,6 +60,9 @@ const crypto = require('node:crypto');
  * @property {string} timestamp
  */
 
+const MAX_MESSAGE_CHARS = 64 * 1024;
+const MAX_MESSAGES_PER_SESSION = 500;
+
 const ALLOWED_SESSION_PATCH_KEYS = new Set([
   'title',
   'provider',
@@ -321,15 +324,21 @@ class BenchStore {
     if (!session) {
       throw new Error(`Session not found: ${sessionId}`);
     }
+    let content = String(msg.content || '');
+    if (content.length > MAX_MESSAGE_CHARS) {
+      content = `${content.slice(0, MAX_MESSAGE_CHARS)}\n[truncated]`;
+    }
     const entry = {
-      id: generateId('msg'),
+      ...msg,
+      id: msg.id || generateId('msg'),
       role: msg.role || 'user',
-      content: String(msg.content || ''),
-      timestamp: msg.timestamp || new Date().toISOString(),
-      ...msg
+      content,
+      timestamp: msg.timestamp || new Date().toISOString()
     };
-    if (!entry.id) entry.id = generateId('msg');
     session.messages.push(entry);
+    if (session.messages.length > MAX_MESSAGES_PER_SESSION) {
+      session.messages.splice(0, session.messages.length - MAX_MESSAGES_PER_SESSION);
+    }
     session.updatedAt = new Date().toISOString();
     this.save();
     return entry;

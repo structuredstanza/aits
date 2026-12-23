@@ -472,9 +472,6 @@ async function evaluateCommandWithOracle({
 
 module.exports = {
   MODES,
-  HARD_SAFETY_FLOOR,
   evaluateCommand,
-  evaluateCommandWithOracle,
-  checkCommandScope,
-  extractTargets
+  evaluateCommandWithOracle
 };

@@ -671,3 +671,29 @@ func TestTaxonomy_CommandPositionPrefixesAndModifiers(t *testing.T) {
 		}
 	}
 }
+
+func TestSubshellCommandUnwrapping(t *testing.T) {
+	idx := DefaultIndex()
+	cases := []struct {
+		name     string
+		cmd      string
+		minNoise int
+	}{
+		{"bash_c_masscan", `bash -c "masscan 10.10.20.14 -p1-65535 --rate 10000"`, 85},
+		{"sh_c_masscan", `sh -c 'masscan 10.10.20.14 -p80 --rate 5000'`, 85},
+		{"nested_subshell", `bash -c "sh -c 'masscan 10.10.20.14 -p1-65535 --rate 10000'"`, 85},
+		{"cmd_exe_slash_c", `cmd.exe /c "masscan 10.10.20.14 -p1-65535 --rate 10000"`, 85},
+		{"pwsh_command", `pwsh -Command "masscan 10.10.20.14 -p1-65535 --rate 10000"`, 85},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			matches := idx.AnalyzeCommand(tc.cmd)
+			if len(matches) == 0 {
+				t.Fatalf("command %q: expected matches, got 0", tc.cmd)
+			}
+			if matches[0].NoiseScore < tc.minNoise {
+				t.Fatalf("command %q: top noise = %d (%s), want >= %d", tc.cmd, matches[0].NoiseScore, matches[0].ID, tc.minNoise)
+			}
+		})
+	}
+}

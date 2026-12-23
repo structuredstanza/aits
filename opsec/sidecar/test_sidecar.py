@@ -247,6 +247,10 @@ class SidecarServerTests(unittest.TestCase):
         self.assertAlmostEqual(cfg.tau_low, 0.3587, places=4)
         self.assertAlmostEqual(cfg.tau_high, 0.6461, places=4)
 
+    def test_socket_hygiene_defaults(self) -> None:
+        self.assertEqual(server.SidecarHTTPHandler.timeout, 5.0)
+        self.assertEqual(server.ThreadingUnixHTTPServer.request_queue_size, 64)
+
 
 if __name__ == "__main__":
     unittest.main()

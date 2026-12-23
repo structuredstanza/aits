@@ -116,6 +116,15 @@ func EphemeralName(image string, exists func(string) bool) string {
 	return fmt.Sprintf("%s-%d", base, time.Now().Unix()%10000)
 }
 
+// RandomEphemeralName returns "<base>-temp-<6hex>" to break create-time races.
+func RandomEphemeralName(image string) string {
+	var b [3]byte
+	if _, err := rand.Read(b[:]); err == nil {
+		return fmt.Sprintf("%s-temp-%02x%02x%02x", ImageBaseName(image), b[0], b[1], b[2])
+	}
+	return fmt.Sprintf("%s-temp-%d", ImageBaseName(image), time.Now().UnixNano()%1000000)
+}
+
 // DefaultEngagementName returns a compact default name like "ad-1506" for unnamed persistent launches.
 func DefaultEngagementName(image string, now time.Time) string {
 	return fmt.Sprintf("%s-%s", ImageBaseName(image), now.Format("1504"))
@@ -391,7 +400,10 @@ func (m *Manager) BuildRunSpec(opts StartOptions) (*runtime.RunSpec, *Engagement
 
 	// Auto-wire host AITS Oracle UDS socket, audit log, and RoE when present under ~/.aits
 	// so in-container /oracle and aits-topbar render live Oracle telemetry out of the box.
-	aitsHomeDir := filepath.Dir(m.Config.Paths.Workspaces)
+	aitsHomeDir := strings.TrimSpace(m.Config.Paths.BaseDir)
+	if aitsHomeDir == "" && m.Config.Paths.Workspaces != "" {
+		aitsHomeDir = filepath.Dir(m.Config.Paths.Workspaces)
+	}
 	if aitsHomeDir != "" {
 		opsecSock := filepath.Join(aitsHomeDir, "opsec.sock")
 		if fi, err := m.Stat(opsecSock); err == nil && (fi.Mode()&os.ModeSocket != 0 || !fi.IsDir()) {
@@ -823,18 +835,12 @@ func interactiveShellCommand(preferred string, useTmux bool) []string {
 	if pref == "" {
 		pref = "/usr/bin/fish"
 	}
-	fallback := fmt.Sprintf(
-		`for s in %q /usr/bin/fish /bin/fish /usr/bin/zsh /bin/zsh /bin/bash /bin/sh; do [ -x "$s" ] && exec "$s"; done; exec /bin/sh`,
-		pref,
-	)
+	const fallback = `for s in "$1" /usr/bin/fish /bin/fish /usr/bin/zsh /bin/zsh /bin/bash /bin/sh; do [ -n "$s" ] && [ -x "$s" ] && exec "$s"; done; exec /bin/sh`
 	if !useTmux {
-		return []string{"/bin/sh", "-c", fallback}
+		return []string{"/bin/sh", "-c", fallback, "_", pref}
 	}
-	script := fmt.Sprintf(
-		`if command -v tmux >/dev/null 2>&1 && [ -z "$TMUX" ]; then exec tmux new-session -A -s aits; fi; %s`,
-		fallback,
-	)
-	return []string{"/bin/sh", "-c", script}
+	const script = `if command -v tmux >/dev/null 2>&1 && [ -z "$TMUX" ]; then if [ -n "$1" ] && [ -x "$1" ]; then SHELL="$1"; export SHELL; fi; exec tmux new-session -A -s aits; fi; ` + fallback
+	return []string{"/bin/sh", "-c", script, "_", pref}
 }
 
 func (m *Manager) Stop(ctx context.Context, name string) error {

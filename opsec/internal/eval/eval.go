@@ -139,6 +139,7 @@ type Evaluator struct {
 
 	mu              sync.Mutex
 	lastReceiptHash string
+	receiptSeeded   bool
 	burstMu         sync.Mutex
 	burstTimestamps []time.Time
 }
@@ -208,9 +209,7 @@ func (e *Evaluator) Evaluate(req Request) Response {
 			resp.Posture = string(e.RoE.Posture)
 			resp.Threshold = e.RoE.Posture.MaxNoiseScore()
 		}
-		receipt := e.buildReceipt(resp.DecisionID, now, roeHash, resp.ContextHash, caller, resp.Verdict, resp.NoiseScore, resp.MitreIDs)
-		resp.Receipt = receipt
-		e.appendAuditLog(receipt, req)
+		resp.Receipt = e.recordReceipt(resp.DecisionID, now, roeHash, resp.ContextHash, caller, resp.Verdict, resp.NoiseScore, resp.MitreIDs, req)
 		return resp
 	}
 
@@ -478,9 +477,14 @@ func ComputeReceiptHash(r DecisionReceipt, prevHash string) string {
 	return hex.EncodeToString(sum[:])
 }
 
-func (e *Evaluator) buildReceipt(id string, now time.Time, roeHash, contextHash, caller string, verdict Verdict, noise int, mitre []string) DecisionReceipt {
+func (e *Evaluator) recordReceipt(id string, now time.Time, roeHash, contextHash, caller string, verdict Verdict, noise int, mitre []string, req Request) DecisionReceipt {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+
+	if !e.receiptSeeded && e.lastReceiptHash == "" && strings.TrimSpace(e.AuditLogPath) != "" {
+		e.seedLastReceiptHashLocked()
+	}
+	e.receiptSeeded = true
 
 	r := DecisionReceipt{
 		DecisionID:  id,
@@ -494,15 +498,35 @@ func (e *Evaluator) buildReceipt(id string, now time.Time, roeHash, contextHash,
 	}
 	r.ReceiptHash = ComputeReceiptHash(r, e.lastReceiptHash)
 	e.lastReceiptHash = r.ReceiptHash
+	e.appendAuditLogLocked(r, req)
 	return r
 }
 
-func (e *Evaluator) appendAuditLog(receipt DecisionReceipt, req Request) {
+func (e *Evaluator) seedLastReceiptHashLocked() {
+	raw, err := os.ReadFile(e.AuditLogPath)
+	if err != nil {
+		return
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		var rec struct {
+			ReceiptHash string `json:"receipt_hash"`
+		}
+		if json.Unmarshal([]byte(line), &rec) == nil && rec.ReceiptHash != "" {
+			e.lastReceiptHash = rec.ReceiptHash
+			return
+		}
+	}
+}
+
+func (e *Evaluator) appendAuditLogLocked(receipt DecisionReceipt, req Request) {
 	if strings.TrimSpace(e.AuditLogPath) == "" {
 		return
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
 
 	dir := filepath.Dir(e.AuditLogPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -565,7 +589,7 @@ func checkHardSafetyFloor(command string) (string, bool) {
 var (
 	reCIDRToken   = regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)/(?:3[0-2]|[12]?\d)\b`)
 	reIPv4Token   = regexp.MustCompile(`\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b`)
-	reURLToken    = regexp.MustCompile(`(?i)\b(?:https?|ldap|ldaps|smb|rdp|ssh|ftp|winrm|mssql|postgres|mysql)://[^\s'"<>]+`)
+	reURLToken    = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.-]*://[^\s'"<>]+`)
 	reAtTarget    = regexp.MustCompile(`@([a-zA-Z0-9][a-zA-Z0-9\-]*(?:\.[a-zA-Z0-9][a-zA-Z0-9\-]*)+)`)
 	reDomainToken = regexp.MustCompile(`\b([a-zA-Z0-9][a-zA-Z0-9\-]*(?:\.[a-zA-Z0-9][a-zA-Z0-9\-]*)+)\b`)
 )
@@ -601,8 +625,8 @@ var knownDNSTLDs = map[string]bool{
 // CLI flags whose immediate next argument is a local file path, wordlist, or output format
 // rather than a remote target hostname.
 var fileValueFlags = map[string]bool{
-	"-f": true, "-o": true, "-oa": true, "-on": true, "-ox": true, "-og": true,
-	"-il": true, "-w": true, "-r": true, "--file": true, "--output": true, "--out": true,
+	"-o": true, "-oa": true, "-on": true, "-ox": true, "-og": true,
+	"-il": true, "-w": true, "--file": true, "--output": true, "--out": true,
 	"--wordlist": true, "--config": true, "--input": true, "--cert": true, "--key": true,
 	"--cacert": true, "--kubeconfig": true, "-ojsonpath": true, "--output-file": true,
 }
@@ -620,20 +644,17 @@ func checkScope(r *roe.RoE, command string, targetHosts []string) (bool, string)
 	}
 
 	// 2. Validate CIDRs in command
-	cmdWithoutCIDRs := reCIDRToken.ReplaceAllStringFunc(command, func(cidr string) string {
-		return cidr
-	})
 	for _, cidr := range reCIDRToken.FindAllString(command, -1) {
 		if ok, reason := r.IsCIDRAllowed(cidr); !ok {
 			return false, reason
 		}
 	}
 	// Strip CIDRs before scanning bare IPs so network base IP isn't double-checked as bare IP
-	stripped := reCIDRToken.ReplaceAllString(cmdWithoutCIDRs, " ")
+	stripped := reCIDRToken.ReplaceAllString(command, " ")
 
 	// 3. Validate URLs in command
 	for _, rawURL := range reURLToken.FindAllString(stripped, -1) {
-		u, err := url.Parse(rawURL)
+		u, err := url.Parse(strings.TrimRight(rawURL, "),;\"'"))
 		if err != nil || u.Hostname() == "" {
 			continue
 		}
@@ -691,23 +712,85 @@ func checkScope(r *roe.RoE, command string, targetHosts []string) (bool, string)
 			continue
 		}
 		clean := strings.Trim(tok, `"'(),;`)
-		if clean == "" || strings.HasPrefix(clean, "-") || strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, ".") || strings.Contains(clean, "://") {
+		if clean == "" || strings.HasPrefix(clean, "-") || strings.HasPrefix(clean, ".") || strings.Contains(clean, "://") {
 			continue
+		}
+		// Check bare CIDRs (including IPv6 CIDRs like 2001:db8::/32) before path/port stripping.
+		if strings.Contains(clean, "/") {
+			if _, _, err := net.ParseCIDR(clean); err == nil {
+				if ok, reason := r.IsCIDRAllowed(clean); !ok {
+					return false, reason
+				}
+				continue
+			}
+		}
+		// Extract host from UNC/SMB paths (//host/share or \\host\share) and non-local host/path tokens.
+		if strings.HasPrefix(clean, "//") || strings.HasPrefix(clean, `\\`) {
+			rest := clean[2:]
+			if rest == "" || strings.HasPrefix(rest, "/") || strings.HasPrefix(rest, `\`) {
+				continue
+			}
+			if idx := strings.IndexAny(rest, `/\`); idx >= 0 {
+				rest = rest[:idx]
+			}
+			clean = rest
+		} else if strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "~") {
+			continue
+		} else if slashIdx := strings.IndexByte(clean, '/'); slashIdx > 0 {
+			if _, err := os.Stat(clean); err == nil {
+				continue
+			}
+			firstSeg := clean[:slashIdx]
+			if _, err := os.Stat(firstSeg); err == nil {
+				continue
+			}
+			clean = firstSeg
+		} else if strings.Contains(clean, `\`) {
+			continue
+		}
+		// Handle bracketed IPv6 literals ([2001:db8::1] or [2001:db8::1]:8080).
+		if strings.HasPrefix(clean, "[") {
+			if closeIdx := strings.IndexByte(clean, ']'); closeIdx > 1 {
+				if ip := net.ParseIP(clean[1:closeIdx]); ip != nil {
+					if !ip.IsLoopback() && !ip.IsUnspecified() {
+						if ok, reason := r.IsIPAllowed(ip); !ok {
+							return false, reason
+						}
+					}
+					continue
+				}
+			}
 		}
 		if strings.ContainsAny(clean, "[]{}=*$") {
 			continue
 		}
-		if idx := strings.LastIndex(clean, ":"); idx > 0 {
-			// Strip trailing :port if numeric
-			clean = clean[:idx]
-		}
 		if idx := strings.LastIndex(clean, "@"); idx >= 0 {
 			clean = clean[idx+1:]
 		}
-		if strings.Contains(clean, "/") || strings.Contains(clean, `\`) {
+		// Check bare IPs (including IPv6) before stripping :port, since IPv6 contains multiple colons.
+		if ip := parseIPToken(clean); ip != nil {
+			if !ip.IsLoopback() && !ip.IsUnspecified() {
+				if ok, reason := r.IsIPAllowed(ip); !ok {
+					return false, reason
+				}
+			}
 			continue
 		}
-		if net.ParseIP(clean) != nil {
+		if idx := strings.LastIndex(clean, ":"); idx > 0 && strings.Count(clean, ":") == 1 {
+			if isAllDigits(clean[idx+1:]) {
+				clean = clean[:idx]
+			}
+		}
+		if ip := net.ParseIP(clean); ip != nil {
+			if !ip.IsLoopback() && !ip.IsUnspecified() {
+				if ok, reason := r.IsIPAllowed(ip); !ok {
+					return false, reason
+				}
+			}
+			continue
+		}
+		clean = strings.TrimRight(clean, ".")
+		if clean == "" {
 			continue
 		}
 		if !reDomainToken.MatchString(clean) {
@@ -726,6 +809,29 @@ func checkScope(r *roe.RoE, command string, targetHosts []string) (bool, string)
 	}
 
 	return true, ""
+}
+
+func parseIPToken(tok string) net.IP {
+	if ip := net.ParseIP(tok); ip != nil {
+		return ip
+	}
+	// Strip IPv6 zone identifier (e.g. fe80::1%eth0).
+	if pct := strings.IndexByte(tok, '%'); pct > 0 {
+		return net.ParseIP(tok[:pct])
+	}
+	return nil
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func validateTarget(r *roe.RoE, target string) (bool, string) {
@@ -954,7 +1060,7 @@ func (e *Evaluator) Screen(ctx context.Context, head judge.Head, text string) Sc
 			res.Blocked = true
 		case judge.VerdictAsk:
 			res.Verdict = VerdictAsk
-			res.Blocked = false
+			res.Blocked = true
 		case judge.VerdictAllow:
 			res.Verdict = VerdictAllow
 			res.Blocked = false
@@ -963,7 +1069,7 @@ func (e *Evaluator) Screen(ctx context.Context, head judge.Head, text string) Sc
 			}
 		default:
 			res.Verdict = VerdictAsk
-			res.Blocked = false
+			res.Blocked = true
 			res.Reason = fmt.Sprintf("fail-closed: unexpected tier-2 verdict %q", jRes.Verdict)
 		}
 		return res

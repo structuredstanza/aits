@@ -336,3 +336,48 @@ func TestStart_EphemeralAutoPullAndCleanup(t *testing.T) {
 		t.Errorf("expected no pull when image already present locally, got %v", fr.pullCalls)
 	}
 }
+
+func TestInteractiveShellCommand_SafeQuotingAndTmuxShell(t *testing.T) {
+	payload := "$(touch /tmp/pwn)"
+	for _, useTmux := range []bool{false, true} {
+		cmd := interactiveShellCommand(payload, useTmux)
+		if len(cmd) != 5 || cmd[0] != "/bin/sh" || cmd[1] != "-c" || cmd[3] != "_" || cmd[4] != payload {
+			t.Fatalf("useTmux=%v unexpected argv: %#v", useTmux, cmd)
+		}
+		if strings.Contains(cmd[2], payload) {
+			t.Fatalf("useTmux=%v shell payload interpolated into script: %q", useTmux, cmd[2])
+		}
+	}
+
+	zshCmd := interactiveShellCommand("/bin/zsh", true)
+	if len(zshCmd) != 5 || zshCmd[4] != "/bin/zsh" {
+		t.Fatalf("unexpected zsh tmux argv: %#v", zshCmd)
+	}
+	if !strings.Contains(zshCmd[2], `SHELL="$1"`) || !strings.Contains(zshCmd[2], "tmux new-session -A -s aits") {
+		t.Fatalf("expected tmux launch to propagate SHELL=\"$1\": %q", zshCmd[2])
+	}
+}
+
+func TestBuildRunSpec_AitsHomeUsesBaseDir(t *testing.T) {
+	mgr, _, tmp := newTestManager(t, nil)
+	customBase := filepath.Join(tmp, "custom-home")
+	_ = os.MkdirAll(customBase, 0o750)
+	roePath := filepath.Join(customBase, "roe.yml")
+	_ = os.WriteFile(roePath, []byte("engagement_name: test\n"), 0o600)
+	mgr.Config.Paths.BaseDir = customBase
+	mgr.Config.Paths.Workspaces = filepath.Join(tmp, "elsewhere", "workspaces")
+
+	spec, _, err := mgr.BuildRunSpec(StartOptions{Name: "basedir-test"})
+	if err != nil {
+		t.Fatalf("BuildRunSpec failed: %v", err)
+	}
+	foundRoE := false
+	for _, m := range spec.Mounts {
+		if m.Target == "/etc/aits/roe.yml" && m.Source == roePath {
+			foundRoE = true
+		}
+	}
+	if !foundRoE {
+		t.Errorf("expected roe.yml mount from Config.Paths.BaseDir (%s), got mounts: %+v", roePath, spec.Mounts)
+	}
+}

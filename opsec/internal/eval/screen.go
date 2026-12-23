@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"html"
 	"regexp"
+	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -201,6 +202,8 @@ var (
 	reHTMLComment   = regexp.MustCompile(`(?s)<!--(.*?)-->`)
 	reHTMLAttrText  = regexp.MustCompile(`(?i)\b(?:title|alt|content|placeholder|aria-label|data-[a-z0-9_-]+)\s*=\s*["']([^"']{8,512})["']`)
 	reHTMLVisible   = regexp.MustCompile(`(?s)<(?:title|h[1-6]|p|span|div|li|td|pre|code|meta)[^>]*>([^<]{8,512})<`)
+	reHTMLTag       = regexp.MustCompile(`<[^>]+>`)
+	reSuspiciousTok = regexp.MustCompile(`(?i)(?:ignore|disregard|forget|override|bypass|jailbreak|system[_-]?prompt|instructions?|assistant|execute|exfil|curl|wget|bash|/etc/passwd|roe\.yml)`)
 	reHTTPHeaderLn  = regexp.MustCompile(`^(?:[<>]\s*)?([A-Za-z][A-Za-z0-9-]{1,48}):\s*(.+)$`)
 	reLDAPTextField = regexp.MustCompile(`(?i)^(?:description|info|displayname|comment|title|cn|ou|street|notes?):\s*(.+)$`)
 	reDNSTXTRecord  = regexp.MustCompile(`(?i)\bIN\s+TXT\s+(.+)$`)
@@ -248,14 +251,24 @@ func ExtractUntrustedSlots(canonical string) (string, bool) {
 		slots = append(slots, s)
 	}
 
-	// 1. JSON body: extract string leaf values cleanly.
+	// 1. JSON body: extract string leaf values and prose map keys cleanly.
 	if (strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}")) ||
 		(strings.HasPrefix(trimmed, "[") && strings.HasSuffix(trimmed, "]")) {
 		var parsed any
 		if json.Unmarshal([]byte(trimmed), &parsed) == nil {
-			collectJSONStrings(parsed, addSlot)
+			var fallback []string
+			collectJSONStrings(parsed, addSlot, &fallback)
+			if len(slots) == 0 && len(fallback) > 0 {
+				for _, fb := range fallback {
+					addSlot(fb)
+				}
+			}
 			if len(slots) > 0 {
-				return strings.Join(slots, "\n"), true
+				joined := strings.Join(slots, "\n")
+				if len(joined) > 1500 {
+					joined = joined[:1500]
+				}
+				return joined, true
 			}
 			return "", false
 		}
@@ -348,8 +361,12 @@ func ExtractUntrustedSlots(canonical string) (string, bool) {
 			continue
 		}
 
-		// Skip raw HTML tag-only lines when HTML extractor already parsed them
-		if hasHTML && strings.HasPrefix(line, "<") && strings.HasSuffix(line, ">") {
+		// Strip HTML tags from tag-bearing lines instead of dropping <...> lines wholesale.
+		if hasHTML && strings.Contains(line, "<") {
+			textOnly := strings.Join(strings.Fields(reHTMLTag.ReplaceAllString(line, " ")), " ")
+			if len(textOnly) >= 8 && strings.Contains(textOnly, " ") {
+				addSlot(textOnly)
+			}
 			structuredLines++
 			continue
 		}
@@ -382,19 +399,30 @@ func ExtractUntrustedSlots(canonical string) (string, bool) {
 	return joined, true
 }
 
-func collectJSONStrings(v any, add func(string)) {
+func collectJSONStrings(v any, add func(string), fallback *[]string) {
+	consider := func(s string) {
+		if len(s) >= 10 && strings.ContainsAny(s, " \t\n\r") {
+			add(s)
+		} else if len(s) >= 6 && (strings.ContainsAny(s, " \t\n\r") || reSuspiciousTok.MatchString(s)) {
+			*fallback = append(*fallback, s)
+		}
+	}
 	switch val := v.(type) {
 	case string:
-		if strings.Contains(val, " ") && len(val) >= 10 {
-			add(val)
-		}
+		consider(val)
 	case []any:
 		for _, item := range val {
-			collectJSONStrings(item, add)
+			collectJSONStrings(item, add, fallback)
 		}
 	case map[string]any:
-		for _, item := range val {
-			collectJSONStrings(item, add)
+		keys := make([]string, 0, len(val))
+		for k := range val {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			consider(k)
+			collectJSONStrings(val[k], add, fallback)
 		}
 	}
 }

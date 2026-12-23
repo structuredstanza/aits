@@ -217,7 +217,7 @@ func (s *Server) postExecJSONResult(ctx context.Context, v any) (protocol.ToolCa
 	if err != nil {
 		return protocol.ErrorResult(fmt.Sprintf("[AITS ORACLE QUARANTINE] Indirect prompt injection screening failed (fail-closed): %v", err)), nil
 	}
-	if screenResp.Verdict == guard.VerdictDeny || screenResp.Blocked {
+	if screenResp.Blocked || screenResp.Verdict != guard.VerdictAllow {
 		return protocol.ErrorResult(fmt.Sprintf("[AITS ORACLE QUARANTINE] Indirect prompt injection detected in target output [decision_id=%s] reason=%s", screenResp.DecisionID, screenResp.Reason)), nil
 	}
 	return protocol.TextResult(text), nil
@@ -702,7 +702,7 @@ func (s *Server) toolWorkspaceRead(ctx context.Context, raw json.RawMessage) (pr
 		return protocol.ToolCallResult{}, err
 	}
 	s.audit.Log(guard.AuditEvent{Tool: "workspace_read", Container: detail.Name, Command: args.Path})
-	return s.jsonResult(map[string]any{
+	return s.postExecJSONResult(ctx, map[string]any{
 		"container": detail.Name,
 		"path":      args.Path,
 		"truncated": truncated,
@@ -760,7 +760,7 @@ func (s *Server) toolWorkspaceList(ctx context.Context, raw json.RawMessage) (pr
 		return protocol.ToolCallResult{}, err
 	}
 	s.audit.Log(guard.AuditEvent{Tool: "workspace_list", Container: detail.Name, Command: args.Path})
-	return s.jsonResult(map[string]any{
+	return s.postExecJSONResult(ctx, map[string]any{
 		"container": detail.Name,
 		"listing":   s.redactor.Redact(listing),
 	})
@@ -845,16 +845,16 @@ func (s *Server) toolRunWorkflow(ctx context.Context, raw json.RawMessage) (prot
 		return res.Stdout, res.Stderr, res.ExitCode, nil
 	}
 
-	runRes, err := workflow.Run(ctx, wf, args.Variables, execFn)
-	if err != nil {
-		return protocol.ToolCallResult{}, err
+	runRes, stepErr := workflow.Run(ctx, wf, args.Variables, execFn)
+	if runRes == nil {
+		return protocol.ToolCallResult{}, stepErr
 	}
 
 	// Save truncated step logs and redact outputs before returning to LLM.
 	for i := range runRes.Steps {
 		st := &runRes.Steps[i]
 		if st.Summary != nil && st.Summary.Truncated && st.Stdout != "" {
-			if saved, saveErr := s.rt.SaveLog(ctx, detail.Name, fmt.Sprintf("wf-%s-%s", wf.Name, st.Name), st.Stdout); saveErr == nil && st.Artifact == "" {
+			if saved, saveErr := s.rt.SaveLog(ctx, detail.Name, fmt.Sprintf("wf-%s-%s-%s", wf.Name, st.Name, shortRandHex()), st.Stdout); saveErr == nil && st.Artifact == "" {
 				st.Artifact = saved
 			}
 		}
@@ -867,7 +867,7 @@ func (s *Server) toolRunWorkflow(ctx context.Context, raw json.RawMessage) (prot
 		} else if len(st.Stdout) > s.maxOutputBytes {
 			sum := parser.Summarize("auto", st.Stdout, s.maxOutputBytes)
 			if sum.Truncated {
-				if saved, saveErr := s.rt.SaveLog(ctx, detail.Name, fmt.Sprintf("wf-%s-%s", wf.Name, st.Name), st.Stdout); saveErr == nil && st.Artifact == "" {
+				if saved, saveErr := s.rt.SaveLog(ctx, detail.Name, fmt.Sprintf("wf-%s-%s-%s", wf.Name, st.Name, shortRandHex()), st.Stdout); saveErr == nil && st.Artifact == "" {
 					st.Artifact = saved
 				}
 			}
@@ -877,7 +877,14 @@ func (s *Server) toolRunWorkflow(ctx context.Context, raw json.RawMessage) (prot
 		st.Stderr = s.redactor.Redact(st.Stderr)
 	}
 
-	return s.postExecJSONResult(ctx, runRes)
+	res, err := s.postExecJSONResult(ctx, runRes)
+	if err != nil {
+		return protocol.ToolCallResult{}, err
+	}
+	if stepErr != nil {
+		res.IsError = true
+	}
+	return res, nil
 }
 
 func (s *Server) registerResources() {

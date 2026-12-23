@@ -252,7 +252,6 @@ func splitKeyVal(line string) (string, string, bool) {
 func parseScalarValue(val string, parentIndent int, lines []string, curIdx int) (string, int, error) {
 	if val == "|" || val == "|-" || val == ">" || val == ">-" {
 		folded := strings.HasPrefix(val, ">")
-		stripTrailing := strings.HasSuffix(val, "-")
 		var block []string
 		blockIndent := -1
 		j := curIdx + 1
@@ -284,9 +283,6 @@ func parseScalarValue(val string, parentIndent int, lines []string, curIdx int) 
 			out = strings.Join(block, " ")
 		} else {
 			out = strings.Join(block, "\n")
-		}
-		if !stripTrailing && len(block) > 0 {
-			// Keep clean without extra trailing newline for commands.
 		}
 		return out, j - 1, nil
 	}

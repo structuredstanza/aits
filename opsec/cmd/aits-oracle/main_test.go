@@ -92,7 +92,7 @@ func TestCLI_AskVerdictAgentVsHuman(t *testing.T) {
 	// Agent callers (mcp, agent, studio) must fail-closed with exit code 2 and emit decision_id
 	for _, caller := range []string{"mcp", "agent", "studio"} {
 		var errBuf bytes.Buffer
-		code := handleAskVerdict(resp, caller, true, false, "", strings.NewReader("y\n"), &errBuf)
+		code := handleAskVerdictWithTTY(resp, caller, true, false, "", strings.NewReader("y\n"), &errBuf, false)
 		if code != 2 {
 			t.Fatalf("caller %q: expected exit 2, got %d", caller, code)
 		}
@@ -103,14 +103,14 @@ func TestCLI_AskVerdictAgentVsHuman(t *testing.T) {
 
 	// Non-interactive flag for human caller must also fail-closed with exit code 2
 	var nonIntErr bytes.Buffer
-	if code := handleAskVerdict(resp, "cli", false, true, "", strings.NewReader("y\n"), &nonIntErr); code != 2 {
+	if code := handleAskVerdictWithTTY(resp, "cli", false, true, "", strings.NewReader("y\n"), &nonIntErr, false); code != 2 {
 		t.Fatalf("non-interactive human: expected exit 2, got %d", code)
 	}
 
 	// Interactive human approval with reason -> exit 0 and audit log entry
 	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
 	var approveErr bytes.Buffer
-	if code := handleAskVerdict(resp, "cli", true, false, auditPath, strings.NewReader("y approved for DC check\n"), &approveErr); code != 0 {
+	if code := handleAskVerdictWithTTY(resp, "cli", true, false, auditPath, strings.NewReader("y approved for DC check\n"), &approveErr, false); code != 0 {
 		t.Fatalf("human approve: expected exit 0, got %d", code)
 	}
 	data, err := os.ReadFile(auditPath)
@@ -123,7 +123,7 @@ func TestCLI_AskVerdictAgentVsHuman(t *testing.T) {
 
 	// Interactive human denial -> exit 2
 	var denyErr bytes.Buffer
-	if code := handleAskVerdict(resp, "cli", true, false, auditPath, strings.NewReader("n too noisy\n"), &denyErr); code != 2 {
+	if code := handleAskVerdictWithTTY(resp, "cli", true, false, auditPath, strings.NewReader("n too noisy\n"), &denyErr, false); code != 2 {
 		t.Fatalf("human deny: expected exit 2, got %d", code)
 	}
 }
@@ -518,5 +518,39 @@ func TestCLI_ServeRejectsTCPJudgeSocket(t *testing.T) {
 	})
 	if code != 1 {
 		t.Fatalf("expected serve with TCP judge-socket to fail with exit 1, got %d", code)
+	}
+}
+
+func TestCLI_EvaluateFailClosedKBDirAndJudgeWiring(t *testing.T) {
+	dir := t.TempDir()
+	roePath := filepath.Join(dir, "roe.yml")
+	if err := os.WriteFile(roePath, []byte("engagement_name: cli-kb\nposture: stealth\nin_scope: [10.10.20.0/24]\nrequire_vpn: false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Explicit --kb-dir that fails to load must fail closed (exit 1).
+	code := run([]string{"evaluate", "--roe", roePath, "--kb-dir", filepath.Join(dir, "missing-kb"), "--command", "echo hi"})
+	if code != 1 {
+		t.Fatalf("evaluate with invalid --kb-dir exited %d, want 1", code)
+	}
+
+	// Direct evaluate with judge enabled in roe.yml wires ev.Judge (unreachable socket -> ASK -> exit 2 non-interactive).
+	roeJudgePath := filepath.Join(dir, "roe-judge.yml")
+	roeJudge := "engagement_name: cli-judge\nposture: stealth\nin_scope: [10.10.20.0/24]\nrequire_vpn: false\njudge_enabled: true\njudge_socket: " + filepath.Join(dir, "missing-judge.sock") + "\njudge_timeout_ms: 50\n"
+	if err := os.WriteFile(roeJudgePath, []byte(roeJudge), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out := captureStdout(t, func() int {
+		return run([]string{"evaluate", "--json", "--roe", roeJudgePath, "--command", "echo unmatched-cmd"})
+	})
+	if code != 2 {
+		t.Fatalf("evaluate with enabled unreachable judge exited %d, want 2 (ASK); out=%s", code, out)
+	}
+	var resp eval.Response
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		t.Fatalf("unmarshal evaluate JSON: %v", err)
+	}
+	if !resp.JudgeEnabled || resp.Verdict != eval.VerdictAsk {
+		t.Fatalf("expected judge_enabled=true and ASK verdict, got %+v", resp)
 	}
 }
