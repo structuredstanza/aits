@@ -10,40 +10,19 @@ This document tracks unmet v1 polish items (prioritizing the **core products fir
 
 Everything here directly sharpens daily operator usability across the 5 shipped v1 products before moving to v1.x research milestones.
 
-### 0.1 Automatic Oracle & Trace UDS Wiring into Core Containers
-**Goal:** When `aits-oracle serve` is running on the host (or started per-engagement), every `aits start` container should automatically see live Oracle telemetry in `aits-topbar` and `/oracle` without manual bind-mount flags.
-- **Breakdown:**
-  - Auto-bind `~/.aits/opsec.sock` → `/run/aits/opsec.sock` (when present) and `~/.aits/opsec-audit.jsonl` (read-only) inside `workstation/internal/container/container.go`.
-  - Auto-detect `./roe.yml` (or `~/.aits/roe.yml`) and mount read-only at `/workspace/roe.yml` if not already present so `aits-topbar` renders live `ORACLE:ON [posture] <NoiseMeter> b:<N>/12m` and `RoE:<NhMm>` immediately.
-  - Copy `aits-oracle` and `aits-trace` static binaries into `workstation/images/base/Dockerfile` alongside `aits-hist` so `/oracle`, `aits-oracle`, and `aits-trace` work natively inside containers as well as on the host.
-- **Done when:** Launching `aits start full --rm` with host `aits-oracle serve` running renders live `ORACLE:ON`, noise meter updates on commands, `RoE:` countdown, and `● REC` chain count in `aits-topbar` with zero extra flags.
+### 0.1 Automatic Oracle & Trace UDS Wiring into Core Containers — **DONE**
+- Auto-mounts `~/.aits/opsec.sock` → `/run/aits/opsec.sock`, `~/.aits/opsec-audit.ndjson:ro`, and `~/.aits/roe.yml:ro` in `workstation/internal/container/container.go`.
+- Baked static `aits-oracle` and `aits-trace` binaries alongside `aits-hist` in `workstation/images/base/Dockerfile`; verified live `ORACLE:ON` in `aits-topbar`.
 
-### 0.2 Live Cross-Product E2E Smoke Suite
-**Goal:** One reproducible integration script verifying all 5 products wired together against a live Podman `aits/full:latest` container.
-- **Breakdown:**
-  - Start host `aits-oracle serve` (UDS `0600`) with a test `roe.yml`.
-  - Launch an ephemeral `aits/full:latest` container via `aits start full --rm` / `--detach`.
-  - Verify `aits-mcp --opsec-socket` gates commands fail-closed (`ALLOW` quiet scan, `ASK`/`DENY` loud/out-of-scope, `scrub`↔`rehydrate`).
-  - Verify `aits-trace` records `opsec_decision_id`, `opsec_noise_score`, and `opsec_context_hash` in a valid SHA-256 hash chain (`aits-trace verify`).
-  - Verify `aits-topbar --left --plain` and `--right --plain` show live `ORACLE:ON`, `● REC`, `TGT:`, `MCP:ON`, and egress traffic.
-  - Verify ephemeral teardown leaves zero orphan containers or temp workspaces.
+### 0.2 Live Cross-Product E2E Smoke Suite — **DONE**
+- Implemented `scripts/e2e-smoke.sh` (`make test-e2e`) verifying `aits-oracle` (`ALLOW`/`ASK`/`DENY` + `scrub`↔`rehydrate`), `aits` container lifecycle, `aits-mcp` stdio JSON-RPC + fail-closed Oracle gating, `aits-trace` SHA-256 hash chain verification, `aits-topbar`, and `aits-bench-web` CSRF/masked-creds with guaranteed zero-orphan teardown.
 
-### 0.3 Host CLI Install & Operator Lifecycle Ergonomics (`AITS Core`)
-**Goal:** Zero-friction global CLI usage and faster daily container spin-up/teardown.
-- **Breakdown:**
-  - Add `make install` / `make uninstall` (symlinking or copying `bin/{aits,aits-hist,aits-mcp,aits-trace,aits-oracle}` into `~/.local/bin`) so operators run `aits` from any directory.
-  - Add shorthand lifecycle verbs:
-    - `aits up [name] [alias]` — idempotent create/start/attach (reuses `ResolveImageAlias` + `EnsureImage`).
-    - `aits down [name] [--wipe] [--all]` — single-command stop + remove (preserving workspace by default; `--wipe` deletes managed workspace with `[y/N]` prompt).
-  - Add interactive `[n]` (new container via inline image picker) and `[x]` (stop / remove / remove+wipe confirm) keys inside `aits ui`.
-  - Add optional CWD engagement auto-context: running `aits up` inside an engagement directory with `./roe.yml` or `./*.ovpn`/`*.conf` auto-names the box after the folder, mounts `.` as `/workspace`, and offers VPN/RoE wiring.
+### 0.3 Host CLI Install, Lifecycle Ergonomics & Unified TUI QoL — **DONE**
+- Added `make install` / `make uninstall` (`~/.local/bin/` symlinks), `aits up [name] [alias]` (idempotent + CWD auto-context for `./roe.yml` / `./*.ovpn` / `./*.conf`), and `aits down [name] [--wipe] [--all] [-y]`.
+- Upgraded `pkg/tui` (`InlineRegion` atomic frames + cursor hide/restore + diffing; `Picker` `Tab`/`Ctrl+R` reveal + paging/resize) and unified keymaps + interactive controls across `aits ui` (`Enter`/`n`/`d`/`/`), `aits-oracle tui` (`o`/`t`/`f`/`Enter` + header `NoiseMeter`), and `aits-trace tui` (row cursor, `G` tail, `Enter`/`i` inspector, inline `N:<score>`).
 
-### 0.4 AITS Bench (`.vsix` Packaging) & Repo/Site Hygiene
-**Goal:** Clean editor installation and clean repo/showcase alignment.
-- **Breakdown:**
-  - Add `make package-bench` to package `studio/` into a distributable `aits-bench-0.1.0.vsix` and verify installation in VS Code / VSCodium / Cursor.
-  - Add `.wrangler/` to `.gitignore`.
-  - Confirm `exploit.computer` custom domain routing to Cloudflare Pages (`aits-site.pages.dev`) and sync site feature copy with the Fish HUD, expanded Kali images, and Kali Oracle taxonomy.
+### 0.4 AITS Bench (`.vsix` Packaging) & Repo/Site Hygiene — **DONE**
+- Added zero-dep `scripts/package-bench.py` (`make package-bench` → `dist/aits-bench-0.1.0.vsix`), `make install-codium`, `.wrangler/`/`dist/`/`__pycache__/` in `.gitignore`, and synced `site/index.html` copy with Fish HUD, expanded Kali images, Kali Oracle taxonomy, Target Map, and TUI controls.
 
 ### 0.5 Deeper Sigma / KB Flag-Scoping & Case-Sensitivity Audit (`AITS Oracle`)
 **Goal:** Eliminate residual cross-tool false positives in compiled Sigma/KB patterns beyond the surgical short-flag port-pair filter (`-P 22`/`-P 443`).

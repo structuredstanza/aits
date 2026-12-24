@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -61,6 +62,10 @@ func (a *App) Run(ctx context.Context, args []string) int {
 	case "version", "--version", "-v":
 		fmt.Fprintf(a.Stdout, "aits core %s\n", a.version())
 		return 0
+	case "up":
+		err = a.cmdUp(ctx, st, rest)
+	case "down":
+		err = a.cmdDown(ctx, st, rest)
 	case "start":
 		err = a.cmdStart(ctx, st, rest)
 	case "stop":
@@ -148,6 +153,329 @@ func (a *App) newManager() (*container.Manager, *config.Config, error) {
 }
 
 // --- Commands ---
+
+func (a *App) cmdUp(ctx context.Context, st Styler, args []string) error {
+	fs := flag.NewFlagSet("up", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+
+	var (
+		image      string
+		profileRef string
+		vpnPath    string
+		cwd        bool
+		detach     bool
+		ephemeral  bool
+		noTmux     bool
+	)
+
+	fs.StringVar(&image, "image", "", "Container image or short alias (base, web, ad, osint, full)")
+	fs.StringVar(&profileRef, "profile", "", "Declarative YAML profile (<name> or <source>/<name>)")
+	fs.StringVar(&vpnPath, "vpn", "", "Path to OpenVPN (.ovpn) or WireGuard (.conf) config")
+	fs.BoolVar(&cwd, "cwd", false, "Mount current working directory as /workspace")
+	fs.BoolVar(&detach, "detach", false, "Start container in background without attaching shell")
+	fs.BoolVar(&ephemeral, "rm", false, "Ephemeral box (<base>-temp): auto-remove container and workspace on exit")
+	fs.BoolVar(&noTmux, "no-tmux", false, "Attach raw shell without tmux graphical topbar")
+
+	fs.Usage = func() {
+		fmt.Fprintf(a.Stderr, "%s\n  aits up [name] [alias] [flags]\n\n%s\n  aits up                     # auto-context from ./roe.yml or single .ovpn/.conf\n  aits up acme ad             # idempotent create/start/attach\n  aits up web --rm            # ephemeral web-temp box\n\n%s\n", st.Bold("Usage:"), st.Bold("Examples:"), st.Bold("Flags:"))
+		fs.PrintDefaults()
+	}
+
+	reordered := reorderFlags(args, map[string]bool{
+		"cwd": true, "detach": true, "rm": true, "no-tmux": true, "h": true, "help": true,
+	})
+	if err := fs.Parse(reordered); err != nil {
+		return err
+	}
+
+	mgr, cfg, err := a.newManager()
+	if err != nil {
+		return err
+	}
+
+	var name string
+	needsNamePrompt := false
+	applyCWDContext := func() bool {
+		wd, wdErr := mgr.Getwd()
+		if wdErr != nil {
+			return false
+		}
+		ctxName, ctxVPN, ok := detectCWDContext(wd)
+		if !ok {
+			return false
+		}
+		name = ctxName
+		cwd = true
+		if vpnPath == "" && ctxVPN != "" {
+			vpnPath = ctxVPN
+		}
+		note := fmt.Sprintf("Auto-context %s (--cwd", name)
+		if ctxVPN != "" && vpnPath == ctxVPN {
+			note += ", --vpn " + filepath.Base(ctxVPN)
+		}
+		note += ")"
+		fmt.Fprintf(a.Stderr, "%s %s\n", st.Dim("▸"), note)
+		return true
+	}
+
+	switch fs.NArg() {
+	case 0:
+		if !applyCWDContext() {
+			if ephemeral {
+				// autoEphemeralName below
+			} else if image != "" || profileRef != "" {
+				needsNamePrompt = true
+			} else {
+				return errors.New("usage: aits up [name] [alias] [flags] (or run in a directory with roe.yml or a single .ovpn/.conf)")
+			}
+		}
+	case 1:
+		arg0 := fs.Arg(0)
+		if image == "" && container.IsImageAlias(arg0) {
+			if ephemeral {
+				image = arg0
+			} else if existing, iErr := mgr.Runtime.Inspect(ctx, container.ContainerName(arg0)); iErr == nil && existing != nil {
+				name = arg0
+			} else {
+				image = arg0
+				if !applyCWDContext() {
+					needsNamePrompt = true
+				}
+			}
+		} else {
+			name = arg0
+		}
+	default:
+		name = fs.Arg(0)
+		if image == "" {
+			image = fs.Arg(1)
+		}
+	}
+
+	resolvedImage := image
+	if resolvedImage == "" && profileRef != "" {
+		prof, pErr := profile.Find(cfg.Paths.Profiles, profileRef)
+		if pErr != nil {
+			return fmt.Errorf("load profile %q: %w", profileRef, pErr)
+		}
+		if prof.Image != "" {
+			resolvedImage = prof.Image
+		}
+	}
+	if resolvedImage == "" {
+		resolvedImage = cfg.DefaultImage
+	}
+	resolvedImage = container.ResolveImageAlias(resolvedImage, cfg.DefaultImage)
+
+	autoEphemeralName := ephemeral && name == ""
+	if autoEphemeralName {
+		name = container.EphemeralName(resolvedImage, func(cand string) bool {
+			info, iErr := mgr.Runtime.Inspect(ctx, container.ContainerName(cand))
+			return iErr == nil && info != nil
+		})
+	} else if needsNamePrompt {
+		pulledImg, err := mgr.EnsureImage(ctx, resolvedImage, func(img string) {
+			fmt.Fprintf(a.Stderr, "%s Pulling %s...\n", st.Dim("▸"), img)
+		})
+		if err != nil {
+			return err
+		}
+		if pulledImg != "" {
+			image = pulledImg
+		}
+		defName := container.DefaultEngagementName(resolvedImage, time.Now())
+		name = a.promptContainerName(st, defName)
+	}
+
+	autoPull := !needsNamePrompt
+	opts := container.StartOptions{
+		Name:       name,
+		Image:      image,
+		ProfileRef: profileRef,
+		VPNPath:    vpnPath,
+		CWD:        cwd,
+		Detach:     detach,
+		Ephemeral:  ephemeral,
+		NoTmux:     noTmux,
+		AutoPull:   &autoPull,
+		OnPull: func(img string) {
+			fmt.Fprintf(a.Stderr, "%s Pulling %s...\n", st.Dim("▸"), img)
+		},
+	}
+
+	var meta *container.EngagementMeta
+	for attempt := 0; attempt < 5; attempt++ {
+		meta, err = mgr.Start(ctx, opts)
+		if err == nil || !autoEphemeralName || !isContainerNameConflict(err) {
+			break
+		}
+		opts.Name = container.RandomEphemeralName(resolvedImage)
+	}
+	if err != nil {
+		return err
+	}
+
+	if meta.EphemeralRemoved {
+		fmt.Fprintf(a.Stdout, "%s Removed ephemeral container %s\n", st.Green("✓"), st.Bold(meta.EngagementName))
+	} else if detach {
+		fmt.Fprintf(a.Stdout, "%s Up %s (%s)\n", st.Green("✓"), st.Bold(meta.EngagementName), meta.Image)
+		if meta.WorkspaceHost != "" {
+			fmt.Fprintf(a.Stdout, "  Workspace: %s -> /workspace\n", meta.WorkspaceHost)
+		}
+	}
+	return nil
+}
+
+func (a *App) cmdDown(ctx context.Context, st Styler, args []string) error {
+	fs := flag.NewFlagSet("down", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	var wipe, all, yes bool
+	fs.BoolVar(&wipe, "wipe", false, "Delete ~/.aits/workspaces/<name> after confirmation")
+	fs.BoolVar(&all, "all", false, "Stop and remove all managed aits-* containers")
+	fs.BoolVar(&yes, "y", false, "Skip wipe confirmation prompt")
+	fs.BoolVar(&yes, "yes", false, "Skip wipe confirmation prompt")
+
+	reordered := reorderFlags(args, map[string]bool{
+		"wipe": true, "all": true, "y": true, "yes": true, "h": true, "help": true,
+	})
+	if err := fs.Parse(reordered); err != nil {
+		return err
+	}
+
+	mgr, _, err := a.newManager()
+	if err != nil {
+		return err
+	}
+
+	var targets []runtime.ContainerInfo
+	if all {
+		list, err := mgr.List(ctx, true)
+		if err != nil {
+			return err
+		}
+		if len(list) == 0 {
+			fmt.Fprintln(a.Stdout, st.Dim("No managed AITS containers found."))
+			return nil
+		}
+		targets = list
+	} else {
+		var name string
+		if fs.NArg() >= 1 {
+			name = fs.Arg(0)
+		} else if wd, wdErr := mgr.Getwd(); wdErr == nil {
+			if ctxName, _, ok := detectCWDContext(wd); ok {
+				name = ctxName
+			}
+		}
+		if name == "" {
+			return errors.New("usage: aits down [name] [--wipe] [--all] [-y|--yes]")
+		}
+		targets = []runtime.ContainerInfo{{Name: container.ContainerName(container.EngagementName(name))}}
+	}
+
+	names := make([]string, len(targets))
+	for i, c := range targets {
+		names[i] = engagementName(c)
+	}
+
+	doWipe := wipe
+	if doWipe && !yes {
+		if !a.confirmPrompt(st, fmt.Sprintf("Wipe workspace(s) for %s? [y/N]: ", strings.Join(names, ", "))) {
+			doWipe = false
+			fmt.Fprintf(a.Stderr, "%s Workspace preserved\n", st.Cyan("i"))
+		}
+	}
+
+	for i, c := range targets {
+		eng := names[i]
+		if all {
+			if strings.EqualFold(c.State, "running") {
+				_ = mgr.Stop(ctx, eng)
+			}
+		} else {
+			info, inspectErr := mgr.Info(ctx, eng)
+			if inspectErr == nil && (info == nil || strings.EqualFold(info.State, "running")) {
+				_ = mgr.Stop(ctx, eng)
+			}
+		}
+		if err := mgr.Remove(ctx, eng, true, doWipe); err != nil {
+			return err
+		}
+		msg := fmt.Sprintf("%s Down %s", st.Green("✓"), st.Bold(eng))
+		if doWipe {
+			msg += " (workspace wiped)"
+		}
+		fmt.Fprintln(a.Stdout, msg)
+	}
+	return nil
+}
+
+func detectCWDContext(wd string) (name string, vpnPath string, ok bool) {
+	if wd == "" {
+		return "", "", false
+	}
+	hasRoE := false
+	if fi, err := os.Stat(filepath.Join(wd, "roe.yml")); err == nil && !fi.IsDir() {
+		hasRoE = true
+	}
+
+	var vpnFiles []string
+	for _, pat := range []string{"*.ovpn", "*.conf"} {
+		matches, _ := filepath.Glob(filepath.Join(wd, pat))
+		for _, m := range matches {
+			if fi, err := os.Stat(m); err == nil && !fi.IsDir() {
+				vpnFiles = append(vpnFiles, m)
+			}
+		}
+	}
+	sort.Strings(vpnFiles)
+	if len(vpnFiles) == 1 {
+		vpnPath = vpnFiles[0]
+	}
+	if !hasRoE && vpnPath == "" {
+		return "", "", false
+	}
+	return sanitizeEngagementName(filepath.Base(wd)), vpnPath, true
+}
+
+func sanitizeEngagementName(raw string) string {
+	s := container.EngagementName(strings.TrimSpace(raw))
+	var b strings.Builder
+	for _, r := range s {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_' || r == '.' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	clean := strings.TrimLeft(b.String(), "_.-")
+	if len(clean) > 63 {
+		clean = clean[:63]
+	}
+	if clean == "" {
+		return "workspace"
+	}
+	return clean
+}
+
+func (a *App) confirmPrompt(st Styler, prompt string) bool {
+	if a.Stdin == nil {
+		return false
+	}
+	if f, ok := a.Stdin.(*os.File); ok {
+		if fi, err := f.Stat(); err != nil || (fi.Mode()&os.ModeCharDevice) == 0 {
+			return false
+		}
+	}
+	fmt.Fprintf(a.Stderr, "%s %s", st.Bold("?"), prompt)
+	reader := bufio.NewReader(a.Stdin)
+	line, err := reader.ReadString('\n')
+	if err != nil && len(line) == 0 {
+		return false
+	}
+	ans := strings.ToLower(strings.TrimSpace(line))
+	return ans == "y" || ans == "yes"
+}
 
 func (a *App) cmdStart(ctx context.Context, st Styler, args []string) error {
 	fs := flag.NewFlagSet("start", flag.ContinueOnError)
@@ -956,6 +1284,8 @@ func (a *App) printRootHelp(st Styler) {
   aits <command> [arguments]
 
 %s
+  %s         Idempotent create/start/attach (auto-detects CWD roe.yml/VPN)
+  %s       Stop & remove container(s) (optional --wipe, --all)
   %s      Create/start an engagement container and attach shell
   %s       Stop a running engagement container
   %s    Restart an engagement container
@@ -972,6 +1302,9 @@ func (a *App) printRootHelp(st Styler) {
   %s    Print version information
 
 %s
+  aits up                     # auto-context from ./roe.yml or single .ovpn/.conf
+  aits up acme ad             # idempotent create/start/attach
+  aits down acme              # stop & remove container, preserve workspace
   aits start acme --image aits/ad:latest --vpn ~/acme.ovpn --log
   aits start web-lab --profile web --gui --cwd
   aits info acme
@@ -981,6 +1314,8 @@ func (a *App) printRootHelp(st Styler) {
 		st.BoldCyan("AITS Core"),
 		st.Bold("Usage:"),
 		st.Bold("Container Lifecycle:"),
+		st.Cyan("up"),
+		st.Cyan("down"),
 		st.Cyan("start"),
 		st.Cyan("stop"),
 		st.Cyan("restart"),

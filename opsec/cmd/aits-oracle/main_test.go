@@ -554,3 +554,289 @@ func TestCLI_EvaluateFailClosedKBDirAndJudgeWiring(t *testing.T) {
 		t.Fatalf("expected judge_enabled=true and ASK verdict, got %+v", resp)
 	}
 }
+
+func makeTestReceipts(n int) []eval.DecisionReceipt {
+	verdicts := []eval.Verdict{eval.VerdictDeny, eval.VerdictAsk, eval.VerdictAllow}
+	out := make([]eval.DecisionReceipt, 0, n)
+	for i := 0; i < n; i++ {
+		v := verdicts[i%len(verdicts)]
+		caller := "cli"
+		if i%2 == 1 {
+			caller = "agent"
+		}
+		out = append(out, eval.DecisionReceipt{
+			DecisionID:  "dec-" + string(rune('a'+i%26)) + "-" + time.Date(2026, 12, 24, 0, 0, i, 0, time.UTC).Format("05"),
+			Timestamp:   time.Date(2026, 12, 24, 0, 0, i, 0, time.UTC).Format(time.RFC3339),
+			RoEHash:     "sha256:roe" + string(rune('0'+i%10)),
+			ContextHash: "sha256:ctx" + string(rune('0'+i%10)),
+			Caller:      caller,
+			Verdict:     v,
+			NoiseScore:  20 + i*5,
+			MitreIDs:    []string{"T1046"},
+			ReceiptHash: "sha256:rcpt" + string(rune('0'+i%10)),
+		})
+	}
+	return out
+}
+
+func TestCLI_OracleTUIState_NavigationAndDetail(t *testing.T) {
+	receipts := makeTestReceipts(10)
+	st := &server.StatusResponse{
+		Status:         "ok",
+		Posture:        "stealth",
+		VPNOK:          true,
+		VPNActiveIface: "wg0",
+		KBRuleCount:    42,
+		BurstRate1m:    7,
+		OracleEnabled:  true,
+		JudgeEnabled:   false,
+	}
+	s := oracleTUIState{
+		sockPath:      "/tmp/test.sock",
+		status:        st,
+		receipts:      receipts,
+		totalReceipts: len(receipts),
+	}
+
+	// Render header NoiseMeter + status strip + active row prefix + [start-end/total]
+	lines := s.render(120, 10, tui.PlainTheme()) // pageSize = 10 - 6 = 4
+	joined := strings.Join(lines, "\n")
+	for _, want := range []string{
+		"noise [#######---] 65/40",
+		"oracle:on",
+		"roe:stealth",
+		"vpn:wg0",
+		"kb:42",
+		"judge:off",
+		"burst:7/m",
+		"› ",
+		"[1-4/10]",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("missing %q in:\n%s", want, joined)
+		}
+	}
+
+	// Down / j / Up / k / PgDn / PgUp / End / Home
+	s.handleKey(tui.Key{Kind: tui.KeyDown}, 10)
+	s.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'j'}, 10)
+	if s.cursor != 2 {
+		t.Fatalf("cursor = %d, want 2", s.cursor)
+	}
+	s.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'k'}, 10)
+	if s.cursor != 1 {
+		t.Fatalf("cursor = %d, want 1", s.cursor)
+	}
+	s.handleKey(tui.Key{Kind: tui.KeyPageDown}, 10) // +4 -> 5
+	if s.cursor != 5 {
+		t.Fatalf("after PgDn cursor = %d, want 5", s.cursor)
+	}
+	s.handleKey(tui.Key{Kind: tui.KeyPageUp}, 10)
+	if s.cursor != 1 {
+		t.Fatalf("after PgUp cursor = %d, want 1", s.cursor)
+	}
+	s.handleKey(tui.Key{Kind: tui.KeyEnd}, 10)
+	if s.cursor != 9 {
+		t.Fatalf("after End cursor = %d, want 9", s.cursor)
+	}
+	s.handleKey(tui.Key{Kind: tui.KeyHome}, 10)
+	if s.cursor != 0 {
+		t.Fatalf("after Home cursor = %d, want 0", s.cursor)
+	}
+
+	// Toggle detail inspector with Enter and i
+	s.handleKey(tui.Key{Kind: tui.KeyDown}, 24)
+	s.handleKey(tui.Key{Kind: tui.KeyEnter}, 24)
+	if !s.showDetail {
+		t.Fatal("expected showDetail=true after Enter")
+	}
+	detailOut := strings.Join(s.render(120, 24, tui.PlainTheme()), "\n")
+	sel := receipts[1]
+	for _, want := range []string{
+		"decision_id", sel.DecisionID,
+		"verdict", string(sel.Verdict),
+		"noise_score", "25",
+		"caller", sel.Caller,
+		"timestamp", sel.Timestamp,
+		"mitre_ids", "T1046",
+		"roe_hash", sel.RoEHash,
+		"context_hash", sel.ContextHash,
+		"receipt_hash", sel.ReceiptHash,
+	} {
+		if !strings.Contains(detailOut, want) {
+			t.Fatalf("detail inspector missing %q in:\n%s", want, detailOut)
+		}
+	}
+	s.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'i'}, 24)
+	if s.showDetail {
+		t.Fatal("expected showDetail=false after i")
+	}
+}
+
+func TestCLI_OracleTUIState_FiltersConfigAndLayeredEsc(t *testing.T) {
+	receipts := []eval.DecisionReceipt{
+		{DecisionID: "dec-1", Caller: "cli", Verdict: eval.VerdictDeny, NoiseScore: 90, MitreIDs: []string{"T1046"}},
+		{DecisionID: "dec-2", Caller: "agent", Verdict: eval.VerdictAsk, NoiseScore: 55, MitreIDs: []string{"T1059"}},
+		{DecisionID: "dec-3", Caller: "cli", Verdict: eval.VerdictAllow, NoiseScore: 10, MitreIDs: []string{"T1082"}},
+	}
+	st := &server.StatusResponse{Status: "ok", Posture: "standard", OracleEnabled: true, JudgeEnabled: false}
+
+	var calls []server.ConfigRequest
+	s := oracleTUIState{
+		status:        st,
+		receipts:      receipts,
+		totalReceipts: len(receipts),
+		setConfigFn: func(req server.ConfigRequest) (*server.StatusResponse, error) {
+			calls = append(calls, req)
+			next := *st
+			if req.OracleEnabled != nil {
+				next.OracleEnabled = *req.OracleEnabled
+			}
+			if req.JudgeEnabled != nil {
+				next.JudgeEnabled = *req.JudgeEnabled
+			}
+			st = &next
+			return st, nil
+		},
+	}
+
+	// Verdict filter cycle: ALL -> DENY -> ASK -> ALLOW -> ALL
+	for _, want := range []string{"DENY", "ASK", "ALLOW", ""} {
+		s.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'f'}, 20)
+		if s.verdictFilter != want {
+			t.Fatalf("verdictFilter = %q, want %q", s.verdictFilter, want)
+		}
+		if want != "" {
+			if got := len(s.filteredReceipts()); got != 1 {
+				t.Fatalf("filtered len for %s = %d, want 1", want, got)
+			}
+			rendered := strings.Join(s.render(100, 20, tui.PlainTheme()), "\n")
+			if !strings.Contains(rendered, "["+want+"]") {
+				t.Fatalf("header missing [%s] badge in:\n%s", want, rendered)
+			}
+		}
+	}
+
+	// Live inline filter / matching decision_id, caller, verdict, or mitre_ids
+	s.handleKey(tui.Key{Kind: tui.KeyRune, Rune: '/'}, 20)
+	for _, ch := range "T1059" {
+		s.handleKey(tui.Key{Kind: tui.KeyRune, Rune: ch}, 20)
+	}
+	if !s.filtering || len(s.filteredReceipts()) != 1 || s.filteredReceipts()[0].DecisionID != "dec-2" {
+		t.Fatalf("live filter failed: filtering=%v filtered=%+v", s.filtering, s.filteredReceipts())
+	}
+	s.handleKey(tui.Key{Kind: tui.KeyEnter}, 20)
+	if s.filtering || s.filter != "T1059" {
+		t.Fatalf("after Enter: filtering=%v filter=%q", s.filtering, s.filter)
+	}
+	rendered := strings.Join(s.render(100, 20, tui.PlainTheme()), "\n")
+	if !strings.Contains(rendered, `filter:"T1059"`) {
+		t.Fatalf("header missing filter:\"T1059\" in:\n%s", rendered)
+	}
+
+	// Esc while filtering cancels/clears without quitting
+	s.handleKey(tui.Key{Kind: tui.KeyRune, Rune: '/'}, 20)
+	s.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'x'}, 20)
+	if quit := s.handleKey(tui.Key{Kind: tui.KeyEsc}, 20); quit || s.filtering || s.filter != "" {
+		t.Fatalf("Esc during filtering: quit=%v filtering=%v filter=%q", quit, s.filtering, s.filter)
+	}
+
+	// Toggle oracle (o) and judge (t)
+	s.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'o'}, 20)
+	if len(calls) != 1 || calls[0].OracleEnabled == nil || *calls[0].OracleEnabled != false || s.statusMsg != "oracle:off" {
+		t.Fatalf("oracle toggle mismatch: calls=%+v msg=%q", calls, s.statusMsg)
+	}
+	s.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 't'}, 20)
+	if len(calls) != 2 || calls[1].JudgeEnabled == nil || *calls[1].JudgeEnabled != true || s.statusMsg != "judge:on" {
+		t.Fatalf("judge toggle mismatch: calls=%+v msg=%q", calls, s.statusMsg)
+	}
+
+	// Layered Esc: applied filter -> detail inspector -> quit
+	s.filter = "cli"
+	s.showDetail = true
+	if quit := s.handleKey(tui.Key{Kind: tui.KeyEsc}, 20); quit || s.filter != "" || !s.showDetail {
+		t.Fatalf("Esc #1 should clear filter only: quit=%v filter=%q showDetail=%v", quit, s.filter, s.showDetail)
+	}
+	if quit := s.handleKey(tui.Key{Kind: tui.KeyEsc}, 20); quit || s.showDetail {
+		t.Fatalf("Esc #2 should close detail inspector: quit=%v showDetail=%v", quit, s.showDetail)
+	}
+	if quit := s.handleKey(tui.Key{Kind: tui.KeyEsc}, 20); !quit {
+		t.Fatal("Esc #3 should quit")
+	}
+
+	// q and Ctrl+C quit immediately even if filter/detail open
+	s.showDetail = true
+	if !s.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'q'}, 20) {
+		t.Fatal("q should quit immediately")
+	}
+	if !s.handleKey(tui.Key{Kind: tui.KeyCtrlC}, 20) {
+		t.Fatal("Ctrl+C should quit immediately")
+	}
+}
+
+func TestCLI_ReadRecentReceiptsTail_StatGatedAndSeek(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "audit.ndjson")
+
+	// Write > 256 KiB of receipts so Seek(size - 256 KiB) exercises partial first-line discard.
+	var sb strings.Builder
+	for i := 0; i < 1600; i++ {
+		r := eval.DecisionReceipt{
+			DecisionID:  "dec-tail",
+			Timestamp:   "2026-12-24T00:00:00Z",
+			Caller:      strings.Repeat("x", 120),
+			Verdict:     eval.VerdictAllow,
+			NoiseScore:  10,
+			ReceiptHash: "sha256:abc",
+		}
+		if i == 1599 {
+			r.DecisionID = "dec-latest"
+			r.NoiseScore = 88
+		}
+		b, err := json.Marshal(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sb.Write(b)
+		sb.WriteByte('\n')
+	}
+	if sb.Len() <= int(auditTailBytes) {
+		t.Fatalf("test log size %d must exceed %d", sb.Len(), auditTailBytes)
+	}
+	if err := os.WriteFile(logPath, []byte(sb.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	s := oracleTUIState{auditLog: logPath}
+	if !s.readRecentReceiptsTail(0) {
+		t.Fatal("first readRecentReceiptsTail should read from disk")
+	}
+	if !s.hasStat || len(s.receipts) == 0 || len(s.receipts) >= 1600 {
+		t.Fatalf("expected tail subset of receipts, got %d (hasStat=%v)", len(s.receipts), s.hasStat)
+	}
+	last := s.receipts[len(s.receipts)-1]
+	if last.DecisionID != "dec-latest" || last.NoiseScore != 88 {
+		t.Fatalf("latest receipt mismatch: %+v", last)
+	}
+
+	// Second call with unchanged size + modTime must skip re-reading
+	if s.readRecentReceiptsTail(0) {
+		t.Fatal("expected second readRecentReceiptsTail with unchanged stat to skip re-reading")
+	}
+
+	// Append a new receipt -> size/modTime changes -> re-reads
+	f, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	extra, _ := json.Marshal(eval.DecisionReceipt{DecisionID: "dec-appended", Verdict: eval.VerdictDeny, NoiseScore: 95})
+	_, _ = f.Write(append(extra, '\n'))
+	_ = f.Close()
+
+	if !s.readRecentReceiptsTail(0) {
+		t.Fatal("expected readRecentReceiptsTail after append to re-read")
+	}
+	if got := s.receipts[len(s.receipts)-1]; got.DecisionID != "dec-appended" || got.NoiseScore != 95 {
+		t.Fatalf("appended receipt mismatch: %+v", got)
+	}
+}

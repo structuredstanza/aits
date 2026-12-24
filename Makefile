@@ -18,7 +18,7 @@ IMAGE_TAG         ?= latest
 INSTALL_DESKTOP   ?= false
 BASE_IMAGE        ?= $(IMAGE_PREFIX)/base:$(IMAGE_TAG)
 
-.PHONY: help build build-mcp build-sentinel build-trace build-opsec build-oracle test test-tui test-mcp test-sentinel test-opsec test-studio vet vet-tui vet-mcp vet-sentinel vet-opsec install uninstall install-codium clean \
+.PHONY: help build build-mcp build-sentinel build-trace build-opsec build-oracle test test-tui test-mcp test-sentinel test-opsec test-studio test-e2e vet vet-tui vet-mcp vet-sentinel vet-opsec install uninstall install-codium package-bench clean \
         image-base image-web image-ad image-osint image-full rebuild-images rebuild-all \
         lint-scripts lint-studio
 
@@ -68,6 +68,9 @@ test-opsec: ## Run AITS Oracle Go unit tests with race detector
 test-studio: ## Run AITS Bench Node.js unit tests (zero external deps)
 	cd "$(STUDIO_DIR)" && node --test test/*.test.js
 
+test-e2e: ## Run live cross-product E2E smoke suite against Podman
+	bash "$(CURDIR)/scripts/e2e-smoke.sh"
+
 vet: vet-tui vet-mcp vet-sentinel vet-opsec ## Run go vet on all TUI, Core, MCP, Trace, and Oracle packages
 	cd "$(WORKSTATION_DIR)" && go vet ./...
 
@@ -101,6 +104,9 @@ install-codium: ## Install AITS Bench extension into VSCodium (~/.vscode-oss/ext
 	@mkdir -p "$(HOME)/.vscode-oss/extensions"
 	ln -sfn "$(STUDIO_DIR)" "$(HOME)/.vscode-oss/extensions/aits.aits-bench-0.1.0"
 	@echo "Installed AITS Bench extension into $(HOME)/.vscode-oss/extensions/aits.aits-bench-0.1.0"
+
+package-bench: ## Package AITS Bench (studio/) into dist/aits-bench-<version>.vsix
+	python3 "$(CURDIR)/scripts/package-bench.py"
 
 clean: ## Remove build artifacts
 	rm -rf "$(BIN_DIR)"
@@ -153,7 +159,8 @@ lint-scripts: ## Validate shell scripts syntax with bash -n (and zsh -n if insta
 		"$(WORKSTATION_DIR)/images/scripts/resources-sync.sh" \
 		"$(WORKSTATION_DIR)/images/scripts/smoke-test.sh" \
 		"$(SENTINEL_DIR)/hooks/sentinel.bash" \
-		"$(OPSEC_DIR)/scripts/sync-kb-sources.sh"; do \
+		"$(OPSEC_DIR)/scripts/sync-kb-sources.sh" \
+		"$(CURDIR)/scripts/e2e-smoke.sh"; do \
 		echo "Checking bash syntax: $$f"; \
 		bash -n "$$f"; \
 	done; \

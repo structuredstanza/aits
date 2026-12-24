@@ -512,3 +512,238 @@ func TestCLI_StartProfilePreservesImageAndEphemeralRace(t *testing.T) {
 		t.Fatalf("expected retry with random suffix after aits-ad-temp conflict, got %+v", rt3.runSpecs)
 	}
 }
+
+func TestCLI_UpIdempotentAndCWDAutoContext(t *testing.T) {
+	// 1. CWD auto-context with roe.yml + lab.ovpn and no explicit <name>.
+	engDir := filepath.Join(t.TempDir(), "aits-acme-corp")
+	if err := os.MkdirAll(engDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(engDir, "roe.yml"), []byte("engagement_name: acme-corp\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ovpnFile := filepath.Join(engDir, "lab.ovpn")
+	if err := os.WriteFile(ovpnFile, []byte("client\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(engDir)
+
+	rt1 := &stubRuntime{inspectErr: errors.New("not found")}
+	app1, out1, err1, _ := newTestApp(t, rt1)
+	if code := app1.Run(context.Background(), []string{"up", "--detach"}); code != 0 {
+		t.Fatalf("aits up --detach exited %d: %s", code, err1.String())
+	}
+	if len(rt1.runSpecs) != 1 {
+		t.Fatalf("expected 1 runSpec, got %d", len(rt1.runSpecs))
+	}
+	spec := rt1.runSpecs[0]
+	if spec.Name != "aits-acme-corp" {
+		t.Errorf("expected container aits-acme-corp, got %q", spec.Name)
+	}
+	if spec.Labels[container.LabelWorkspace] != engDir {
+		t.Errorf("expected --cwd workspace %q, got %q", engDir, spec.Labels[container.LabelWorkspace])
+	}
+	if spec.Labels[container.LabelVPN] != "lab.ovpn" {
+		t.Errorf("expected auto-wired lab.ovpn, got %q", spec.Labels[container.LabelVPN])
+	}
+	if !strings.Contains(err1.String(), "Auto-context acme-corp") {
+		t.Errorf("expected auto-context notice on stderr, got: %s", err1.String())
+	}
+	if !strings.Contains(out1.String(), "Up acme-corp") {
+		t.Errorf("expected Up summary on stdout, got: %s", out1.String())
+	}
+
+	// 2. Idempotent `aits up` when container already exists (stopped -> starts & attaches cleanly).
+	rt2 := &stubRuntime{
+		inspectInfo: &runtime.ContainerInfo{
+			ID:    "cid99",
+			Name:  "aits-acme-corp",
+			Image: "aits/base:latest",
+			State: "stopped",
+			Labels: map[string]string{
+				container.LabelName: "acme-corp",
+			},
+		},
+	}
+	app2, _, err2, _ := newTestApp(t, rt2)
+	if code := app2.Run(context.Background(), []string{"up", "acme-corp"}); code != 0 {
+		t.Fatalf("idempotent up exited %d: %s", code, err2.String())
+	}
+	if len(rt2.runSpecs) != 0 {
+		t.Errorf("idempotent up must not recreate existing container: %+v", rt2.runSpecs)
+	}
+	if len(rt2.started) != 1 || rt2.started[0] != "aits-acme-corp" {
+		t.Errorf("expected existing stopped container to be started, got %v", rt2.started)
+	}
+	if len(rt2.execSpecs) != 1 || rt2.execSpecs[0].Container != "aits-acme-corp" {
+		t.Errorf("expected shell attach via exec, got %+v", rt2.execSpecs)
+	}
+}
+
+func TestCLI_DownWorkspaceAndAll(t *testing.T) {
+	// 1. Default `aits down <name>` stops+removes container while preserving workspace.
+	rt1 := &stubRuntime{}
+	app1, out1, err1, tmp1 := newTestApp(t, rt1)
+	ws1 := filepath.Join(tmp1, "workspaces", "acme")
+	if err := os.MkdirAll(ws1, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if code := app1.Run(context.Background(), []string{"down", "acme"}); code != 0 {
+		t.Fatalf("down acme exited %d: %s", code, err1.String())
+	}
+	if len(rt1.stopped) != 1 || rt1.stopped[0] != "aits-acme" || len(rt1.removed) != 1 || rt1.removed[0] != "aits-acme" {
+		t.Fatalf("expected stop+remove aits-acme, got stopped=%v removed=%v", rt1.stopped, rt1.removed)
+	}
+	if _, err := os.Stat(ws1); err != nil {
+		t.Fatalf("expected default down to preserve workspace %s: %v", ws1, err)
+	}
+	if !strings.Contains(out1.String(), "Down acme") {
+		t.Errorf("unexpected down output: %s", out1.String())
+	}
+
+	// 2. `--wipe` without `-y` honors `n` prompt (workspace preserved).
+	rt2 := &stubRuntime{}
+	app2, _, err2, tmp2 := newTestApp(t, rt2)
+	ws2 := filepath.Join(tmp2, "workspaces", "acme")
+	if err := os.MkdirAll(ws2, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	app2.Stdin = strings.NewReader("n\n")
+	if code := app2.Run(context.Background(), []string{"down", "acme", "--wipe"}); code != 0 {
+		t.Fatalf("down --wipe (n) exited %d: %s", code, err2.String())
+	}
+	if _, err := os.Stat(ws2); err != nil {
+		t.Fatalf("expected workspace %s preserved after 'n' prompt: %v", ws2, err)
+	}
+	if !strings.Contains(err2.String(), "Wipe workspace(s) for acme?") {
+		t.Errorf("expected wipe confirmation prompt on stderr, got: %s", err2.String())
+	}
+
+	// 3. `--wipe -y` deletes workspace without prompting.
+	rt3 := &stubRuntime{}
+	app3, out3, err3, tmp3 := newTestApp(t, rt3)
+	ws3 := filepath.Join(tmp3, "workspaces", "acme")
+	if err := os.MkdirAll(ws3, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if code := app3.Run(context.Background(), []string{"down", "acme", "--wipe", "-y"}); code != 0 {
+		t.Fatalf("down --wipe -y exited %d: %s", code, err3.String())
+	}
+	if _, err := os.Stat(ws3); !os.IsNotExist(err) {
+		t.Fatalf("expected workspace %s wiped with --wipe -y, stat err=%v", ws3, err)
+	}
+	if !strings.Contains(out3.String(), "workspace wiped") {
+		t.Errorf("expected wiped message in stdout, got: %s", out3.String())
+	}
+
+	// 4. `--all` removes all managed boxes.
+	rt4 := &stubRuntime{
+		listResult: []runtime.ContainerInfo{
+			{Name: "aits-box1", State: "running", Labels: map[string]string{container.LabelName: "box1"}},
+			{Name: "aits-box2", State: "stopped", Labels: map[string]string{container.LabelName: "box2"}},
+		},
+	}
+	app4, _, err4, _ := newTestApp(t, rt4)
+	if code := app4.Run(context.Background(), []string{"down", "--all"}); code != 0 {
+		t.Fatalf("down --all exited %d: %s", code, err4.String())
+	}
+	if len(rt4.stopped) != 1 || rt4.stopped[0] != "aits-box1" {
+		t.Errorf("expected only running box1 stopped, got %v", rt4.stopped)
+	}
+	if len(rt4.removed) != 2 || rt4.removed[0] != "aits-box1" || rt4.removed[1] != "aits-box2" {
+		t.Errorf("expected both boxes removed, got %v", rt4.removed)
+	}
+}
+
+func TestCLI_UIUpgradesFilterCreateRemoveAndEnter(t *testing.T) {
+	rt := &stubRuntime{
+		inspectErr: errors.New("not found"),
+		listResult: []runtime.ContainerInfo{
+			{
+				ID:     "cid1",
+				Name:   "aits-ad-corp",
+				Image:  "aits/ad:latest",
+				State:  "running",
+				Status: "Up 2h",
+				Labels: map[string]string{
+					container.LabelName:    "ad-corp",
+					container.LabelProfile: "local/ad-lab",
+				},
+			},
+			{
+				ID:     "cid2",
+				Name:   "aits-web-lab",
+				Image:  "aits/web:latest",
+				State:  "stopped",
+				Status: "Exited (0)",
+				Labels: map[string]string{
+					container.LabelName: "web-lab",
+				},
+			},
+		},
+	}
+	app, _, _, _ := newTestApp(t, rt)
+	mgr, _, err := app.newManager()
+	if err != nil {
+		t.Fatalf("newManager: %v", err)
+	}
+
+	// Sequence (note: on non-TTY strings.Reader, \x1b consumes one following byte in readEscapeKey, so \x1b\x1b = Esc):
+	// 1. `/web\r` -> filter to web-lab and apply
+	// 2. `\r` -> Enter attaches/execs web-lab
+	// 3. `\x1b\x1b` -> Esc clears active filter
+	// 4. `i\x1b\x1b` -> toggle info drawer, then Esc closes drawer (without quitting)
+	// 5. `n2box-new\r` -> [n]ew image 2(web), name "box-new", Enter creates+starts detached
+	// 6. `dy` -> [d]elete selected container (ad-corp) confirmed with 'y'
+	// 7. `q` -> quit
+	seq := "/web\r\r\x1b\x1bi\x1b\x1bn2box-new\rdyq"
+	var out bytes.Buffer
+	err = runUIWithIO(
+		context.Background(),
+		mgr,
+		strings.NewReader(seq),
+		&out,
+		tui.PlainTheme(),
+		true,
+		110,
+		24,
+		time.Hour,
+		nil,
+		make(chan struct{}),
+		nil,
+		nil,
+	)
+	if err != nil {
+		t.Fatalf("runUIWithIO error: %v", err)
+	}
+
+	rendered := out.String()
+	if !strings.Contains(rendered, "NAME") || !strings.Contains(rendered, "STATE") {
+		t.Errorf("expected column header row rendered in UI:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "[2s]") {
+		t.Errorf("expected [2s] refresh indicator in UI:\n%s", rendered)
+	}
+	if len(rt.execSpecs) != 1 || rt.execSpecs[0].Container != "aits-web-lab" {
+		t.Errorf("expected Enter to exec filtered web-lab, got %+v", rt.execSpecs)
+	}
+	if len(rt.runSpecs) != 1 || rt.runSpecs[0].Name != "aits-box-new" || rt.runSpecs[0].Image != "ghcr.io/structuredstanza/aits-web:latest" {
+		t.Errorf("expected [n] to create+start aits-box-new (web), got %+v", rt.runSpecs)
+	}
+	if !strings.Contains(rendered, "remove ad-corp? [y:rm  w:rm+wipe  n/Esc:cancel]") {
+		t.Errorf("expected [d] inline delete confirmation prompt in UI:\n%s", rendered)
+	}
+	if len(rt.removed) != 1 || rt.removed[0] != "aits-ad-corp" {
+		t.Errorf("expected [d]+y to remove aits-ad-corp, got %v", rt.removed)
+	}
+
+	// Verify [start-end/total] pagination indicator when len(list) > maxRows.
+	offset := 0
+	pgList := append(append([]runtime.ContainerInfo(nil), rt.listResult...), runtime.ContainerInfo{
+		ID: "cid3", Name: "aits-osint-1", Image: "aits/osint:latest", State: "running", Status: "Up 1m",
+	})
+	pgLines := buildUILinesWithStatus(pgList, UIStatus{}, 0, &offset, false, "", 110, 10, tui.PlainTheme())
+	if !strings.Contains(strings.Join(pgLines, "\n"), "[1-2/3]") {
+		t.Errorf("expected [1-2/3] pagination indicator, got:\n%s", strings.Join(pgLines, "\n"))
+	}
+}

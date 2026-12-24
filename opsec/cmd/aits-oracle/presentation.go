@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -330,17 +331,81 @@ func defaultAuditLogPath() string {
 	return filepath.Join(home, ".aits", "opsec-audit.ndjson")
 }
 
-func readRecentReceipts(path string, maxCount int) ([]eval.DecisionReceipt, int) {
-	f, err := os.Open(path)
+const auditTailBytes int64 = 256 * 1024
+
+type oracleTUIState struct {
+	sockPath      string
+	auditLog      string
+	status        *server.StatusResponse
+	statusErr     error
+	receipts      []eval.DecisionReceipt
+	totalReceipts int
+
+	cursor        int
+	offset        int
+	showDetail    bool
+	verdictFilter string
+	filtering     bool
+	filter        string
+	filterBuf     []rune
+	statusMsg     string
+
+	hasStat     bool
+	lastSize    int64
+	lastModTime time.Time
+
+	statusFn    func() (*server.StatusResponse, error)
+	setConfigFn func(server.ConfigRequest) (*server.StatusResponse, error)
+}
+
+func (s *oracleTUIState) readRecentReceiptsTail(maxCount int) bool {
+	if strings.TrimSpace(s.auditLog) == "" {
+		s.hasStat = false
+		s.lastSize = 0
+		s.lastModTime = time.Time{}
+		s.receipts = nil
+		s.totalReceipts = 0
+		return false
+	}
+
+	fi, err := os.Stat(s.auditLog)
 	if err != nil {
-		return nil, 0
+		s.hasStat = false
+		s.lastSize = 0
+		s.lastModTime = time.Time{}
+		s.receipts = nil
+		s.totalReceipts = 0
+		return false
+	}
+
+	if s.hasStat && fi.Size() == s.lastSize && fi.ModTime().Equal(s.lastModTime) {
+		return false
+	}
+
+	f, err := os.Open(s.auditLog)
+	if err != nil {
+		return false
 	}
 	defer f.Close()
+
+	var startOffset int64
+	if fi.Size() > auditTailBytes {
+		startOffset = fi.Size() - auditTailBytes
+		if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
+			return false
+		}
+	}
 
 	var all []eval.DecisionReceipt
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	firstLine := true
 	for sc.Scan() {
+		if startOffset > 0 && firstLine {
+			firstLine = false
+			continue
+		}
+		firstLine = false
 		line := strings.TrimSpace(sc.Text())
 		if line == "" {
 			continue
@@ -359,7 +424,264 @@ func readRecentReceipts(path string, maxCount int) ([]eval.DecisionReceipt, int)
 	if maxCount > 0 && len(all) > maxCount {
 		all = all[len(all)-maxCount:]
 	}
-	return all, total
+
+	s.hasStat = true
+	s.lastSize = fi.Size()
+	s.lastModTime = fi.ModTime()
+	s.receipts = all
+	s.totalReceipts = total
+	return true
+}
+
+func (s *oracleTUIState) refresh() {
+	s.readRecentReceiptsTail(0)
+	if s.statusFn != nil {
+		s.status, s.statusErr = s.statusFn()
+	}
+}
+
+func (s *oracleTUIState) activeTextFilter() string {
+	if s.filtering {
+		return string(s.filterBuf)
+	}
+	return s.filter
+}
+
+func (s *oracleTUIState) filteredReceipts() []eval.DecisionReceipt {
+	q := strings.ToLower(strings.TrimSpace(s.activeTextFilter()))
+	vf := strings.ToUpper(strings.TrimSpace(s.verdictFilter))
+	if q == "" && vf == "" {
+		return s.receipts
+	}
+	out := make([]eval.DecisionReceipt, 0, len(s.receipts))
+	for _, r := range s.receipts {
+		if vf != "" && strings.ToUpper(string(r.Verdict)) != vf {
+			continue
+		}
+		if q != "" {
+			hay := strings.ToLower(r.DecisionID + " " + r.Caller + " " + string(r.Verdict) + " " + strings.Join(r.MitreIDs, ","))
+			if !strings.Contains(hay, q) {
+				continue
+			}
+		}
+		out = append(out, r)
+	}
+	return out
+}
+
+func (s *oracleTUIState) pageSize(maxRows int) int {
+	if maxRows <= 0 {
+		maxRows = 12
+	}
+	// 2 header lines + 1 header rule + 1 table header + 1 bottom rule + 1 footer = 6
+	overhead := 6
+	if s.filtering {
+		overhead++
+	}
+	if s.showDetail && len(s.filteredReceipts()) > 0 {
+		overhead += 10 // 1 rule + 9 KV lines
+	}
+	rows := maxRows - overhead
+	if rows < 1 {
+		rows = 1
+	}
+	return rows
+}
+
+func (s *oracleTUIState) clampViewport(total, page int) {
+	if total <= 0 {
+		s.cursor = 0
+		s.offset = 0
+		return
+	}
+	if page < 1 {
+		page = 1
+	}
+	if s.cursor < 0 {
+		s.cursor = 0
+	}
+	if s.cursor >= total {
+		s.cursor = total - 1
+	}
+	if s.cursor < s.offset {
+		s.offset = s.cursor
+	}
+	if s.cursor >= s.offset+page {
+		s.offset = s.cursor - page + 1
+	}
+	if s.offset < 0 {
+		s.offset = 0
+	}
+	if maxOff := total - page; maxOff >= 0 && s.offset > maxOff {
+		s.offset = maxOff
+	}
+}
+
+func cycleVerdictFilter(cur string) string {
+	switch strings.ToUpper(strings.TrimSpace(cur)) {
+	case "":
+		return string(eval.VerdictDeny)
+	case string(eval.VerdictDeny):
+		return string(eval.VerdictAsk)
+	case string(eval.VerdictAsk):
+		return string(eval.VerdictAllow)
+	default:
+		return ""
+	}
+}
+
+func (s *oracleTUIState) toggleConfig(label string, cur bool, req server.ConfigRequest, extract func(*server.StatusResponse) bool) {
+	if s.setConfigFn == nil {
+		s.statusMsg = "daemon config unavailable"
+		return
+	}
+	next := !cur
+	st, err := s.setConfigFn(req)
+	if err != nil {
+		s.statusMsg = fmt.Sprintf("%s toggle failed: %v", label, err)
+		return
+	}
+	if st != nil {
+		s.status = st
+		s.statusErr = nil
+		next = extract(st)
+	}
+	if next {
+		s.statusMsg = label + ":on"
+	} else {
+		s.statusMsg = label + ":off"
+	}
+}
+
+// handleKey applies a key press to state and returns true if the TUI should exit.
+func (s *oracleTUIState) handleKey(k tui.Key, maxRows int) bool {
+	if k.Kind == tui.KeyCtrlC {
+		return true
+	}
+
+	if s.filtering {
+		switch k.Kind {
+		case tui.KeyEnter:
+			s.filter = strings.TrimSpace(string(s.filterBuf))
+			s.filtering = false
+			s.cursor = 0
+			s.offset = 0
+			return false
+		case tui.KeyEsc:
+			s.filtering = false
+			s.filter = ""
+			s.filterBuf = nil
+			s.cursor = 0
+			s.offset = 0
+			return false
+		case tui.KeyBackspace:
+			if len(s.filterBuf) > 0 {
+				s.filterBuf = s.filterBuf[:len(s.filterBuf)-1]
+				s.cursor = 0
+				s.offset = 0
+			}
+			return false
+		case tui.KeyCtrlU:
+			s.filterBuf = nil
+			s.cursor = 0
+			s.offset = 0
+			return false
+		case tui.KeyRune:
+			s.filterBuf = append(s.filterBuf, k.Rune)
+			s.cursor = 0
+			s.offset = 0
+			return false
+		}
+	}
+
+	filtered := s.filteredReceipts()
+	n := len(filtered)
+	page := s.pageSize(maxRows)
+
+	switch k.Kind {
+	case tui.KeyEsc:
+		if s.filter != "" {
+			s.filter = ""
+			s.filterBuf = nil
+			s.cursor = 0
+			s.offset = 0
+			return false
+		}
+		if s.showDetail {
+			s.showDetail = false
+			return false
+		}
+		return true
+	case tui.KeyUp:
+		if s.cursor > 0 {
+			s.cursor--
+		}
+	case tui.KeyDown:
+		if s.cursor+1 < n {
+			s.cursor++
+		}
+	case tui.KeyPageUp:
+		s.cursor -= page
+		if s.cursor < 0 {
+			s.cursor = 0
+		}
+	case tui.KeyPageDown:
+		if n > 0 {
+			s.cursor += page
+			if s.cursor >= n {
+				s.cursor = n - 1
+			}
+		}
+	case tui.KeyHome:
+		s.cursor = 0
+	case tui.KeyEnd:
+		if n > 0 {
+			s.cursor = n - 1
+		}
+	case tui.KeyEnter:
+		if n > 0 || s.showDetail {
+			s.showDetail = !s.showDetail
+		}
+	case tui.KeyRune:
+		switch k.Rune {
+		case 'q', 'Q':
+			return true
+		case 'k':
+			if s.cursor > 0 {
+				s.cursor--
+			}
+		case 'j':
+			if s.cursor+1 < n {
+				s.cursor++
+			}
+		case 'i', 'I':
+			if n > 0 || s.showDetail {
+				s.showDetail = !s.showDetail
+			}
+		case '/':
+			s.filtering = true
+			s.filterBuf = []rune(s.filter)
+		case 'f', 'F':
+			s.verdictFilter = cycleVerdictFilter(s.verdictFilter)
+			s.cursor = 0
+			s.offset = 0
+		case 'o', 'O':
+			cur := s.status != nil && s.status.OracleEnabled
+			next := !cur
+			s.toggleConfig("oracle", cur, server.ConfigRequest{OracleEnabled: &next}, func(st *server.StatusResponse) bool { return st.OracleEnabled })
+		case 't', 'T':
+			cur := s.status != nil && s.status.JudgeEnabled
+			next := !cur
+			s.toggleConfig("judge", cur, server.ConfigRequest{JudgeEnabled: &next}, func(st *server.StatusResponse) bool { return st.JudgeEnabled })
+		case 'r', 'R':
+			s.hasStat = false
+			s.refresh()
+			s.statusMsg = "refreshed"
+		}
+	}
+
+	s.clampViewport(len(s.filteredReceipts()), s.pageSize(maxRows))
+	return false
 }
 
 func shortTimestamp(ts string) string {
@@ -379,7 +701,14 @@ func shortTimestamp(ts string) string {
 	return ts
 }
 
-func renderOracleTUILines(st *server.StatusResponse, stErr error, receipts []eval.DecisionReceipt, sockPath string, totalReceipts int, width, maxRows int, theme tui.Theme) []string {
+func dashIfEmpty(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return "-"
+	}
+	return s
+}
+
+func (s *oracleTUIState) render(width, maxRows int, theme tui.Theme) []string {
 	if width <= 0 {
 		width = 80
 	}
@@ -388,56 +717,106 @@ func renderOracleTUILines(st *server.StatusResponse, stErr error, receipts []eva
 	}
 
 	posture := "offline"
+	oracle := "off"
 	vpn := "-"
 	kbCount := "0"
 	judge := "off"
-	if stErr == nil && st != nil {
-		if st.Posture != "" {
-			posture = st.Posture
+	burst := "0/m"
+	thresh := 0
+	if s.statusErr == nil && s.status != nil {
+		if s.status.Posture != "" {
+			posture = s.status.Posture
+			thresh = roe.Posture(s.status.Posture).MaxNoiseScore()
 		} else {
 			posture = "none"
 		}
-		if st.VPNOK {
-			vpn = st.VPNActiveIface
+		if s.status.OracleEnabled {
+			oracle = "on"
+		}
+		if s.status.VPNOK {
+			vpn = s.status.VPNActiveIface
 			if vpn == "" {
 				vpn = "up"
 			}
-		} else if st.RequireVPN {
+		} else if s.status.RequireVPN {
 			vpn = "down"
 		} else {
 			vpn = "none"
 		}
-		kbCount = fmt.Sprintf("%d", st.KBRuleCount)
-		if st.JudgeEnabled {
+		kbCount = fmt.Sprintf("%d", s.status.KBRuleCount)
+		if s.status.JudgeEnabled {
 			judge = "on"
 		}
+		burst = fmt.Sprintf("%d/m", s.status.BurstRate1m)
 	}
 
-	header := fmt.Sprintf("%s  uds:%s (0600)  roe:%s  vpn:%s  kb:%s  judge:%s",
-		theme.Accent("aits-oracle tui"),
-		sockPath,
+	lastNoise := 0
+	if len(s.receipts) > 0 {
+		lastNoise = s.receipts[len(s.receipts)-1].NoiseScore
+	}
+	meter := tui.NoiseMeter(lastNoise, thresh, 10, theme)
+
+	var badges []string
+	if s.verdictFilter != "" {
+		badges = append(badges, theme.Badge("["+s.verdictFilter+"]", s.verdictFilter))
+	}
+	if activeF := strings.TrimSpace(s.activeTextFilter()); activeF != "" {
+		badge := fmt.Sprintf("filter:%q", activeF)
+		if theme.Color() {
+			badge = theme.Accent(badge)
+		}
+		badges = append(badges, badge)
+	}
+
+	topHeader := fmt.Sprintf("%s  noise %s", theme.Accent("aits-oracle tui"), meter)
+	if len(badges) > 0 {
+		topHeader += "  " + strings.Join(badges, " ")
+	}
+	statusLine := fmt.Sprintf("oracle:%s  roe:%s  vpn:%s  kb:%s  judge:%s  burst:%s  uds:%s (0600)",
+		oracle,
 		posture,
 		vpn,
 		kbCount,
 		judge,
+		burst,
+		s.sockPath,
 	)
 
 	lines := []string{
-		clampLine(header, width),
+		clampLine(topHeader, width),
+		clampLine(statusLine, width),
 		tui.Rule(width, theme),
 	}
 
-	tailRows := maxRows - 4 // header + 2 rules + footer
-	if tailRows < 1 {
-		tailRows = 1
+	if s.filtering {
+		fLine := fmt.Sprintf("filter> %s_", string(s.filterBuf))
+		if theme.Color() {
+			fLine = theme.Accent("filter> ") + theme.Primary(string(s.filterBuf)+"_")
+		}
+		lines = append(lines, clampLine(fLine, width))
 	}
-	display := receipts
-	if len(display) > tailRows {
-		display = display[len(display)-tailRows:]
+
+	filtered := s.filteredReceipts()
+	page := s.pageSize(maxRows)
+	s.clampViewport(len(filtered), page)
+
+	startIdx, endIdx := 0, 0
+	var display []eval.DecisionReceipt
+	if len(filtered) > 0 {
+		end := s.offset + page
+		if end > len(filtered) {
+			end = len(filtered)
+		}
+		display = filtered[s.offset:end]
+		startIdx = s.offset + 1
+		endIdx = end
 	}
 
 	if len(display) == 0 {
 		msg := "  (no decision receipts in audit log)"
+		if len(s.receipts) > 0 {
+			msg = "  (no receipts match current filter)"
+		}
 		if theme.Color() {
 			msg = theme.Dim(msg)
 		}
@@ -459,6 +838,10 @@ func renderOracleTUILines(st *server.StatusResponse, stErr error, receipts []eva
 				mitre,
 			})
 		}
+		tblWidth := width - 2
+		if tblWidth < 1 {
+			tblWidth = 1
+		}
 		tbl := tui.Table{
 			Columns: []tui.Column{
 				{Header: "TIME", Priority: tui.P0, MinWidth: 8, MaxWidth: 10},
@@ -472,16 +855,66 @@ func renderOracleTUILines(st *server.StatusResponse, stErr error, receipts []eva
 			Theme: theme,
 			Plain: true,
 		}
-		lines = append(lines, tbl.RenderLines(width)...)
+		tblLines := tbl.RenderLines(tblWidth)
+		for i, tl := range tblLines {
+			prefix := "  "
+			if i > 0 && s.offset+(i-1) == s.cursor {
+				prefix = "› "
+				if theme.Color() {
+					prefix = theme.Accent("› ")
+				}
+			}
+			lines = append(lines, clampLine(prefix+tl, width))
+		}
+	}
+
+	if s.showDetail && len(filtered) > 0 {
+		sel := filtered[s.cursor]
+		mitre := "-"
+		if len(sel.MitreIDs) > 0 {
+			mitre = strings.Join(sel.MitreIDs, ", ")
+		}
+		const keyW = 13
+		lines = append(lines, tui.Rule(width, theme))
+		lines = append(lines, tui.KVLine("decision_id", dashIfEmpty(sel.DecisionID), keyW, width, theme))
+		lines = append(lines, tui.KVLine("verdict", dashIfEmpty(string(sel.Verdict)), keyW, width, theme))
+		lines = append(lines, tui.KVLine("noise_score", fmt.Sprintf("%d", sel.NoiseScore), keyW, width, theme))
+		lines = append(lines, tui.KVLine("caller", dashIfEmpty(sel.Caller), keyW, width, theme))
+		lines = append(lines, tui.KVLine("timestamp", dashIfEmpty(sel.Timestamp), keyW, width, theme))
+		lines = append(lines, tui.KVLine("mitre_ids", mitre, keyW, width, theme))
+		lines = append(lines, tui.KVLine("roe_hash", dashIfEmpty(sel.RoEHash), keyW, width, theme))
+		lines = append(lines, tui.KVLine("context_hash", dashIfEmpty(sel.ContextHash), keyW, width, theme))
+		lines = append(lines, tui.KVLine("receipt_hash", dashIfEmpty(sel.ReceiptHash), keyW, width, theme))
 	}
 
 	lines = append(lines, tui.Rule(width, theme))
-	footer := fmt.Sprintf("[r:refresh  q:quit]  receipts:%d", totalReceipts)
+	countStr := fmt.Sprintf("[%d-%d/%d]  receipts:%d", startIdx, endIdx, len(filtered), s.totalReceipts)
+	hints := "[↑/↓ Enter:info /:filter f:verdict o:oracle t:judge r q]"
+	if s.filtering {
+		hints = "[type:filter Enter:apply Esc:clear]"
+	}
+	footer := countStr
+	if s.statusMsg != "" {
+		footer += "  " + s.statusMsg
+	}
 	if theme.Color() {
-		footer = theme.Dim("[r:refresh  q:quit]") + fmt.Sprintf("  receipts:%d", totalReceipts)
+		footer += "  " + theme.Dim(hints)
+	} else {
+		footer += "  " + hints
 	}
 	lines = append(lines, clampLine(footer, width))
 	return lines
+}
+
+func renderOracleTUILines(st *server.StatusResponse, stErr error, receipts []eval.DecisionReceipt, sockPath string, totalReceipts int, width, maxRows int, theme tui.Theme) []string {
+	s := oracleTUIState{
+		sockPath:      sockPath,
+		status:        st,
+		statusErr:     stErr,
+		receipts:      receipts,
+		totalReceipts: totalReceipts,
+	}
+	return s.render(width, maxRows, theme)
 }
 
 func cmdTUI(args []string) int {
@@ -492,14 +925,16 @@ func cmdTUI(args []string) int {
 		return 1
 	}
 
+	client := server.NewClient(*sock, 2*time.Second)
+
 	// Non-TTY degrades cleanly to status snapshot (or offline Concept A snapshot if daemon is stopped).
 	if !tui.IsTTY(os.Stdout) {
-		client := server.NewClient(*sock, 3*time.Second)
 		st, err := client.Status(context.Background())
 		if err != nil {
 			cols, _ := termSize()
-			receipts, total := readRecentReceipts(*auditLog, 8)
-			lines := renderOracleTUILines(nil, err, receipts, *sock, total, cols, 12, tui.PlainTheme())
+			s := oracleTUIState{sockPath: *sock, auditLog: *auditLog}
+			s.readRecentReceiptsTail(8)
+			lines := renderOracleTUILines(nil, err, s.receipts, *sock, s.totalReceipts, cols, 12, tui.PlainTheme())
 			for _, line := range lines {
 				fmt.Fprintln(os.Stdout, line)
 			}
@@ -513,6 +948,9 @@ func cmdTUI(args []string) int {
 
 	theme := tui.DetectTheme(os.Stdout)
 	reg := tui.NewInlineRegion(os.Stdout, theme, true)
+	fmt.Fprint(os.Stdout, "\x1b[?25l")
+	defer fmt.Fprint(os.Stdout, "\x1b[?25h")
+	defer reg.Clear()
 
 	if tui.IsTTY(os.Stdin) {
 		restore, err := tui.MakeRaw(os.Stdin.Fd())
@@ -540,23 +978,32 @@ func cmdTUI(args []string) int {
 		}
 	}()
 
-	client := server.NewClient(*sock, 2*time.Second)
-	draw := func() {
-		cols, rows := termSize()
-		st, stErr := client.Status(context.Background())
-		maxTail := rows - 4
-		if maxTail < 4 {
-			maxTail = 4
-		}
-		if maxTail > 16 {
-			maxTail = 16
-		}
-		receipts, total := readRecentReceipts(*auditLog, maxTail)
-		lines := renderOracleTUILines(st, stErr, receipts, *sock, total, cols, rows, theme)
-		reg.Render(lines, cols)
+	state := oracleTUIState{
+		sockPath: *sock,
+		auditLog: *auditLog,
+		statusFn: func() (*server.StatusResponse, error) {
+			return client.Status(context.Background())
+		},
+		setConfigFn: func(req server.ConfigRequest) (*server.StatusResponse, error) {
+			return client.SetConfig(context.Background(), req)
+		},
 	}
 
-	draw()
+	redraw := func() {
+		cols, rows := termSize()
+		lines := state.render(cols, rows, theme)
+		reg.Render(lines, cols)
+	}
+	refreshAndDraw := func() {
+		state.refresh()
+		redraw()
+	}
+
+	state.refresh()
+	if len(state.receipts) > 0 {
+		state.cursor = len(state.receipts) - 1
+	}
+	redraw()
 
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -566,24 +1013,18 @@ func cmdTUI(args []string) int {
 		case <-sigCh:
 			return 0
 		case <-resizeCh:
-			draw()
+			redraw()
 		case <-ticker.C:
-			draw()
+			refreshAndDraw()
 		case k, ok := <-keyCh:
 			if !ok {
 				return 0
 			}
-			switch k.Kind {
-			case tui.KeyCtrlC, tui.KeyEsc:
+			_, rows := termSize()
+			if state.handleKey(k, rows) {
 				return 0
-			case tui.KeyRune:
-				switch k.Rune {
-				case 'q', 'Q':
-					return 0
-				case 'r', 'R':
-					draw()
-				}
 			}
+			redraw()
 		}
 	}
 }

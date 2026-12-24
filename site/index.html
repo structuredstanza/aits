@@ -169,13 +169,13 @@
         <article class="value-box">
           <div class="value-meta">
             <span class="mono">03 / USABILITY</span>
-            <span class="mono value-metric">zsh + tmux + aih</span>
+            <span class="mono value-metric">fish + tmux + aih</span>
           </div>
           <h2>Built for live operator speed</h2>
           <p>
-            High-signal <code>zsh</code>/<code>tmux</code> HUD with live VPN IP and <code>[REC]</code> badges,
-            pipe-safe <code>pkg/tui</code> inline watch views, inline <code>/dev/tty</code> <code>aih set</code>
-            exports (<code>$IP</code>, <code>$USER</code>, <code>$DC_IP</code>), and declarative YAML profiles.
+            High-signal <code>fish</code>/<code>tmux</code> <code>aits-topbar</code> HUD with live VPN IP,
+            Oracle meter, and <code>[REC]</code> badges, pipe-safe <code>pkg/tui</code> inline watch views,
+            <code>aih set</code> exports (<code>$IP</code>, <code>$USER</code>, <code>$DC_IP</code>), and YAML profiles.
           </p>
         </article>
       </div>
@@ -215,7 +215,7 @@
             </div>
             <ul class="iso-list">
               <li><strong>Isolated VPN:</strong> <code>CAP_NET_ADMIN</code> + <code>/dev/net/tun</code> · OpenVPN / WireGuard</li>
-              <li><strong>Operator Shell:</strong> <code>zsh</code> + <code>tmux</code> + <code>aih</code> live exports + <code>[REC]</code></li>
+              <li><strong>Operator Shell:</strong> <code>fish</code> + <code>zsh</code> + <code>tmux</code> <code>aits-topbar</code> HUD + <code>aih</code> exports + <code>[REC]</code></li>
               <li><strong>Toolchains:</strong> Isolated <code>uv tool</code> venvs &amp; Go binaries in <code>/opt/tools/bin</code></li>
               <li><strong>Desktop Mode:</strong> Optional XFCE + localhost <code>Xvnc</code> with PAM auth</li>
             </ul>
@@ -257,7 +257,7 @@
           <button type="button" class="product-tab is-active" role="tab" aria-selected="true" data-product-tab="core">
             <span class="mono product-tab-num">01 · AVAILABLE NOW</span>
             <span class="product-tab-name">AITS Core</span>
-            <span class="product-tab-desc">CLI, layered Kali images, <code>aits ui</code> &amp; <code>aits-hist</code></span>
+            <span class="product-tab-desc">CLI, <code>aits up/down</code>, Fish HUD &amp; <code>aits ui</code></span>
           </button>
           <button type="button" class="product-tab" role="tab" aria-selected="false" data-product-tab="mcp">
             <span class="mono product-tab-num">02 · AVAILABLE NOW</span>
@@ -272,12 +272,12 @@
           <button type="button" class="product-tab" role="tab" aria-selected="false" data-product-tab="bench">
             <span class="mono product-tab-num">04 · AVAILABLE NOW</span>
             <span class="product-tab-name">AITS Bench</span>
-            <span class="product-tab-desc">VS Code / Cursor cockpit, Rooms, OPSEC meter &amp; Atlas</span>
+            <span class="product-tab-desc"><code>.vsix</code> &amp; <code>aits-bench-web</code>, Rooms &amp; Target Map</span>
           </button>
           <button type="button" class="product-tab" role="tab" aria-selected="false" data-product-tab="oracle">
             <span class="mono product-tab-num">05 · AVAILABLE NOW</span>
             <span class="product-tab-name">AITS Oracle</span>
-            <span class="product-tab-desc">4,556-rule CLI KB, RE2 scrub &amp; ONNX Tier-2 UDS</span>
+            <span class="product-tab-desc">5,045-rule CLI KB, RE2 scrub &amp; ONNX Tier-2 UDS</span>
           </button>
         </div>
 
@@ -287,14 +287,14 @@
             <div class="stage-col">
               <h3 class="stage-title">Layered Image Profiles</h3>
               <p class="stage-sub">
-                Built on <code>kalilinux/kali-rolling</code> with multi-stage static <code>aits-hist</code>,
-                <code>uv tool</code> isolation, and multi-arch <code>amd64</code> / <code>arm64</code> CI builds.
+                Built on <code>kalilinux/kali-rolling</code> with baked static <code>aits-hist</code>,
+                <code>aits-oracle</code>, and <code>aits-trace</code> binaries, <code>uv tool</code> isolation, and <code>amd64</code> / <code>arm64</code> builds.
               </p>
 
               <div class="spec-matrix">
                 <div class="spec-row">
                   <code class="spec-key">aits/base</code>
-                  <span class="spec-val">Core operator shell (<code>zsh</code>, <code>tmux</code>, <code>aits-hist</code>, OpenVPN/WireGuard, optional XFCE/noVNC)</span>
+                  <span class="spec-val">Core operator shell (<code>fish</code> + <code>tmux</code> persistent <code>aits-topbar</code> HUD, <code>zsh</code>, baked <code>aits-hist</code>/<code>aits-oracle</code>/<code>aits-trace</code>, VPN, optional XFCE/noVNC)</span>
                 </div>
                 <div class="spec-row">
                   <code class="spec-key">aits/web</code>
@@ -327,11 +327,11 @@
 
               <div class="cli-panel is-active" data-cli-panel="lifecycle">
                 <ul class="cmd-list">
-                  <li><code>aits start &lt;name&gt; --image ad --vpn lab.ovpn --log</code><span>Launch isolated container + VPN + recording</span></li>
-                  <li><code>aits exec &lt;name&gt;</code><span>Attach interactive zsh/tmux shell</span></li>
-                  <li><code>aits ls</code> / <code>aits ui &lt;name&gt;</code><span>List containers or launch inline pipe-safe <code>pkg/tui</code> watch view</span></li>
-                  <li><code>aits info &lt;name&gt;</code><span>Inspect workspace, VPN IP, and noVNC credentials</span></li>
-                  <li><code>aits stop &lt;name&gt;</code> / <code>aits rm &lt;name&gt; --wipe-workspace</code><span>Graceful stop or clean teardown</span></li>
+                  <li><code>aits up [name] [alias]</code> / <code>aits down [name] [--wipe]</code><span>Idempotent create/attach or clean stop + remove</span></li>
+                  <li><code>aits start &lt;alias&gt; --rm</code> / <code>--vpn lab.ovpn --log</code><span>Disposable box or persistent VPN + recording</span></li>
+                  <li><code>aits exec &lt;name&gt;</code><span>Attach interactive Fish/tmux HUD shell</span></li>
+                  <li><code>aits ui</code> / <code>aits ls</code><span>Interactive watch (<code>Enter</code> attach, <code>n</code>/<code>d</code>/<code>/</code> controls)</span></li>
+                  <li><code>aits info &lt;name&gt;</code> / <code>aits rm &lt;name&gt; --wipe-workspace</code><span>Inspect VPN/noVNC state or remove workspace</span></li>
                 </ul>
               </div>
 
@@ -477,28 +477,28 @@
         <article class="product-stage" id="product-bench" data-product-panel="bench">
           <div class="stage-grid">
             <div class="stage-col">
-              <h3 class="stage-title">Integrated Hacking Environment (VS Code / Cursor / Windsurf)</h3>
+              <h3 class="stage-title">Integrated Hacking Environment (<code>.vsix</code> &amp; Standalone Web)</h3>
               <p class="stage-sub">
-                Zero-dependency Node.js extension (&lt;50ms activation, strict nonce CSP Webview) wired directly
-                to <code>aits-mcp</code> for isolated container execution.
+                Zero-dependency VSCodium / VS Code / Cursor <code>.vsix</code> (&lt;50ms activation, strict nonce CSP) plus
+                standalone local web mode (<code>aits-bench-web</code>) wired directly to <code>aits-mcp</code>.
               </p>
 
               <div class="spec-matrix">
                 <div class="spec-row">
                   <code class="spec-key">Rooms</code>
-                  <span class="spec-val">Parallel split-pane <strong>Rooms &amp; Sessions</strong> running 2–4 independent models, modes (<code>Plan</code> / <code>Ask</code> / <code>Auto</code> / <code>Bypass</code>), and personas (<code>Operator</code> / <code>Mentor</code>)</span>
+                  <span class="spec-val">Parallel split-pane <strong>Rooms &amp; Sessions</strong> with live model probing, modes (<code>Plan</code> / <code>Ask</code> / <code>Auto</code> / <code>Bypass</code>), and <code>Operator</code> / <code>Mentor</code> / <code>Stealth</code> personas</span>
                 </div>
                 <div class="spec-row">
                   <code class="spec-key">LLM OpSec</code>
-                  <span class="spec-val">Cloud + local <code>Ollama</code> / <code>LM Studio</code> with <code>SecretStorage</code>, Room OPSEC meter, transparent <code>scrub</code> &#8596; <code>rehydrate</code>, and <code>/oracle on|off|status|tier2 on|off</code></span>
+                  <span class="spec-val">Cloud + local <code>Ollama</code> / <code>LM Studio</code> with <code>SecretStorage</code> / <code>0600</code> key store, on-demand masked credentials, Room OPSEC meter, <code>scrub</code> &#8596; <code>rehydrate</code> &amp; <code>/oracle</code></span>
                 </div>
                 <div class="spec-row">
                   <code class="spec-key">Guardrails</code>
                   <span class="spec-val">Non-bypassable host-escape safety floor, indirect prompt-injection quarantine, and fail-closed <code>opsec.sock</code> CIDR/domain scope checks</span>
                 </div>
                 <div class="spec-row">
-                  <code class="spec-key">Atlas &amp; KC</code>
-                  <span class="spec-val">Automated <strong>Kill-Chain</strong> timeline tracker and zero-dep offline <strong>Atlas</strong> markdown BM25 search (AD, Web, Linux PrivEsc, Pivoting)</span>
+                  <code class="spec-key">Map &amp; Atlas</code>
+                  <span class="spec-val">Full-canvas <strong>Target Environment Map</strong>, automated <strong>Kill-Chain</strong> timeline tracker, and zero-dep offline <strong>Atlas</strong> BM25 search</span>
                 </div>
               </div>
             </div>
@@ -531,8 +531,8 @@
               <h3 class="stage-title">Fail-Closed OPSEC &amp; Cloud LLM Safety Layer</h3>
               <p class="stage-sub">
                 Shared stdlib-only Go daemon (<code>aits-oracle</code>) listening strictly on a local Unix Domain Socket
-                (<code>~/.aits/opsec.sock</code>, <code>0600</code> perms, zero TCP listeners) with signed SHA-256 decision receipts,
-                <code>aits-oracle tui</code> watch view, and <code>/oracle</code> cross-suite wiring.
+                (<code>~/.aits/opsec.sock</code>, <code>0600</code> perms, zero TCP listeners) with signed SHA-256 receipts,
+                subshell <code>bash -c</code> unwrapping, interactive <code>aits-oracle tui</code> (<code>o</code>/<code>t</code>/<code>f</code>/<code>Enter</code>), and <code>/oracle</code> wiring.
               </p>
 
               <div class="spec-matrix">
@@ -546,7 +546,7 @@
                 </div>
                 <div class="spec-row">
                   <code class="spec-key">Offline KB</code>
-                  <span class="spec-val">4,556 quality-filtered CLI detection rules (SigmaHQ, Atomic Red Team, Elastic, LOLBAS, GTFOBins, WADComs, HijackLibs) + 706 active MITRE ATT&amp;CK techniques (0% benign FPR, 2.4 ms UDS), OS telemetry (Sysmon / auditd / macOS ES), and SARIF v2.1.0 linter</span>
+                  <span class="spec-val">5,045 quality-filtered CLI detection rules (SigmaHQ, Atomic Red Team, Elastic, LOLBAS, GTFOBins, WADComs, HijackLibs) + 100% Kali host-interacting tool taxonomy (540 entries) + 706 MITRE ATT&amp;CK techniques (0% benign FPR, 2.4 ms UDS), OS telemetry, and SARIF v2.1.0 linter</span>
                 </div>
                 <div class="spec-row">
                   <code class="spec-key">LLM Scrub</code>

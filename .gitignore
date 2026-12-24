@@ -1,5 +1,6 @@
-# Compiled binaries
+# Compiled binaries & packages
 /bin/
+/dist/
 *.exe
 *.vsix
 

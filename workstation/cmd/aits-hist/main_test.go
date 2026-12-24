@@ -166,9 +166,9 @@ func TestPickerAndActiveIndicators(t *testing.T) {
 		t.Fatalf("revealed preview missing password: %q", cfg.Items[0].Preview)
 	}
 
-	// Test live reveal toggle ('v') + filter ('web') + Enter via tui.Picker.RunWithIO.
+	// Test live reveal toggle (Tab) + filter ('web') + Enter via tui.Picker.RunWithIO.
 	var out bytes.Buffer
-	chosen, err := tui.NewPicker(cfg).RunWithIO(strings.NewReader("vweb\r"), &out, 100, 24)
+	chosen, err := tui.NewPicker(cfg).RunWithIO(strings.NewReader("\tweb\r"), &out, 100, 24)
 	if err != nil || chosen.ID != "c2" {
 		t.Fatalf("picker filter+enter got id=%q err=%v", chosen.ID, err)
 	}
@@ -176,7 +176,7 @@ func TestPickerAndActiveIndicators(t *testing.T) {
 		t.Fatalf("picker must not use alt-buffer")
 	}
 	if !strings.Contains(out.String(), "SqlSecret!1") {
-		t.Fatalf("expected [v] reveal to show password in preview before filtering")
+		t.Fatalf("expected [Tab] reveal to show password in preview before filtering")
 	}
 
 	// Cancel via Ctrl-C.

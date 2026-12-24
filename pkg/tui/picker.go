@@ -52,19 +52,25 @@ func (p *Picker) RunTTY() (PickerItem, error) {
 	}
 	defer restore()
 
-	_, stopResize := WatchResize()
+	resizeCh, stopResize := WatchResize()
 	defer stopResize()
 
 	cols, rows := Size(tty.Fd())
 	if p.cfg.Theme.Mode == ColorNone && ColorEnabled(tty) {
 		p.cfg.Theme = DetectTheme(tty)
 	}
-	return p.RunWithIO(tty, tty, cols, rows)
+	return p.runWithIO(tty, tty, cols, rows, func() (int, int) {
+		return Size(tty.Fd())
+	}, resizeCh)
 }
 
 // RunWithIO runs the picker deterministically against the provided reader, writer,
 // and terminal dimensions.
 func (p *Picker) RunWithIO(in io.Reader, out io.Writer, width, height int) (PickerItem, error) {
+	return p.runWithIO(in, out, width, height, nil, nil)
+}
+
+func (p *Picker) runWithIO(in io.Reader, out io.Writer, width, height int, sizeFn func() (int, int), resizeCh <-chan struct{}) (PickerItem, error) {
 	if width <= 0 {
 		width = 80
 	}
@@ -72,12 +78,15 @@ func (p *Picker) RunWithIO(in io.Reader, out io.Writer, width, height int) (Pick
 		height = 24
 	}
 
-	maxRows := height - 6
-	if maxRows > 10 {
-		maxRows = 10
-	}
-	if maxRows < 1 {
-		maxRows = 1
+	calcMaxRows := func(h int) int {
+		m := h - 6
+		if m > 10 {
+			m = 10
+		}
+		if m < 1 {
+			m = 1
+		}
+		return m
 	}
 
 	var query []rune
@@ -93,7 +102,13 @@ func (p *Picker) RunWithIO(in io.Reader, out io.Writer, width, height int) (Pick
 		}
 	}
 
-	for {
+	renderFrame := func() {
+		if sizeFn != nil {
+			if w, h := sizeFn(); w > 0 && h > 0 {
+				width, height = w, h
+			}
+		}
+		maxRows := calcMaxRows(height)
 		filtered := p.filter(string(query))
 		if cursor >= len(filtered) {
 			cursor = len(filtered) - 1
@@ -112,15 +127,55 @@ func (p *Picker) RunWithIO(in io.Reader, out io.Writer, width, height int) (Pick
 		}
 
 		lines := p.renderLines(filtered, query, cursor, offset, maxRows, revealed, width)
+		var buf strings.Builder
 		if prevLines > 0 {
-			_, _ = fmt.Fprintf(out, "\r\x1b[%dA\x1b[J", prevLines)
+			fmt.Fprintf(&buf, "\r\x1b[%dA\x1b[J", prevLines)
 		}
 		for _, line := range lines {
-			_, _ = fmt.Fprintf(out, "%s\r\n", line)
+			buf.WriteString(line)
+			buf.WriteString("\r\n")
 		}
+		_, _ = io.WriteString(out, buf.String())
 		prevLines = len(lines)
+	}
 
-		k, err := ReadKey(in)
+	type keyEv struct {
+		key Key
+		err error
+	}
+	var nextKeyCh chan struct{}
+	var keyCh chan keyEv
+	if resizeCh != nil {
+		nextKeyCh = make(chan struct{})
+		keyCh = make(chan keyEv, 1)
+		go func() {
+			for range nextKeyCh {
+				k, err := ReadKey(in)
+				keyCh <- keyEv{key: k, err: err}
+			}
+		}()
+		defer close(nextKeyCh)
+	}
+
+	readNextKey := func() (Key, error) {
+		if resizeCh == nil {
+			return ReadKey(in)
+		}
+		nextKeyCh <- struct{}{}
+		for {
+			select {
+			case <-resizeCh:
+				renderFrame()
+			case ev := <-keyCh:
+				return ev.key, ev.err
+			}
+		}
+	}
+
+	for {
+		renderFrame()
+
+		k, err := readNextKey()
 		if err != nil {
 			clearRegion()
 			if err == io.EOF {
@@ -129,12 +184,18 @@ func (p *Picker) RunWithIO(in io.Reader, out io.Writer, width, height int) (Pick
 			return PickerItem{}, err
 		}
 
+		filtered := p.filter(string(query))
+		maxRows := calcMaxRows(height)
+
 		switch k.Kind {
 		case KeyEsc, KeyCtrlC:
 			clearRegion()
 			return PickerItem{}, ErrCanceled
 		case KeyEnter:
 			if len(filtered) > 0 {
+				if cursor >= len(filtered) {
+					cursor = len(filtered) - 1
+				}
 				chosen := filtered[cursor]
 				clearRegion()
 				return chosen, nil
@@ -146,6 +207,28 @@ func (p *Picker) RunWithIO(in io.Reader, out io.Writer, width, height int) (Pick
 		case KeyDown, KeyCtrlN:
 			if cursor+1 < len(filtered) {
 				cursor++
+			}
+		case KeyPageUp:
+			cursor -= maxRows
+			if cursor < 0 {
+				cursor = 0
+			}
+		case KeyPageDown:
+			if len(filtered) > 0 {
+				cursor += maxRows
+				if cursor >= len(filtered) {
+					cursor = len(filtered) - 1
+				}
+			}
+		case KeyHome:
+			cursor = 0
+		case KeyEnd:
+			if len(filtered) > 0 {
+				cursor = len(filtered) - 1
+			}
+		case KeyTab, KeyCtrlR:
+			if p.cfg.AllowReveal {
+				revealed = !revealed
 			}
 		case KeyBackspace:
 			if len(query) > 0 {
@@ -160,10 +243,6 @@ func (p *Picker) RunWithIO(in io.Reader, out io.Writer, width, height int) (Pick
 				offset = 0
 			}
 		case KeyRune:
-			if p.cfg.AllowReveal && k.Rune == 'v' {
-				revealed = !revealed
-				continue
-			}
 			query = append(query, k.Rune)
 			cursor = 0
 			offset = 0
@@ -198,9 +277,9 @@ func (p *Picker) renderLines(filtered []PickerItem, query []rune, cursor, offset
 	if title == "" {
 		title = "select"
 	}
-	hints := "[↑/↓ · type filter · Enter · Esc]"
+	hints := "[↑/↓ · type · Enter · Esc]"
 	if p.cfg.AllowReveal {
-		hints = "[↑/↓ · type filter · v reveal · Enter · Esc]"
+		hints = "[↑/↓ · type · Tab/Ctrl+R reveal · Enter · Esc]"
 	}
 	header := title + "  " + hints
 	if th.Color() {
@@ -266,9 +345,9 @@ func (p *Picker) renderLines(filtered []PickerItem, query []rune, cursor, offset
 	revealTag := ""
 	if p.cfg.AllowReveal {
 		if revealed {
-			revealTag = "[v:mask] "
+			revealTag = "[Tab:mask] "
 		} else {
-			revealTag = "[v:reveal] "
+			revealTag = "[Tab:reveal] "
 		}
 	}
 	footer := preview

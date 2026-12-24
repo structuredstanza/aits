@@ -224,7 +224,12 @@ func TestReadKeyCSIAndUTF8(t *testing.T) {
 		"\x03",      // CtrlC
 		"\x0e",      // CtrlN
 		"\x10",      // CtrlP
+		"\x12",      // CtrlR
 		"\x15",      // CtrlU
+		"\x1b[5~",   // PageUp
+		"\x1b[6~",   // PageDown
+		"\x1b[H",    // Home
+		"\x1b[F",    // End
 		"\r",        // Enter
 		"ü",         // 2-byte UTF-8
 		"❯",         // 3-byte UTF-8
@@ -244,7 +249,12 @@ func TestReadKeyCSIAndUTF8(t *testing.T) {
 		{Kind: KeyCtrlC},
 		{Kind: KeyCtrlN},
 		{Kind: KeyCtrlP},
+		{Kind: KeyCtrlR},
 		{Kind: KeyCtrlU},
+		{Kind: KeyPageUp},
+		{Kind: KeyPageDown},
+		{Kind: KeyHome},
+		{Kind: KeyEnd},
 		{Kind: KeyEnter},
 		{Kind: KeyRune, Rune: 'ü'},
 		{Kind: KeyRune, Rune: '❯'},
@@ -291,9 +301,11 @@ func TestPickerRunWithIO(t *testing.T) {
 	}
 
 	t.Run("filter UTF-8 backspace nav reveal enter", func(t *testing.T) {
-		// Type "cü" -> Backspace (removes 'ü' cleanly) -> "orp" => filter="corp" (matches all 3).
-		// Then Down -> c03, Down -> c07, Up -> c03, 'v' -> reveals S3cr3t!, Enter -> selects c03.
-		seq := "cü\x7forp" + "\x1b[B\x1b[B\x1b[A" + "v" + "\r"
+		// Type "sv" (must accept 'v' as literal rune in filter) -> Backspace x2 ->
+		// "cü" -> Backspace (removes 'ü' cleanly) -> "orp" => filter="corp" (matches all 3).
+		// Then End -> c07, Home -> c01, PageDown -> c07, PageUp -> c01, Down -> c03,
+		// Tab -> reveals S3cr3t!, Ctrl+R -> masks, Tab -> reveals again, Enter -> selects c03.
+		seq := "sv\x7f\x7fcü\x7forp" + "\x1b[F\x1b[H\x1b[6~\x1b[5~\x1b[B" + "\t\x12\t" + "\r"
 
 		var out bytes.Buffer
 		p := NewPicker(PickerConfig{
@@ -315,11 +327,17 @@ func TestPickerRunWithIO(t *testing.T) {
 		if strings.Contains(rendered, "\x1b[?1049h") {
 			t.Fatal("picker must NOT use alt-buffer \\x1b[?1049h")
 		}
+		if !strings.Contains(rendered, "Tab/Ctrl+R reveal") {
+			t.Fatal("expected updated Tab/Ctrl+R reveal hint")
+		}
+		if !strings.Contains(rendered, "Filter> ") || !strings.Contains(rendered, "sv") {
+			t.Fatal("expected 'v' to be typed into filter query")
+		}
 		if !strings.Contains(rendered, "PASSWORD='********'") {
 			t.Fatal("expected masked preview initially")
 		}
 		if !strings.Contains(rendered, "PASSWORD='S3cr3t!'") {
-			t.Fatal("expected revealed preview after pressing v")
+			t.Fatal("expected revealed preview after pressing Tab/Ctrl+R")
 		}
 		if !strings.Contains(rendered, "\x1b[J") {
 			t.Fatal("expected inline clear sequence \\x1b[J")
@@ -358,6 +376,9 @@ func TestInlineRegion(t *testing.T) {
 	if strings.Contains(ttyOut.String(), "\x1b[?1049h") {
 		t.Fatal("InlineRegion must NOT emit alt-buffer escape")
 	}
+	if !strings.HasPrefix(ttyOut.String(), "\x1b[?25l") {
+		t.Fatalf("expected cursor hide \\x1b[?25l on first TTY render, got %q", ttyOut.String())
+	}
 	for i, line := range strings.Split(strings.TrimSuffix(ttyOut.String(), "\r\n"), "\r\n") {
 		if vw := VisibleWidth(line); vw > 40 {
 			t.Fatalf("tty line %d exceeded 40 cols: %d", i, vw)
@@ -369,10 +390,25 @@ func TestInlineRegion(t *testing.T) {
 		t.Fatalf("expected in-place redraw \\r\\x1b[3A\\x1b[J, got %q", ttyOut.String())
 	}
 
-	reg.Clear()
-	if !strings.HasSuffix(ttyOut.String(), "\r\x1b[1A\x1b[J") {
-		t.Fatalf("expected Clear() to emit \\r\\x1b[1A\\x1b[J, got %q", ttyOut.String())
+	// Identical frame must be deduplicated without emitting extra bytes.
+	beforeDedup := ttyOut.Len()
+	reg.Render([]string{"updated"}, 40)
+	if ttyOut.Len() != beforeDedup {
+		t.Fatalf("expected identical frame to be skipped, wrote %d extra bytes", ttyOut.Len()-beforeDedup)
 	}
+
+	reg.Clear()
+	if !strings.HasSuffix(ttyOut.String(), "\r\x1b[1A\x1b[J\x1b[?25h") {
+		t.Fatalf("expected Clear() to emit \\r\\x1b[1A\\x1b[J\\x1b[?25h, got %q", ttyOut.String())
+	}
+
+	// After Clear(), rendering the same frame again must re-emit with cursor hide.
+	beforeReRender := ttyOut.Len()
+	reg.Render([]string{"updated"}, 40)
+	if !strings.Contains(ttyOut.String()[beforeReRender:], "\x1b[?25lupdated\r\n") {
+		t.Fatalf("expected re-render after Clear() to emit frame and hide cursor, got %q", ttyOut.String()[beforeReRender:])
+	}
+	reg.Clear()
 
 	// Non-TTY fallback must not emit cursor-up escapes.
 	var pipeOut bytes.Buffer

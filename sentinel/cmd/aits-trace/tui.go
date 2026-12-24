@@ -134,7 +134,10 @@ type tuiState struct {
 	exitCode      *int
 	nonZeroOnly   bool
 	artifactsOnly bool
-	scrollOffset  int
+	cursor        int
+	offset        int
+	followTail    bool
+	showDetail    bool
 
 	filtering bool
 	filterBuf []rune
@@ -146,6 +149,43 @@ type tuiState struct {
 	hasStat     bool
 	lastSize    int64
 	lastModTime time.Time
+}
+
+func (s *tuiState) syncViewport(maxRows int) {
+	if maxRows < 1 {
+		maxRows = 1
+	}
+	total := len(s.events)
+	if total == 0 {
+		s.cursor = 0
+		s.offset = 0
+		return
+	}
+	if s.followTail {
+		s.cursor = total - 1
+	}
+	if s.cursor < 0 {
+		s.cursor = 0
+	}
+	if s.cursor >= total {
+		s.cursor = total - 1
+	}
+	if s.cursor < s.offset {
+		s.offset = s.cursor
+	}
+	if s.cursor >= s.offset+maxRows {
+		s.offset = s.cursor - maxRows + 1
+	}
+	maxOffset := total - maxRows
+	if maxOffset < 0 {
+		maxOffset = 0
+	}
+	if s.offset > maxOffset {
+		s.offset = maxOffset
+	}
+	if s.offset < 0 {
+		s.offset = 0
+	}
 }
 
 func (s *tuiState) reload(reverify bool) {
@@ -177,6 +217,14 @@ func (s *tuiState) reload(reverify bool) {
 			events = filtered
 		}
 		s.events = events
+		if len(s.events) == 0 {
+			s.cursor = 0
+			s.offset = 0
+		} else if s.followTail {
+			s.cursor = len(s.events) - 1
+		} else if s.cursor >= len(s.events) {
+			s.cursor = len(s.events) - 1
+		}
 	}
 
 	if reverify {
@@ -197,7 +245,11 @@ func (s *tuiState) reloadIfChanged() bool {
 }
 
 func (s *tuiState) maxVisibleRows(termRows int) int {
-	n := termRows - 4
+	overhead := 4
+	if s.showDetail {
+		overhead += 6
+	}
+	n := termRows - overhead
 	if n > 12 {
 		n = 12
 	}
@@ -207,7 +259,31 @@ func (s *tuiState) maxVisibleRows(termRows int) int {
 	return n
 }
 
+func (s *tuiState) moveCursor(delta int, maxRows int) {
+	if delta < 0 {
+		s.followTail = false
+		s.cursor += delta
+		if s.cursor < 0 {
+			s.cursor = 0
+		}
+	} else if delta > 0 {
+		s.cursor += delta
+		if len(s.events) == 0 || s.cursor >= len(s.events)-1 {
+			if len(s.events) > 0 {
+				s.cursor = len(s.events) - 1
+			} else {
+				s.cursor = 0
+			}
+			s.followTail = true
+		}
+	}
+	s.syncViewport(maxRows)
+}
+
 func (s *tuiState) handleKey(k tui.Key, maxRows int) (quit bool) {
+	if maxRows < 1 {
+		maxRows = 1
+	}
 	if s.filtering {
 		switch k.Kind {
 		case tui.KeyCtrlC:
@@ -219,8 +295,8 @@ func (s *tuiState) handleKey(k tui.Key, maxRows int) (quit bool) {
 			s.filter = string(s.filterBuf)
 			s.filtering = false
 			s.filterBuf = nil
-			s.scrollOffset = 0
 			s.reload(false)
+			s.syncViewport(maxRows)
 		case tui.KeyBackspace:
 			if len(s.filterBuf) > 0 {
 				s.filterBuf = s.filterBuf[:len(s.filterBuf)-1]
@@ -234,52 +310,96 @@ func (s *tuiState) handleKey(k tui.Key, maxRows int) (quit bool) {
 	}
 
 	switch k.Kind {
-	case tui.KeyCtrlC, tui.KeyEsc:
+	case tui.KeyCtrlC:
 		return true
+	case tui.KeyEsc:
+		if s.showDetail {
+			s.showDetail = false
+			return false
+		}
+		return true
+	case tui.KeyEnter:
+		s.showDetail = !s.showDetail
 	case tui.KeyUp, tui.KeyCtrlP:
-		maxScroll := len(s.events) - maxRows
-		if maxScroll < 0 {
-			maxScroll = 0
-		}
-		if s.scrollOffset < maxScroll {
-			s.scrollOffset++
-		}
+		s.moveCursor(-1, maxRows)
 	case tui.KeyDown, tui.KeyCtrlN:
-		if s.scrollOffset > 0 {
-			s.scrollOffset--
+		s.moveCursor(1, maxRows)
+	case tui.KeyPageUp:
+		s.moveCursor(-maxRows, maxRows)
+	case tui.KeyPageDown:
+		s.moveCursor(maxRows, maxRows)
+	case tui.KeyHome:
+		s.followTail = false
+		s.cursor = 0
+		s.syncViewport(maxRows)
+	case tui.KeyEnd:
+		s.followTail = true
+		if len(s.events) > 0 {
+			s.cursor = len(s.events) - 1
 		}
+		s.syncViewport(maxRows)
 	case tui.KeyRune:
 		switch k.Rune {
 		case 'q', 'Q':
 			return true
 		case 'k':
-			maxScroll := len(s.events) - maxRows
-			if maxScroll < 0 {
-				maxScroll = 0
-			}
-			if s.scrollOffset < maxScroll {
-				s.scrollOffset++
-			}
+			s.moveCursor(-1, maxRows)
 		case 'j':
-			if s.scrollOffset > 0 {
-				s.scrollOffset--
+			s.moveCursor(1, maxRows)
+		case 'G':
+			s.followTail = true
+			if len(s.events) > 0 {
+				s.cursor = len(s.events) - 1
 			}
+			s.syncViewport(maxRows)
+		case 'i':
+			s.showDetail = !s.showDetail
 		case '/':
 			s.filtering = true
 			s.filterBuf = []rune(s.filter)
 		case 'e':
 			s.nonZeroOnly = !s.nonZeroOnly
-			s.scrollOffset = 0
 			s.reload(false)
+			s.syncViewport(maxRows)
 		case 'a':
 			s.artifactsOnly = !s.artifactsOnly
-			s.scrollOffset = 0
 			s.reload(false)
+			s.syncViewport(maxRows)
+		case 'r':
+			s.reload(false)
+			s.syncViewport(maxRows)
 		case 'v':
 			s.reload(true)
+			s.syncViewport(maxRows)
 		}
 	}
 	return false
+}
+
+func formatNoiseBadge(score int, theme tui.Theme) (raw string, styled string) {
+	if score <= 0 {
+		raw = "N:--"
+		return raw, theme.Dim(raw)
+	}
+	raw = tui.PadRight(fmt.Sprintf("N:%d", score), 4)
+	switch {
+	case score >= 70:
+		return raw, theme.Err(raw)
+	case score >= 40:
+		return raw, theme.Warn(raw)
+	default:
+		return raw, theme.Ok(raw)
+	}
+}
+
+func shortHash(h string) string {
+	if h == "" {
+		return "-"
+	}
+	if len(h) > 12 {
+		return h[:12] + "…"
+	}
+	return h
 }
 
 func (s *tuiState) renderLines(cols, rows int, theme tui.Theme) []string {
@@ -315,11 +435,6 @@ func (s *tuiState) renderLines(cols, rows int, theme tui.Theme) []string {
 	if s.artifactsOnly {
 		parts = append(parts, theme.Accent("[artifacts]"))
 	}
-	if compact {
-		parts = append(parts, theme.Dim("[/:filter  e:err  a:art  v:verify  q:quit]"))
-	} else {
-		parts = append(parts, theme.Dim("[/:filter  e:exit!=0  a:artifacts  v:verify  q:quit]"))
-	}
 
 	lines := []string{
 		tui.Truncate(strings.Join(parts, "  "), cols),
@@ -327,28 +442,37 @@ func (s *tuiState) renderLines(cols, rows int, theme tui.Theme) []string {
 	}
 
 	maxRows := s.maxVisibleRows(rows)
+	s.syncViewport(maxRows)
+
 	total := len(s.events)
-	end := total - s.scrollOffset
-	if end < 0 {
-		end = 0
-	}
-	start := end - maxRows
-	if start < 0 {
-		start = 0
+	start := s.offset
+	end := start + maxRows
+	if end > total {
+		end = total
 	}
 
-	if end == 0 {
+	if total == 0 {
 		lines = append(lines, theme.Dim("(no matching events)"))
 	} else {
-		for _, ev := range s.events[start:end] {
+		for idx := start; idx < end; idx++ {
+			ev := s.events[idx]
+			selected := idx == s.cursor
+			prefix := "  "
+			if selected {
+				prefix = theme.Accent("› ")
+			}
+
 			timeStr := formatEventTime(ev.TimestampStart, true)
 			exitRaw := strconv.Itoa(ev.ExitCode)
-			exitStr := tui.PadLeft(exitRaw, 3)
+			exitPadded := tui.PadLeft(exitRaw, 3)
+			exitStr := exitPadded
 			if ev.ExitCode == 0 {
-				exitStr = theme.Ok(exitStr)
+				exitStr = theme.Ok(exitPadded)
 			} else {
-				exitStr = theme.Err(exitStr)
+				exitStr = theme.Err(exitPadded)
 			}
+
+			noiseRaw, noiseStr := formatNoiseBadge(ev.OpsecNoiseScore, theme)
 
 			cont := ev.ContainerName
 			if cont == "" {
@@ -356,12 +480,16 @@ func (s *tuiState) renderLines(cols, rows int, theme tui.Theme) []string {
 			}
 			contStr := tui.PadRight(tui.Truncate(cont, 12), 12)
 
-			artStr := "-"
+			artRaw := "-"
 			if ev.ArtifactID != "" {
-				artStr = "[" + tui.Truncate(ev.ArtifactID, 12) + "]"
+				artRaw = "[" + tui.Truncate(ev.ArtifactID, 12) + "]"
+			}
+			artStr := theme.Dim(artRaw)
+			if ev.ArtifactID != "" {
+				artStr = theme.Accent(artRaw)
 			}
 
-			fixed := 9 + 2 + 3 + 2 + 12 + 2 + 2 + tui.VisibleWidth(artStr)
+			fixed := 2 + tui.VisibleWidth(timeStr) + 2 + tui.VisibleWidth(exitPadded) + 2 + tui.VisibleWidth(noiseRaw) + 2 + 12 + 2 + 2 + tui.VisibleWidth(artRaw)
 			cmdWidth := cols - fixed
 			if cmdWidth < 10 {
 				cmdWidth = 10
@@ -371,23 +499,86 @@ func (s *tuiState) renderLines(cols, rows int, theme tui.Theme) []string {
 				cmd = ev.ResolvedCommand
 			}
 			cmdStr := tui.PadRight(tui.Truncate(cmd, cmdWidth), cmdWidth)
-
-			if ev.ArtifactID != "" {
-				artStr = theme.Accent(artStr)
-			} else {
-				artStr = theme.Dim(artStr)
+			if selected {
+				cmdStr = theme.Primary(cmdStr)
 			}
 
-			row := fmt.Sprintf("%s  %s  %s  %s  %s",
-				theme.Muted(timeStr), exitStr, theme.Muted(contStr), cmdStr, artStr)
+			row := fmt.Sprintf("%s%s  %s  %s  %s  %s  %s",
+				prefix, theme.Muted(timeStr), exitStr, noiseStr, theme.Muted(contStr), cmdStr, artStr)
 			lines = append(lines, tui.Truncate(row, cols))
 		}
+	}
+
+	lines = append(lines, tui.Rule(cols, theme))
+
+	if s.showDetail && total > 0 {
+		ev := s.events[s.cursor]
+		cmd := ev.RawCommand
+		if cmd == "" {
+			cmd = ev.ResolvedCommand
+		}
+		if cmd == "" {
+			cmd = "-"
+		}
+		lines = append(lines, tui.KVLine("Command", cmd, 8, cols, theme))
+		if ev.ResolvedCommand != "" && ev.ResolvedCommand != ev.RawCommand {
+			lines = append(lines, tui.KVLine("Resolved", ev.ResolvedCommand, 8, cols, theme))
+		}
+
+		cont := ev.ContainerName
+		if cont == "" {
+			cont = "-"
+		}
+		shell := ev.ShellType
+		if shell == "" {
+			shell = "-"
+		}
+		cwd := ev.CWD
+		if cwd == "" {
+			cwd = "-"
+		}
+		ctx := fmt.Sprintf("container=%s  shell=%s  cwd=%s  dur=%s  exit=%d",
+			cont, shell, cwd, formatDuration(ev.DurationMS), ev.ExitCode)
+		lines = append(lines, tui.KVLine("Context", ctx, 8, cols, theme))
+
+		if ev.OpsecDecisionID != "" || ev.OpsecNoiseScore > 0 {
+			var op []string
+			if ev.OpsecDecisionID != "" {
+				op = append(op, "decision="+ev.OpsecDecisionID)
+			}
+			if ev.OpsecNoiseScore > 0 || ev.OpsecDecisionID != "" {
+				op = append(op, fmt.Sprintf("noise=%d", ev.OpsecNoiseScore))
+			}
+			lines = append(lines, tui.KVLine("Oracle", strings.Join(op, "  "), 8, cols, theme))
+		}
+
+		if ev.ArtifactID != "" {
+			lines = append(lines, tui.KVLine("Artifact", ev.ArtifactID, 8, cols, theme))
+		}
+
+		hashStr := fmt.Sprintf("event=%s  prev=%s", shortHash(ev.EventHash), shortHash(ev.PrevEventHash))
+		lines = append(lines, tui.KVLine("Hash", hashStr, 8, cols, theme))
 	}
 
 	if s.filtering {
 		prompt := fmt.Sprintf("Filter> %s_  %s", string(s.filterBuf), theme.Dim("[Enter:apply  Esc:cancel]"))
 		lines = append(lines, tui.Truncate(prompt, cols))
 	}
+
+	rangeLabel := "[0-0/0]"
+	if total > 0 {
+		rangeLabel = fmt.Sprintf("[%d-%d/%d]", start+1, end, total)
+	}
+	followBadge := theme.Warn("[PAUSED]")
+	if s.followTail {
+		followBadge = theme.Ok("[FOLLOW]")
+	}
+	hints := "[Enter/i:detail  /:filter  e:err  a:art  v:verify  G:tail  r:refresh  q:quit]"
+	if compact {
+		hints = "[i:detail /:filt e:err a:art v:ver G:tail r:ref q:quit]"
+	}
+	footer := fmt.Sprintf("%s  %s  %s", theme.Dim(rangeLabel), followBadge, theme.Dim(hints))
+	lines = append(lines, tui.Truncate(footer, cols))
 
 	return lines
 }
@@ -412,6 +603,7 @@ func runTUI(args []string, stdout, stderr io.Writer) int {
 		filter:        *filterStr,
 		container:     *container,
 		artifactsOnly: *artifactsOnly,
+		followTail:    true,
 	}
 	if exitCodeFlag.set {
 		v := exitCodeFlag.val
@@ -463,6 +655,7 @@ func runTUI(args []string, stdout, stderr io.Writer) int {
 	theme := tui.DetectTheme(outFile)
 	cols, rows := tui.Size(outFile.Fd())
 	region := tui.NewInlineRegion(stdout, theme, true)
+	defer region.Clear()
 
 	state.reload(true)
 	region.Render(state.renderLines(cols, rows, theme), cols)

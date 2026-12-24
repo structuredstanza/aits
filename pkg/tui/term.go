@@ -72,6 +72,7 @@ const (
 	KeyCtrlC
 	KeyCtrlN
 	KeyCtrlP
+	KeyCtrlR
 	KeyCtrlU
 )
 
@@ -120,6 +121,8 @@ func (k Key) String() string {
 		return "CtrlN"
 	case KeyCtrlP:
 		return "CtrlP"
+	case KeyCtrlR:
+		return "CtrlR"
 	case KeyCtrlU:
 		return "CtrlU"
 	default:
@@ -146,6 +149,8 @@ func ReadKey(r io.Reader) (Key, error) {
 		return Key{Kind: KeyCtrlN}, nil
 	case 0x10:
 		return Key{Kind: KeyCtrlP}, nil
+	case 0x12:
+		return Key{Kind: KeyCtrlR}, nil
 	case 0x15:
 		return Key{Kind: KeyCtrlU}, nil
 	case 0x7f, 0x08:

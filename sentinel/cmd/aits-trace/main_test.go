@@ -586,3 +586,158 @@ func TestTUIReloadIfChangedSkipsUnchangedAndReverify(t *testing.T) {
 		t.Fatalf("expected manual 'v' to re-verify 2 events, got %+v", st.verifyRes)
 	}
 }
+
+func TestTUICursorNavigationFollowTailAndInspector(t *testing.T) {
+	tmp := t.TempDir()
+	logPath := filepath.Join(tmp, "logs.json")
+	longCmd := "nxc smb 10.10.10.5 -u admin -p secret --shares --users --groups --pass-pol"
+
+	var out, errBuf bytes.Buffer
+	for _, spec := range []struct {
+		raw      string
+		resolved string
+		decID    string
+		noise    string
+		exit     string
+	}{
+		{"echo one", "", "dec-1", "15", "0"},
+		{"echo two", "", "dec-2", "45", "0"},
+		{"echo three", "", "", "0", "0"},
+		{"echo four", "", "", "0", "0"},
+		{"echo five", "", "", "0", "0"},
+		{longCmd, "nxc smb 10.10.10.5 -u admin -p redacted", "dec-6", "85", "1"},
+	} {
+		args := []string{
+			"record",
+			"--raw", spec.raw,
+			"--exit-code", spec.exit,
+			"--shell", "zsh",
+			"--container", "redbox-01",
+			"--log-file", logPath,
+			"--hash-chain",
+		}
+		if spec.resolved != "" {
+			args = append(args, "--resolved", spec.resolved)
+		}
+		if spec.decID != "" {
+			args = append(args, "--opsec-decision-id", spec.decID)
+		}
+		if spec.noise != "0" {
+			args = append(args, "--opsec-noise-score", spec.noise)
+		}
+		if code := run(args, &out, &errBuf); code != 0 {
+			t.Fatalf("record %q failed: code=%d err=%q", spec.raw, code, errBuf.String())
+		}
+	}
+
+	st := &tuiState{logFile: logPath, followTail: true}
+	st.reload(true)
+	if st.cursor != 5 || !st.followTail {
+		t.Fatalf("expected initial cursor=5 followTail=true, got cursor=%d follow=%v", st.cursor, st.followTail)
+	}
+
+	// Render shows inline N:<score> badges, cursor prefix, range, and FOLLOW badge.
+	rendered := strings.Join(st.renderLines(120, 24, tui.PlainTheme()), "\n")
+	for _, want := range []string{"N:15", "N:45", "N:--", "N:85", "› ", "[1-6/6]", "[FOLLOW]", "[Enter/i:detail"} {
+		if !strings.Contains(rendered, want) {
+			t.Errorf("expected %q in rendered output, got:\n%s", want, rendered)
+		}
+	}
+
+	// Color mode styles N:<score> by threshold (>=70 Err, >=40 Warn, <40 Ok, 0 Dim).
+	colorTheme := tui.NewTheme(true, true)
+	_, badgeLow := formatNoiseBadge(15, colorTheme)
+	_, badgeMid := formatNoiseBadge(45, colorTheme)
+	_, badgeHigh := formatNoiseBadge(85, colorTheme)
+	_, badgeZero := formatNoiseBadge(0, colorTheme)
+	if badgeLow != colorTheme.Ok("N:15") {
+		t.Errorf("score 15 should use Ok styling, got %q", badgeLow)
+	}
+	if badgeMid != colorTheme.Warn("N:45") {
+		t.Errorf("score 45 should use Warn styling, got %q", badgeMid)
+	}
+	if badgeHigh != colorTheme.Err("N:85") {
+		t.Errorf("score 85 should use Err styling, got %q", badgeHigh)
+	}
+	if badgeZero != colorTheme.Dim("N:--") {
+		t.Errorf("score 0 should use Dim styling, got %q", badgeZero)
+	}
+
+	// Moving up pauses followTail; moving back down to last event re-enables it.
+	st.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'k'}, 4)
+	if st.cursor != 4 || st.followTail {
+		t.Fatalf("expected cursor=4 followTail=false after 'k', got cursor=%d follow=%v", st.cursor, st.followTail)
+	}
+	pausedView := strings.Join(st.renderLines(120, 24, tui.PlainTheme()), "\n")
+	if !strings.Contains(pausedView, "[PAUSED]") {
+		t.Errorf("expected [PAUSED] badge when followTail=false, got:\n%s", pausedView)
+	}
+
+	// Appending new event while paused must keep cursor on index 4 (not yank to tail).
+	if code := run([]string{"record", "--raw", "echo seven", "--log-file", logPath, "--hash-chain"}, &out, &errBuf); code != 0 {
+		t.Fatalf("record seven failed: %d", code)
+	}
+	if !st.reloadIfChanged() {
+		t.Fatal("expected reloadIfChanged=true")
+	}
+	if st.cursor != 4 || st.followTail || len(st.events) != 7 {
+		t.Fatalf("expected cursor to stay at 4 while paused (total 7), got cursor=%d follow=%v total=%d", st.cursor, st.followTail, len(st.events))
+	}
+
+	// PgUp moves up and stays paused; G jumps to tail and re-enables followTail.
+	st.handleKey(tui.Key{Kind: tui.KeyPageUp}, 4)
+	if st.cursor != 0 || st.followTail {
+		t.Fatalf("expected cursor=0 followTail=false after PgUp, got cursor=%d follow=%v", st.cursor, st.followTail)
+	}
+	st.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'G'}, 4)
+	if st.cursor != 6 || !st.followTail {
+		t.Fatalf("expected cursor=6 followTail=true after 'G', got cursor=%d follow=%v", st.cursor, st.followTail)
+	}
+
+	// Navigate to longCmd (index 5) via 'k' and open inspector with Enter.
+	st.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'k'}, 4)
+	if st.cursor != 5 {
+		t.Fatalf("expected cursor=5, got %d", st.cursor)
+	}
+	st.handleKey(tui.Key{Kind: tui.KeyEnter}, 4)
+	if !st.showDetail {
+		t.Fatal("expected showDetail=true after Enter")
+	}
+	detailView := strings.Join(st.renderLines(120, 24, tui.PlainTheme()), "\n")
+	for _, want := range []string{longCmd, "nxc smb 10.10.10.5 -u admin -p redacted", "dec-6", "noise=85", "redbox-01", "Hash"} {
+		if !strings.Contains(detailView, want) {
+			t.Errorf("expected %q in detail drawer, got:\n%s", want, detailView)
+		}
+	}
+
+	// Layered Esc: '/' filter open -> Esc closes filter only; Esc again closes detail; Esc again quits.
+	st.handleKey(tui.Key{Kind: tui.KeyRune, Rune: '/'}, 4)
+	if !st.filtering || !st.showDetail {
+		t.Fatal("expected filtering=true and showDetail=true")
+	}
+	if st.handleKey(tui.Key{Kind: tui.KeyEsc}, 4) {
+		t.Fatal("first Esc should close filter, not quit")
+	}
+	if st.filtering || !st.showDetail {
+		t.Fatalf("expected filtering=false, showDetail=true; got filtering=%v showDetail=%v", st.filtering, st.showDetail)
+	}
+	if st.handleKey(tui.Key{Kind: tui.KeyEsc}, 4) {
+		t.Fatal("second Esc should close detail drawer, not quit")
+	}
+	if st.showDetail {
+		t.Fatal("expected showDetail=false after second Esc")
+	}
+	if !st.handleKey(tui.Key{Kind: tui.KeyEsc}, 4) {
+		t.Fatal("third Esc with neither filter nor detail open should quit")
+	}
+
+	// 'i' toggles detail drawer and 'j' down to last event re-enables followTail.
+	st.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'i'}, 4)
+	if !st.showDetail {
+		t.Fatal("expected 'i' to open detail drawer")
+	}
+	st.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'j'}, 4)
+	if st.cursor != 6 || !st.followTail {
+		t.Fatalf("expected 'j' to reach tail (cursor=6, followTail=true), got cursor=%d follow=%v", st.cursor, st.followTail)
+	}
+}
