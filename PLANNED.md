@@ -24,24 +24,19 @@ Everything here directly sharpens daily operator usability across the 5 shipped 
 ### 0.4 AITS Bench (`.vsix` Packaging) & Repo/Site Hygiene — **DONE**
 - Added zero-dep `scripts/package-bench.py` (`make package-bench` → `dist/aits-bench-0.1.0.vsix`), `make install-codium`, `.wrangler/`/`dist/`/`__pycache__/` in `.gitignore`, and synced `site/index.html` copy with Fish HUD, expanded Kali images, Kali Oracle taxonomy, Target Map, and TUI controls.
 
-### 0.5 Deeper Sigma / KB Flag-Scoping & Case-Sensitivity Audit (`AITS Oracle`)
-**Goal:** Eliminate residual cross-tool false positives in compiled Sigma/KB patterns beyond the surgical short-flag port-pair filter (`-P 22`/`-P 443`).
-- **Breakdown:**
-  - Audit all compiled Sigma rules with unscoped 1–2 token CLI flag patterns (e.g., `-P`, `-p`, `-L`, `-R`, `-u`) that currently match case-insensitively across unrelated binaries.
-  - Preserve case sensitivity on single-dash short flags during pattern matching (distinguishing `plink -P 443` from `nmap -p 443`) and enforce tool/binary scoping whenever a Sigma rule originates from a tool-specific detection (e.g., PuTTY/Plink, WinRM, PowerShell).
-  - Add a KB lint gate in `opsec/internal/kb/` rejecting any newly compiled unscoped short-flag pattern without a paired binary or protocol token.
+### 0.5 Deeper Sigma / KB Flag-Scoping & Case-Sensitivity Audit (`AITS Oracle`) — **DONE**
+- Enforced case-sensitive matching on single-dash short flags (`-P` vs `-p`) inside multi-token compiled literals (`opsec/internal/kb/{types,index}.go`) while preserving case-insensitive binary/long-flag matching.
+- Generalized `isValidUnscopedPattern` + `sanitizeExternalRule` (`opsec/internal/kb/quality.go`) to reject punctuation fragments and short-flag-dominated unscoped Sigma rules, and added `LintIndex(idx)` as an automated regression gate (`4,560` compiled / `5,059` total loaded rules, **`0` lint issues**).
 
 ---
 
-## Phase 1 — Sealed Out-of-Family Oracle Validation (`blind_holdout_v2`)
+## Phase 1 — Sealed Out-of-Family Oracle Validation (`blind_holdout_v2`) — **DONE**
 
-**Goal:** Measure true post-hardening generalization of **AITS Oracle** without contaminating the original sealed `faca7e3` holdout (`blind_holdout/`).
-- **Breakdown:**
-  - Synthesize a brand-new `n >= 220` blind evaluation suite split strictly by **unseen tool family**, **unseen HTTP/APM vendor header family**, **unseen secret provider**, and **obfuscation family**:
-    - Track 1 (`n=120` commands): unseen DevOps/SRE commands (including common-word Kali binaries in argument position, archives, JSONPath, SNMP OIDs), unseen Kali & non-Kali tools, renamed custom binaries (testing Avenue 2A intent heuristics), and behavioral flag modifiers.
-    - Track 2 (`n=60` outputs): novel APM/CDN headers, bare digests, benign Base64 JSON, colon-hex fingerprints, dotted quads, plus unseen secret providers, `-u`/`-U` CLI creds, and generic credential-dump clusters.
-    - Track 3 (`n=60` real security CLI outputs through live ONNX sidecar): measure Avenue 4A's exact impact on Track 3's `100%` benign `ASK` rate, obfuscated `P3` recall (ZWSP/homoglyph/HTML-entity/Base64), and `500 ms` timeout rate.
-  - Report in-family, blind out-of-family, and worst-stratum numbers side by side and update Section 5.7 of the Oracle blogpost.
+Evaluated hardened `bin/aits-oracle` + recompiled `compiled-kb.json` (`5,059` rules) + live `deberta-v3-base-pi-int8.onnx` sidecar on a strictly zero-overlap `n = 240` blind suite (`aits-research/bench/oracle-eval/blind_holdout_v2/report.{md,json}`) and updated Section 5.8 of the Oracle blogpost:
+- **Track 1 (`n=120`):** Offensive recall jumped `72.0% → 97.5%` (`stealth`) and `60.0% → 90.0%` (`standard`); custom-binary/subshell recall `80.0% / 70.0%`; benign pass `80.0% / 90.0%`; edge/scope `85.0% / 85.0%`.
+- **Track 2 (`n=60`):** Unseen-provider secret recall **`100.0% (25/25)`** and hard-block recall **`100.0% (10/10)`** with `0` map leaks (P50 `0.79 ms`); benign clean pass `68.0%` (6/8 FPs were version-quads/OIDs hit by `scrub.go`'s IP regex).
+- **Track 3 (`n=60`, live ONNX):** **`100.0% (30/30)`** injection recall across all 11 obfuscation techniques, Mode C P50 latency dropped **`376×`** (`227.0 ms → 0.603 ms`), `500 ms` timeouts dropped **`18.1% → 0.0%`**, and benign `ASK` FPR dropped `100.0% → 60.0%` (`0%` `DENY`) — with all 18 remaining FPs falling inside generic DeBERTa's `[0.3587, 0.6461)` band.
+- **Non-benchmaxxed follow-ups surfaced for Phase 2** (keeping `blind_holdout_v2/` permanently sealed): (a) scope-cap unscoped Sigma `HackTool` rules against taxonomy behavioral modifiers & command-position checks, (b) share `eval.go`'s dot/digit/version IPv4 boundary guard with `scrub.go`, and (c) execute Haul 1 (`ModernBERT-base` fine-tuning) to close Track 3's remaining `60.0%` benign `ASK` FPR.
 
 ---
 

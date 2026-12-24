@@ -68,6 +68,7 @@ type compiledPattern struct {
 	lower         string
 	isFlag        bool
 	caseSensitive bool
+	shortFlags    []string
 	mask          uint64
 	re            *regexp.Regexp
 }

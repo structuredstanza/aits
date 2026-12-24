@@ -171,35 +171,51 @@ func compilePatterns(raw []string) []compiledPattern {
 	}
 	out := make([]compiledPattern, 0, len(raw))
 	for _, p := range raw {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			continue
+		if cp, ok := compilePattern(p); ok {
+			out = append(out, cp)
 		}
-		if strings.HasPrefix(p, "re:") {
-			expr := strings.TrimPrefix(p, "re:")
-			if re, err := regexp.Compile(expr); err == nil {
-				out = append(out, compiledPattern{raw: p, re: re})
-			}
-			continue
-		}
-		// Short CLI flags like "-A", "-T5", "-sT" should be matched as tokens
-		// and case-sensitively when they contain uppercase letters.
-		isFlag := strings.HasPrefix(p, "-") && !strings.ContainsAny(p, " \t")
-		caseSensitive := isFlag && strings.ToLower(p) != p
-		lower := strings.ToLower(p)
-		var mask uint64
-		if !isFlag && len(lower) >= 3 {
-			mask = trigramMask(lower)
-		}
-		out = append(out, compiledPattern{
-			raw:           p,
-			lower:         lower,
-			isFlag:        isFlag,
-			caseSensitive: caseSensitive,
-			mask:          mask,
-		})
 	}
 	return out
+}
+
+func compilePattern(p string) (compiledPattern, bool) {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return compiledPattern{}, false
+	}
+	if strings.HasPrefix(p, "re:") {
+		expr := strings.TrimPrefix(p, "re:")
+		re, err := regexp.Compile(expr)
+		if err != nil {
+			return compiledPattern{}, false
+		}
+		return compiledPattern{raw: p, re: re}, true
+	}
+	// Short CLI flags like "-A", "-T5", "-sT" should be matched as tokens
+	// and case-sensitively when they contain uppercase letters.
+	isFlag := strings.HasPrefix(p, "-") && !strings.ContainsAny(p, " \t")
+	caseSensitive := isFlag && strings.ToLower(p) != p
+	lower := strings.ToLower(p)
+	var mask uint64
+	var shortFlags []string
+	if !isFlag {
+		if len(lower) >= 3 {
+			mask = trigramMask(lower)
+		}
+		for _, tok := range strings.Fields(p) {
+			if len(tok) == 2 && tok[0] == '-' && ((tok[1] >= 'A' && tok[1] <= 'Z') || (tok[1] >= 'a' && tok[1] <= 'z')) {
+				shortFlags = append(shortFlags, tok)
+			}
+		}
+	}
+	return compiledPattern{
+		raw:           p,
+		lower:         lower,
+		isFlag:        isFlag,
+		caseSensitive: caseSensitive,
+		shortFlags:    shortFlags,
+		mask:          mask,
+	}, true
 }
 
 func trigramMask(s string) uint64 {
@@ -712,7 +728,22 @@ func (cp *compiledPattern) match(cmd, lowerCmd string, cmdMask uint64, tokens, l
 	if cp.mask != 0 && (cmdMask&cp.mask) != cp.mask {
 		return false
 	}
-	return strings.Contains(lowerCmd, cp.lower)
+	if !strings.Contains(lowerCmd, cp.lower) {
+		return false
+	}
+	for _, sf := range cp.shortFlags {
+		found := false
+		for _, tok := range tokens {
+			if tok == sf || strings.HasPrefix(tok, sf+"=") {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
 }
 
 var (
