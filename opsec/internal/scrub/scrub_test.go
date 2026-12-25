@@ -785,3 +785,34 @@ func TestScrub_RehydrateDollarAndSecretCacheCap(t *testing.T) {
 		t.Fatalf("secretCache exceeded cap %d: got %d", maxSecretCacheEntries, len(sc.secretCache))
 	}
 }
+
+func TestScrub_IPv4BoundaryPreservesOIDsAndVersionQuads(t *testing.T) {
+	sc, err := New(Options{Policy: roe.CloudPolicyPseudonymize})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cleanSamples := []string{
+		"OpenSSL 3.0.13.1 30 Jan 2024 (Library: OpenSSL 3.0.13.1)",
+		"ldap attributeID: 1.2.840.113556.1.4.803 (LDAP_MATCHING_RULE_BIT_AND)",
+		"release version=1.14.2.0 tag=v2.4.1.0 artifact=org.apache.logging:log4j-core:2.17.1.0",
+		"build_version=\"1.2.3.4\" package 1.4.2.0-SNAPSHOT",
+		"null route 0.1.2.3",
+	}
+	for _, sample := range cleanSamples {
+		res := sc.Scrub(sample)
+		if res.Blocked || res.PseudonymsCount != 0 || res.Scrubbed != sample {
+			t.Errorf("version/OID sample should stay untouched:\n  in:  %q\n  out: %q (findings=%+v)", sample, res.Scrubbed, res.Findings)
+		}
+	}
+
+	// Genuine IPv4 addresses must still be pseudonymized and rehydrated cleanly.
+	real := "Server: 10.10.20.14 connected to 192.168.50.10:445 and 172.16.0.5"
+	res := sc.Scrub(real)
+	if res.Blocked || res.PseudonymsCount != 3 {
+		t.Fatalf("expected 3 IPv4 pseudonyms, got blocked=%v count=%d scrubbed=%q", res.Blocked, res.PseudonymsCount, res.Scrubbed)
+	}
+	if got := sc.Rehydrate(res.Scrubbed); got != real {
+		t.Fatalf("rehydrate mismatch: got %q, want %q", got, real)
+	}
+}

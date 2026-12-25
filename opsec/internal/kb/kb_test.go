@@ -687,6 +687,7 @@ func TestSubshellCommandUnwrapping(t *testing.T) {
 		{"nested_subshell", `bash -c "sh -c 'masscan 10.10.20.14 -p1-65535 --rate 10000'"`, 85},
 		{"cmd_exe_slash_c", `cmd.exe /c "masscan 10.10.20.14 -p1-65535 --rate 10000"`, 85},
 		{"pwsh_command", `pwsh -Command "masscan 10.10.20.14 -p1-65535 --rate 10000"`, 85},
+		{"bash_lc_sqlmap", `bash -lc "sqlmap -u https://portal.acme.local/api?id=1 --dump --batch"`, 85},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -698,6 +699,80 @@ func TestSubshellCommandUnwrapping(t *testing.T) {
 				t.Fatalf("command %q: top noise = %d (%s), want >= %d", tc.cmd, matches[0].NoiseScore, matches[0].ID, tc.minNoise)
 			}
 		})
+	}
+}
+
+func TestBareToolCmdPositionAndMultiAliasDampeners(t *testing.T) {
+	idx := NewIndex([]Rule{
+		{
+			ID:         "sigma-hacktool-multi",
+			Name:       "Linux HackTool Execution",
+			Tool:       "crackmapexec",
+			Aliases:    []string{"hydra", "sqlmap", "bloodhound-python", "nuclei"},
+			Severity:   "high",
+			NoiseScore: 80,
+		},
+		{
+			ID:         "sigma-smb-relay-multi",
+			Name:       "Potential SMB Relay Attack Tool Execution",
+			Tool:       "petitpotam",
+			Aliases:    []string{"responder"},
+			Severity:   "critical",
+			NoiseScore: 95,
+		},
+		{
+			ID:         "aits-mimikatz-test",
+			Name:       "Mimikatz",
+			Tool:       "mimikatz",
+			Severity:   "critical",
+			NoiseScore: 95,
+		},
+	})
+
+	// 1. Bare-tool rules must NOT fire when tool names appear only in argument position.
+	for _, benign := range []string{
+		"grep hydra notes.txt",
+		`grep -rn "sqlmap" docs/`,
+		"echo bloodhound-python nuclei",
+	} {
+		if m := idx.AnalyzeCommand(benign); len(m) != 0 {
+			t.Errorf("bare-tool rule false-positived in arg position for %q: %+v", benign, m)
+		}
+	}
+
+	// 2. Same tools in command position (including through wrappers/subshells) MUST still fire.
+	for _, offensive := range []string{
+		"hydra -L users.txt -P pass.txt ssh://10.10.20.14",
+		`bash -lc "sqlmap -u https://app.acme.local?id=1 --batch"`,
+	} {
+		if m := idx.AnalyzeCommand(offensive); len(m) == 0 {
+			t.Errorf("expected bare-tool rule match in command position for %q", offensive)
+		}
+	}
+
+	// 3. Single-tool dampeners must cap multi-alias Sigma rules too.
+	if m := idx.AnalyzeCommand("sudo responder -I eth0 -A"); len(m) == 0 || m[0].NoiseScore > 25 {
+		t.Errorf("expected responder -A to cap multi-alias SMB Relay rule <= 25, got %+v", m)
+	}
+	if m := idx.AnalyzeCommand("bloodhound-python -d acme.local -c DCOnly"); len(m) == 0 || m[0].NoiseScore > 60 {
+		t.Errorf("expected bloodhound-python -c DCOnly to cap multi-alias HackTool rule <= 60, got %+v", m)
+	}
+	if m := idx.AnalyzeCommand("nuclei -u https://portal.acme.local -rl 2 -c 1"); len(m) == 0 || m[0].NoiseScore > 60 {
+		t.Errorf("expected nuclei -rl 2 -c 1 to cap multi-alias HackTool rule <= 60, got %+v", m)
+	}
+
+	// 4. Chained commands must NOT bypass high-noise detection on the second tool.
+	if m := idx.AnalyzeCommand("responder -I eth0 -A && mimikatz"); len(m) == 0 || m[0].NoiseScore < 95 {
+		t.Errorf("expected chained responder -A && mimikatz to preserve mimikatz noise >= 95, got %+v", m)
+	}
+}
+
+func TestElasticRuntimeOnlyQueriesDropped(t *testing.T) {
+	if _, _, _, ok := extractElasticIndicators(`process where event.type == "start" and not process.name in ("kubectl", "oc") and process.args in ("get po", "get deploy")`); ok {
+		t.Error("expected negated process.name masquerading Elastic rule to be dropped")
+	}
+	if _, _, _, ok := extractElasticIndicators(`process where container.id : "*" and process.name == "docker" and process.args == "build"`); ok {
+		t.Error("expected container.id runtime-only Elastic rule to be dropped")
 	}
 }
 

@@ -280,6 +280,8 @@ var (
 	reGitCommitRef         = regexp.MustCompile(`(?i)(?:^|\s)(?:commit|tree|parent|merge)\s+[a-f0-9]{40}\b`)
 	reSecretLineLabel      = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:secret|password|passwd|pwd|token|api[_-]?key|apikey|auth|bearer|ntlm|nt_hash|nthash|lmhash|private[_-]?key|signing[_-]?key|access[_-]?key)(?:$|[^a-z0-9])`)
 	reHashPrefixBefore     = regexp.MustCompile(`(?i)(?:sha256|sha384|sha512|sha1|md5|blake2b|blake3|h1)\s*[:=-]\s*['"]?$`)
+	reVersionPrefixBefore  = regexp.MustCompile(`(?i)(?:^|[\s(,;{["'])(?:version|ver|release|openssl|libssl|libcrypto|schema|oid|artifact|pkg|chart|maven|gradle|tag|build_version|app_version|pkg_version|image_tag|runtime_version)[\s/_:=@"'\-]+v?$`)
+	reSemverSuffixAfter    = regexp.MustCompile(`(?i)^-(?:alpha|beta|rc|dev|snapshot|final|patch|pre|post)\b`)
 )
 
 var nonSecretCDNHeaderPrefixes = []string{
@@ -701,17 +703,35 @@ func (s *Scrubber) Scrub(text string) Result {
 			})
 		}
 
-		// 5e. IPv4 and IPv6 addresses (excluding loopback, unspecified, and colon-hex cert fingerprints)
-		out = reIPv4.ReplaceAllStringFunc(out, func(ipStr string) string {
-			if !ValidateIPv4(ipStr) {
-				return ipStr
+		// 5e. IPv4 and IPv6 addresses (excluding loopback, unspecified, OIDs, version quads, and colon-hex cert fingerprints)
+		if idxs := reIPv4.FindAllStringIndex(out, -1); len(idxs) > 0 {
+			var b strings.Builder
+			last := 0
+			for _, loc := range idxs {
+				start, end := loc[0], loc[1]
+				if start < last {
+					continue
+				}
+				if isNonIPIPv4Context(out, start, end) {
+					continue
+				}
+				ipStr := out[start:end]
+				if strings.HasPrefix(ipStr, "0.") || !ValidateIPv4(ipStr) {
+					continue
+				}
+				alias := s.aliasUnlocked("IP", ipStr, ipStr)
+				mapDirty = true
+				pseudonyms++
+				findings = append(findings, Finding{Type: "pseudonym", Rule: "ip", Replacement: alias})
+				b.WriteString(out[last:start])
+				b.WriteString(alias)
+				last = end
 			}
-			alias := s.aliasUnlocked("IP", ipStr, ipStr)
-			mapDirty = true
-			pseudonyms++
-			findings = append(findings, Finding{Type: "pseudonym", Rule: "ip", Replacement: alias})
-			return alias
-		})
+			if last > 0 {
+				b.WriteString(out[last:])
+				out = b.String()
+			}
+		}
 		if idxs := reIPv6.FindAllStringIndex(out, -1); len(idxs) > 0 {
 			var b strings.Builder
 			last := 0
@@ -790,6 +810,39 @@ func (s *Scrubber) Scrub(text string) Result {
 		PseudonymsCount: pseudonyms,
 		Findings:        findings,
 	}
+}
+
+func isNonIPIPv4Context(text string, start, end int) bool {
+	if start > 0 {
+		prev := text[start-1]
+		if prev == '.' || (prev >= '0' && prev <= '9') || prev == 'v' || prev == 'V' {
+			return true
+		}
+	}
+	if end < len(text) {
+		next := text[end]
+		if next == '.' || (next >= '0' && next <= '9') {
+			return true
+		}
+		if next == '-' && reSemverSuffixAfter.MatchString(text[end:]) {
+			return true
+		}
+	}
+	lineStart := strings.LastIndexByte(text[:start], '\n') + 1
+	if reVersionPrefixBefore.MatchString(text[lineStart:start]) {
+		return true
+	}
+	// Maven/Gradle/Docker coordinate version quads like `org.apache.lib:artifact:1.2.3.4` or `pkg-1.2.3.4`
+	if start > 0 && text[start-1] == ':' {
+		prefix := text[lineStart : start-1]
+		if colon := strings.LastIndexAny(prefix, " \t\"'("); colon >= 0 {
+			prefix = prefix[colon+1:]
+		}
+		if strings.Contains(prefix, ":") && strings.Contains(prefix, ".") {
+			return true
+		}
+	}
+	return false
 }
 
 // Rehydrate restores pseudonymized aliases (IP_01, HOST_01, DOMAIN_01, USER_01, CLIENT_01)

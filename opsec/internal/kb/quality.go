@@ -68,6 +68,10 @@ var noisyGenericPatterns = map[string]bool{
 	"localhost": true, "127.0.0.1": true, "0.0.0.0": true, "10.10.": true, "192.168.": true,
 	"start": true, "stop": true, "list": true, "show": true, "info": true, "help": true, "version": true, "debug": true,
 	"query": true, "search": true, "read": true, "write": true, "open": true, "close": true, "copy": true, "move": true,
+	"delete": true, "create": true, "approve": true, "verify": true, "update": true, "remove": true, "build": true,
+	"account": true, "challenge": true, "captcha": true, "finger": true, "deploy": true, "install": true, "apply": true,
+	"enable": true, "disable": true, "export": true, "import": true, "format": true, "reset": true, "clean": true,
+	"sync": true, "fetch": true, "upload": true, "download": true, "login": true, "logout": true, "connect": true, "disconnect": true,
 }
 
 // trivialScopedArgs lists short or mundane arguments that cannot by themselves distinguish

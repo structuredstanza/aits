@@ -25,6 +25,8 @@ var intentExemptCommands = map[string]bool{
 	"rsync": true, "systemctl": true, "journalctl": true, "grep": true, "rg": true, "awk": true, "sed": true,
 	"jq": true, "yq": true, "cat": true, "head": true, "tail": true, "less": true, "ls": true, "find": true,
 	"openssl": true, "echo": true, "printf": true,
+	"psql": true, "mysql": true, "mariadb": true, "sqlite3": true, "redis-cli": true, "mongosh": true, "mongo": true,
+	"ssh": true, "scp": true, "sftp": true, "curl": true, "wget": true,
 }
 
 // evaluateBehavioralIntent implements Avenue 2A: tool-agnostic argv intent scoring
@@ -90,7 +92,9 @@ func evaluateBehavioralIntent(cmd, lowerCmd string, tokens, lowerTokens, cmdPosi
 		reIntentNTLMHashes.MatchString(cmd) ||
 		strings.Contains(lowerCmd, `hklm\sam`) || strings.Contains(lowerCmd, `hklm\system`) || strings.Contains(lowerCmd, "ntds.dit")
 	hasADContext := hasFlag("-dc-ip", "--dc-ip", "-k", "--kerberos") ||
-		(hasFlag("-d", "--domain") && hasFlag("-u", "--username") && reIntentTargetHint.MatchString(cmd))
+		((containsExactToken(tokens, "-d") || hasFlag("--domain")) &&
+			(containsExactToken(tokens, "-u") || hasFlag("--username")) &&
+			reIntentTargetHint.MatchString(cmd))
 	if hasADCred {
 		out = append(out, Match{
 			ID:                "aits-intent-ad-cred",

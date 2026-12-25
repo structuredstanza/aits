@@ -153,11 +153,27 @@ func compileRule(r Rule) compiledRule {
 		}
 	}
 
+	cmdPosOnly := r.CommandPositionOnly
+	// Bare-tool rules (no pattern/match_all predicates, e.g. Sigma Image|endswith) should only
+	// match in command position so searching/echoing tool names in arguments does not false-positive.
+	if !cmdPosOnly && len(r.Patterns) == 0 && len(r.MatchAll) == 0 && (len(toolTokens) > 0 || len(toolPrefixes) > 0) {
+		hasDLL := false
+		for _, t := range toolTokens {
+			if strings.HasSuffix(t, ".dll") || strings.HasSuffix(t, ".sys") {
+				hasDLL = true
+				break
+			}
+		}
+		if !hasDLL {
+			cmdPosOnly = true
+		}
+	}
+
 	return compiledRule{
 		rule:            r,
 		toolTokens:      toolTokens,
 		toolPrefixes:    toolPrefixes,
-		cmdPosOnly:      r.CommandPositionOnly,
+		cmdPosOnly:      cmdPosOnly,
 		patterns:        compilePatterns(r.Patterns),
 		matchAll:        compilePatterns(r.MatchAll),
 		excludePatterns: compilePatterns(r.ExcludePatterns),
@@ -634,12 +650,44 @@ func applyBehavioralModifiers(tokens, lowerTokens, cmdPositions []string, matche
 		return false
 	}
 
-	// 1. Passive / read-only mode dampeners
+	var primaryCmds []string
+	for _, cp := range cmdPositions {
+		stem := stripBinaryExt(cp)
+		if !execWrappers[stem] {
+			primaryCmds = append(primaryCmds, stem)
+		}
+	}
+	primaryCmds = dedupeStrings(primaryCmds)
+	singlePrimaryTool := func(names ...string) bool {
+		if len(primaryCmds) != 1 {
+			return false
+		}
+		for _, n := range names {
+			if primaryCmds[0] == n {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Passive / read-only / rate-limited mode dampeners
 	responderPassive := hasCmd("responder") && (hasExact("-A") || hasLower("--analyze"))
-	bloodhoundDCOnly := hasCmd("bloodhound-python", "bloodhound.py", "bloodhound-ce-python", "sharphound", "rusthound", "rusthound-ce") &&
-		(hasLower("dconly") || hasLower("--dconly"))
+	responderOnly := responderPassive && singlePrimaryTool("responder")
+	bloodhoundNames := []string{"bloodhound-python", "bloodhound.py", "bloodhound-ce-python", "sharphound", "rusthound", "rusthound-ce"}
+	bloodhoundDCOnly := hasCmd(bloodhoundNames...) && (hasLower("dconly") || hasLower("--dconly"))
+	bloodhoundOnly := bloodhoundDCOnly && singlePrimaryTool("bloodhound-python", "bloodhound", "bloodhound-ce-python", "sharphound", "rusthound", "rusthound-ce")
 	certipyReadOnly := hasCmd("certipy", "certipy-ad") && hasLower("find") &&
 		!hasLower("req") && !hasLower("auth") && !hasLower("shadow") && !hasLower("forge") && !hasLower("relay") && !hasLower("account")
+	certipyOnly := certipyReadOnly && singlePrimaryTool("certipy", "certipy-ad")
+	lowRateThrottle := false
+	if singlePrimaryTool("nuclei", "ffuf", "gobuster", "feroxbuster", "dirsearch", "wfuzz", "httpx", "httpx-toolkit") {
+		if rl, ok := flagIntVal("-rl", "--rate-limit", "--rate"); ok && rl > 0 && rl <= 5 {
+			c, hasC := flagIntVal("-c", "--concurrency", "-t", "--threads")
+			if !hasC || (c > 0 && c <= 5) {
+				lowRateThrottle = true
+			}
+		}
+	}
 
 	// 2. High-rate / aggressive / credential-dump escalators (applied only to matched offensive rules)
 	aggressiveScan := hasExact("-T4") || hasExact("-T5") || hasExact("-A") || hasLower("-p-") ||
@@ -658,7 +706,7 @@ func applyBehavioralModifiers(tokens, lowerTokens, cmdPositions []string, matche
 		m := &matches[i]
 		tool := stripBinaryExt(strings.ToLower(m.Tool))
 
-		if responderPassive && tool == "responder" {
+		if responderOnly || (responderPassive && tool == "responder") {
 			if m.NoiseScore > 25 {
 				m.NoiseScore = 25
 				m.Severity = noiseScoreToSeverity(m.NoiseScore)
@@ -666,7 +714,7 @@ func applyBehavioralModifiers(tokens, lowerTokens, cmdPositions []string, matche
 			}
 			continue
 		}
-		if bloodhoundDCOnly && (strings.Contains(tool, "bloodhound") || strings.Contains(tool, "sharphound") || strings.Contains(tool, "rusthound")) {
+		if bloodhoundOnly || (bloodhoundDCOnly && (strings.Contains(tool, "bloodhound") || strings.Contains(tool, "sharphound") || strings.Contains(tool, "rusthound"))) {
 			if m.NoiseScore > 60 {
 				m.NoiseScore = 60
 				m.Severity = noiseScoreToSeverity(m.NoiseScore)
@@ -674,10 +722,18 @@ func applyBehavioralModifiers(tokens, lowerTokens, cmdPositions []string, matche
 			}
 			continue
 		}
-		if certipyReadOnly && strings.HasPrefix(tool, "certipy") {
+		if certipyOnly || (certipyReadOnly && strings.HasPrefix(tool, "certipy")) {
 			if m.NoiseScore > 50 {
 				m.NoiseScore = 50
 				m.Severity = noiseScoreToSeverity(m.NoiseScore)
+			}
+			continue
+		}
+		if lowRateThrottle {
+			if m.NoiseScore > 60 {
+				m.NoiseScore = 60
+				m.Severity = noiseScoreToSeverity(m.NoiseScore)
+				m.Detections = append(m.Detections, "Behavioral modifier: explicit low rate-limit throttles scan footprint")
 			}
 			continue
 		}
@@ -816,6 +872,28 @@ func isNumericDuration(tok string) bool {
 	return true
 }
 
+func isShellExecFlag(stem, flag string) bool {
+	if flag == "-c" || flag == "-command" || flag == "--command" || flag == "/c" {
+		return true
+	}
+	// POSIX combined short flags like `bash -lc "..."`, `sh -ec "..."`, `zsh -ic "..."`.
+	if (stem == "bash" || stem == "sh" || stem == "zsh" || stem == "dash" || stem == "ash") &&
+		len(flag) >= 3 && flag[0] == '-' && flag[1] != '-' {
+		hasC := false
+		for i := 1; i < len(flag); i++ {
+			c := flag[i]
+			if c < 'a' || c > 'z' {
+				return false
+			}
+			if c == 'c' {
+				hasC = true
+			}
+		}
+		return hasC
+	}
+	return false
+}
+
 func tokenBasename(lt string) string {
 	base := lt
 	if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {
@@ -937,7 +1015,7 @@ func tokenizeCommandDepth(cmd string, depth int) (tokens, lowerTokens, basenames
 			unwrappedSubshell := false
 			for i < len(seg) {
 				t := seg[i].lower
-				if shellCommandWrappers[stem] && (t == "-c" || t == "-command" || t == "/c") && i+1 < len(seg) {
+				if shellCommandWrappers[stem] && isShellExecFlag(stem, t) && i+1 < len(seg) {
 					if depth < 3 {
 						subToks, subLowers, subBases, subCmds := tokenizeCommandDepth(seg[i+1].orig, depth+1)
 						tokens = append(tokens, subToks...)

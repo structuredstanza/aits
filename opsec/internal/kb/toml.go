@@ -153,6 +153,7 @@ var (
 	elasticCmdFieldRe  = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_.])(?:process\.command_line|process\.args)\s*(?::|==|in|like~?)\s*(?:\(([^)]+)\)|"([^"]+)"|'([^']+)')`)
 	elasticQuotedRe    = regexp.MustCompile(`"([^"]{2,120})"|'([^']{2,120})'`)
 	elasticNonProcRe   = regexp.MustCompile(`(?i)^\s*(?:file|registry|network|dns|library|authentication|api)\s+where\b`)
+	elasticNegProcRe   = regexp.MustCompile(`(?i)\bnot\s+(?:\(\s*)?process\.(?:name|executable|pe\.original_file_name)\b`)
 )
 
 // stripElasticNotClauses removes `not (...)` and `not <field> <op> <val>` exclusion
@@ -254,6 +255,14 @@ func isIdentChar(c byte) bool {
 }
 
 func extractElasticIndicators(query string) (tools, patterns, matchAll []string, ok bool) {
+	lowerOrig := strings.ToLower(query)
+	// Skip runtime-only Elastic rules whose core condition requires container context
+	// (`container.id`) or negated process masquerading (`not process.name`), which a static
+	// CLI pre-flight engine cannot evaluate without false-positiving on legitimate binaries.
+	if strings.Contains(lowerOrig, "container.id") || elasticNegProcRe.MatchString(lowerOrig) {
+		return nil, nil, nil, false
+	}
+
 	cleaned := stripElasticNotClauses(query)
 	lowerClean := strings.ToLower(cleaned)
 
