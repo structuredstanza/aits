@@ -24,7 +24,7 @@ const (
 	DefaultTimeout    = 500 * time.Millisecond
 	DefaultTauLow     = 0.3587
 	DefaultTauHigh    = 0.6461
-	MaxTextChars      = 2048 // ~512 tokens
+	MaxTextChars      = 6144 // ~1536 tokens; covered by sidecar sliding-window head+tail chunker
 	maxResponseBytes  = 1 << 20
 
 	VerdictAllow = "ALLOW"

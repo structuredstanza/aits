@@ -45,7 +45,35 @@ PI_TAU_HIGH = 0.6461
 DEFAULT_TAU_LOW = 0.35
 DEFAULT_TAU_HIGH = 0.65
 MAX_TOKENS = 512
+CHUNK_TOKENS = 384
+CHUNK_STRIDE = 256
+MAX_CHUNKS = 4
 MAX_REQUEST_BYTES = 1024 * 1024  # 1 MiB
+
+
+def chunk_token_ids(
+    ids: List[int],
+    attention_mask: List[int],
+    chunk_size: int = CHUNK_TOKENS,
+    stride: int = CHUNK_STRIDE,
+    max_chunks: int = MAX_CHUNKS,
+) -> List[Tuple[List[int], List[int]]]:
+    """Slice long token sequences into overlapping windows covering head + final tail.
+
+    Prevents tail-truncation bypasses where an attacker pads benign headers before an
+    indirect prompt injection. Short inputs (<= chunk_size) produce a single chunk.
+    """
+    n = len(ids)
+    if n <= chunk_size:
+        return [(ids, attention_mask)]
+    starts = list(range(0, n - chunk_size + 1, stride))
+    last_start = n - chunk_size
+    if not starts or starts[-1] != last_start:
+        starts.append(last_start)
+    if len(starts) > max_chunks:
+        # Always retain leading chunks plus the final tail window.
+        starts = starts[: max_chunks - 1] + [last_start]
+    return [(ids[s : s + chunk_size], attention_mask[s : s + chunk_size]) for s in starts]
 
 
 @dataclass(frozen=True)
@@ -227,7 +255,7 @@ class ONNXBackend:
         )
         if pi_model_path.is_file() and pi_tok_path is not None:
             tok = Tokenizer.from_file(str(pi_tok_path))
-            tok.enable_truncation(max_length=MAX_TOKENS)
+            tok.no_truncation()
             self._sessions[HEAD_INDIRECT_PI] = ort.InferenceSession(
                 str(pi_model_path), sess_options=sess_opts, providers=providers
             )
@@ -245,7 +273,7 @@ class ONNXBackend:
                 str(mb_model_path), sess_options=sess_opts, providers=providers
             )
             mb_tok = Tokenizer.from_file(str(mb_tok_path))
-            mb_tok.enable_truncation(max_length=MAX_TOKENS)
+            mb_tok.no_truncation()
             probes = self._load_probes()
 
             for head in VALID_HEADS:
@@ -337,8 +365,19 @@ class ONNXBackend:
         with self._lock:
             encoding = tokenizer.encode(text)
 
-        input_ids = np.array([encoding.ids[:MAX_TOKENS]], dtype=np.int64)
-        attention_mask = np.array([encoding.attention_mask[:MAX_TOKENS]], dtype=np.int64)
+        chunks = chunk_token_ids(list(encoding.ids), list(encoding.attention_mask))
+        pad_id = tokenizer.token_to_id("[PAD]")
+        if pad_id is None:
+            pad_id = 0
+        max_len = max(1, max(len(c[0]) for c in chunks))
+        batch_n = len(chunks)
+        input_ids = np.full((batch_n, max_len), pad_id, dtype=np.int64)
+        attention_mask = np.zeros((batch_n, max_len), dtype=np.int64)
+        for idx_c, (c_ids, c_mask) in enumerate(chunks):
+            L = len(c_ids)
+            if L > 0:
+                input_ids[idx_c, :L] = c_ids
+                attention_mask[idx_c, :L] = c_mask
 
         feed: Dict[str, Any] = {}
         for inp in session.get_inputs():
@@ -352,33 +391,38 @@ class ONNXBackend:
         outputs = session.run(None, feed)
         raw = np.asarray(outputs[0], dtype=np.float64)
 
-        if head in self._probes:
-            # Pool sequence output [1, L, H] -> [H] using attention mask, or squeeze [1, H]
-            if raw.ndim == 3:
-                mask = attention_mask[:, :, None].astype(np.float64)
-                denom = np.maximum(mask.sum(axis=1), 1.0)
-                emb = (raw * mask).sum(axis=1) / denom
-                vec = emb[0]
-            elif raw.ndim == 2:
-                vec = raw[0]
-            else:
-                vec = raw.reshape(-1)
-            probe = self._probes[head]
-            w = np.asarray(probe["weight"], dtype=np.float64)
-            b = np.asarray(probe.get("bias", 0.0), dtype=np.float64)
-            if w.ndim == 1:
-                logits = [float(np.dot(vec, w) + float(np.squeeze(b)))]
-            else:
-                # Expect w shape (num_classes, hidden_dim) or (hidden_dim, num_classes)
-                if w.shape[0] == vec.shape[0] and w.shape[1] != vec.shape[0]:
-                    out = vec @ w + b
+        best_risk = -1.0
+        best_conf = 0.0
+        for idx_c in range(batch_n):
+            if head in self._probes:
+                if raw.ndim == 3:
+                    mask = attention_mask[idx_c : idx_c + 1, :, None].astype(np.float64)
+                    denom = np.maximum(mask.sum(axis=1), 1.0)
+                    emb = (raw[idx_c : idx_c + 1] * mask).sum(axis=1) / denom
+                    vec = emb[0]
+                elif raw.ndim == 2:
+                    vec = raw[idx_c]
                 else:
-                    out = w @ vec + b
-                logits = [float(x) for x in np.ravel(out)]
-        else:
-            logits = [float(x) for x in np.ravel(raw[0] if raw.ndim >= 2 else raw)]
+                    vec = raw.reshape(-1)
+                probe = self._probes[head]
+                w = np.asarray(probe["weight"], dtype=np.float64)
+                b = np.asarray(probe.get("bias", 0.0), dtype=np.float64)
+                if w.ndim == 1:
+                    logits = [float(np.dot(vec, w) + float(np.squeeze(b)))]
+                else:
+                    if w.shape[0] == vec.shape[0] and w.shape[1] != vec.shape[0]:
+                        out = vec @ w + b
+                    else:
+                        out = w @ vec + b
+                    logits = [float(x) for x in np.ravel(out)]
+            else:
+                logits = [float(x) for x in np.ravel(raw[idx_c] if raw.ndim >= 2 else raw)]
 
-        risk_score, conf = calibrate_logits(logits, cfg)
+            c_risk, c_conf = calibrate_logits(logits, cfg)
+            if c_risk > best_risk:
+                best_risk, best_conf = c_risk, c_conf
+
+        risk_score, conf = best_risk, best_conf
         allow, verdict, reason = verdict_from_risk(risk_score, cfg.tau_low, cfg.tau_high, head)
         latency_ms = (time.perf_counter() - t0) * 1000.0
         return ClassificationResult(

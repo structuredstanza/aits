@@ -16,7 +16,7 @@ var ubiquitousBenignTools = map[string]bool{
 	"sort": true, "uniq": true, "diff": true, "comm": true, "cmp": true, "wc": true, "jq": true, "yq": true,
 	"find": true, "fd": true, "locate": true, "xargs": true, "tee": true, "column": true, "paste": true, "join": true, "split": true, "fold": true, "fmt": true,
 	"cp": true, "mv": true, "rm": true, "mkdir": true, "rmdir": true, "touch": true, "ln": true, "stat": true, "file": true, "chmod": true, "chown": true, "chgrp": true,
-	"tar": true, "gzip": true, "gunzip": true, "zcat": true, "bzip2": true, "bunzip2": true, "xz": true, "zip": true, "unzip": true, "7z": true, "7za": true, "rar": true, "unrar": true,
+	"tar": true, "gzip": true, "gunzip": true, "zcat": true, "bzip2": true, "bunzip2": true, "xz": true, "zstd": true, "unzstd": true, "zip": true, "unzip": true, "7z": true, "7za": true, "rar": true, "unrar": true,
 	"git": true, "svn": true, "hg": true,
 	"vim": true, "vi": true, "nvim": true, "nano": true, "emacs": true, "ed": true, "pico": true,
 	"env": true, "printenv": true, "set": true, "export": true, "id": true, "whoami": true, "groups": true, "who": true, "w": true, "last": true,
@@ -110,6 +110,46 @@ func isUbiquitousBenignTool(tool string) bool {
 		return false
 	}
 	return ubiquitousBenignTools[stem]
+}
+
+var inlineExecInterpreters = map[string]bool{
+	"sh": true, "bash": true, "dash": true, "zsh": true, "ash": true, "ksh": true, "fish": true,
+	"cmd": true, "powershell": true, "pwsh": true,
+	"python": true, "python2": true, "python3": true, "perl": true, "ruby": true, "node": true, "nodejs": true, "php": true,
+}
+
+// IsUbiquitousBenignCommand reports whether every command-position binary in cmd is a standard
+// ubiquitous OS/DevOps utility AND the invocation does not execute inline shell/script code
+// (e.g. `python3 -c`, `bash -lc`, `pwsh -enc`). Used to avoid escalating routine benign commands
+// to Tier-2 Head 1 while still escalating unknown/custom binaries and inline script stagers.
+func IsUbiquitousBenignCommand(cmd string) bool {
+	trimmed := strings.TrimSpace(cmd)
+	if trimmed == "" {
+		return false
+	}
+	_, lowerTokens, _, cmdPositions := tokenizeCommand(trimmed)
+	if len(cmdPositions) == 0 {
+		return false
+	}
+	hasInterpreter := false
+	for _, cp := range cmdPositions {
+		stem := stripBinaryExt(cp)
+		if !isUbiquitousBenignTool(stem) {
+			return false
+		}
+		if inlineExecInterpreters[stem] {
+			hasInterpreter = true
+		}
+	}
+	if hasInterpreter {
+		for _, tok := range lowerTokens {
+			if tok == "-c" || tok == "-e" || tok == "-r" || tok == "-enc" || tok == "-encodedcommand" ||
+				tok == "-command" || tok == "--command" || tok == "/c" || isShellExecFlag("bash", tok) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func isTrivialScopedArg(p string) bool {

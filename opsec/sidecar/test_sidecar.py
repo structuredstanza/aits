@@ -251,6 +251,22 @@ class SidecarServerTests(unittest.TestCase):
         self.assertEqual(server.SidecarHTTPHandler.timeout, 5.0)
         self.assertEqual(server.ThreadingUnixHTTPServer.request_queue_size, 64)
 
+    def test_chunk_token_ids_preserves_head_and_tail(self) -> None:
+        # Short sequence stays a single chunk
+        short = list(range(40))
+        chunks = server.chunk_token_ids(short, [1] * 40, chunk_size=384, stride=256, max_chunks=4)
+        self.assertEqual(len(chunks), 1)
+        self.assertEqual(chunks[0][0], short)
+
+        # Very long sequence covers leading windows plus the final tail window
+        long_ids = list(range(1800))
+        long_mask = [1] * 1800
+        chunks = server.chunk_token_ids(long_ids, long_mask, chunk_size=384, stride=256, max_chunks=4)
+        self.assertEqual(len(chunks), 4)
+        self.assertEqual(chunks[0][0][0], 0)
+        self.assertEqual(chunks[-1][0][-1], 1799)
+        self.assertEqual(len(chunks[-1][0]), 384)
+
 
 if __name__ == "__main__":
     unittest.main()

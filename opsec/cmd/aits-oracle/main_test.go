@@ -541,7 +541,7 @@ func TestCLI_EvaluateFailClosedKBDirAndJudgeWiring(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, out := captureStdout(t, func() int {
-		return run([]string{"evaluate", "--json", "--roe", roeJudgePath, "--command", "echo unmatched-cmd"})
+		return run([]string{"evaluate", "--json", "--roe", roeJudgePath, "--command", "custom-unmatched-bin --probe 10.10.20.14"})
 	})
 	if code != 2 {
 		t.Fatalf("evaluate with enabled unreachable judge exited %d, want 2 (ASK); out=%s", code, out)

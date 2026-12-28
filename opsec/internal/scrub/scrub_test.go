@@ -798,10 +798,12 @@ func TestScrub_IPv4BoundaryPreservesOIDsAndVersionQuads(t *testing.T) {
 		"release version=1.14.2.0 tag=v2.4.1.0 artifact=org.apache.logging:log4j-core:2.17.1.0",
 		"build_version=\"1.2.3.4\" package 1.4.2.0-SNAPSHOT",
 		"null route 0.1.2.3",
+		"SNMPv2-MIB::enterprises.1.3.6.1.4.1.8072.3.2.10 = INTEGER: 42",
+		"DNSKEY 257 3 13 mdsswUyr3DPW132mOi8V9xESWE8jTo0dxCjjnopKl+GqJxpVXckHAeF+KkxLbxILfDLUT0rAK9iUzy1L53eKGQ==",
 	}
 	for _, sample := range cleanSamples {
 		res := sc.Scrub(sample)
-		if res.Blocked || res.PseudonymsCount != 0 || res.Scrubbed != sample {
+		if res.Blocked || res.PseudonymsCount != 0 || res.RedactionsCount != 0 || res.Scrubbed != sample {
 			t.Errorf("version/OID sample should stay untouched:\n  in:  %q\n  out: %q (findings=%+v)", sample, res.Scrubbed, res.Findings)
 		}
 	}

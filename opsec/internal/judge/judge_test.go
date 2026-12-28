@@ -208,7 +208,7 @@ func TestClassifyTruncationToMaxTextChars(t *testing.T) {
 		t.Fatalf("NewClient: %v", err)
 	}
 
-	longText := strings.Repeat("A", 5000)
+	longText := strings.Repeat("A", 10000)
 	res, err := client.Classify(context.Background(), HeadSensitiveData, longText)
 	if err != nil {
 		t.Fatalf("Classify: %v", err)

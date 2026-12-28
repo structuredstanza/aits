@@ -275,7 +275,7 @@ var (
 	reUUID                 = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
 	reUUIDInText           = regexp.MustCompile(`\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b`)
 	rePresidioBenignPrefix = regexp.MustCompile(`(?i)(?:max-age|uptime_sec|content-length|cache-control|age|port|pid|uid|gid|ttl|timeout|expires|timestamp|epoch|x-amz-cf-pop|x-request-id|x-correlation-id|cf-ray|etag)["']?\s*[:=]\s*["']?$`)
-	reDNSSECLine           = regexp.MustCompile(`(?i)(?:\bIN\s+(?:RRSIG|DS|DNSKEY|NSEC3|TLSA)\b|\bRRSIG\s|\bDS\s+\d+\s+\d+\s+\d+\s)`)
+	reDNSSECLine           = regexp.MustCompile(`(?i)(?:\bIN\s+(?:RRSIG|DS|DNSKEY|NSEC3|TLSA)\b|^\s*(?:RRSIG|DNSKEY|NSEC3)\s+\d+\s|\bRRSIG\s|\bDS\s+\d+\s+\d+\s+\d+\s)`)
 	reChecksumLine         = regexp.MustCompile(`^[a-f0-9]{32}(?:[a-f0-9]{8}|[a-f0-9]{32}|[a-f0-9]{64}|[a-f0-9]{96})?\s+\*?\S+`)
 	reGitCommitRef         = regexp.MustCompile(`(?i)(?:^|\s)(?:commit|tree|parent|merge)\s+[a-f0-9]{40}\b`)
 	reSecretLineLabel      = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])(?:secret|password|passwd|pwd|token|api[_-]?key|apikey|auth|bearer|ntlm|nt_hash|nthash|lmhash|private[_-]?key|signing[_-]?key|access[_-]?key)(?:$|[^a-z0-9])`)
@@ -740,10 +740,10 @@ func (s *Scrubber) Scrub(text string) Result {
 				if start < last {
 					continue
 				}
-				if start > 0 && (out[start-1] == ':' || isHexByte(out[start-1])) {
+				if start > 0 && (out[start-1] == ':' || isAlnumByte(out[start-1])) {
 					continue
 				}
-				if end < len(out) && (out[end] == ':' || isHexByte(out[end])) {
+				if end < len(out) && (out[end] == ':' || isAlnumByte(out[end])) {
 					continue
 				}
 				ipStr := out[start:end]
@@ -810,6 +810,10 @@ func (s *Scrubber) Scrub(text string) Result {
 		PseudonymsCount: pseudonyms,
 		Findings:        findings,
 	}
+}
+
+func isAlnumByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
 }
 
 func isNonIPIPv4Context(text string, start, end int) bool {

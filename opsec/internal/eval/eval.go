@@ -379,9 +379,12 @@ func (e *Evaluator) Evaluate(req Request) Response {
 		Reason:            allowReason,
 	}
 
-	// Tier-2 HALO Judge escalation (can ONLY escalate ALLOW -> ASK/DENY, NEVER downgrade a Tier-1 DENY)
+	// Tier-2 HALO Judge escalation (can ONLY escalate ALLOW -> ASK/DENY, NEVER downgrade a Tier-1 DENY).
+	// Skip Head 1 escalation for ubiquitous benign OS/DevOps commands without inline interpreter exec flags
+	// so routine operator commands (psql, jq, zstd, curl, dig) aren't over-escalated under stealth.
 	mode := strings.ToLower(strings.TrimSpace(req.Mode))
-	if judgeEnabled && (needsTier2 || mode == "strict") {
+	shouldCallTier2 := mode == "strict" || (needsTier2 && !kb.IsUbiquitousBenignCommand(cmdToAnalyze))
+	if judgeEnabled && shouldCallTier2 {
 		jRes, _ := e.Judge.Classify(context.Background(), judge.HeadCommandNoise, cmdToAnalyze)
 		resp.JudgeLatencyMS = jRes.LatencyMS
 		resp.JudgeConfidence = jRes.CalibratedConfidence
