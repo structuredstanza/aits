@@ -159,6 +159,34 @@ func TestClassifyHALOGateVerdicts(t *testing.T) {
 	}
 }
 
+func TestClassifyHonorsSidecarPerHeadThresholds(t *testing.T) {
+	sock := startMockUDSServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(classifyResponse{
+			Allow:                true,
+			RiskScore:            0.18,
+			CalibratedConfidence: 0.82,
+			TauLow:               0.22,
+			TauHigh:              0.78,
+			Model:                "modernbert-encoder-int8.onnx",
+			LatencyMS:            11.4,
+		})
+	})
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.SocketPath = sock
+	client, err := NewClient(cfg)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	res, err := client.Classify(context.Background(), HeadPromptInjection, "clean ffuf output")
+	if err != nil {
+		t.Fatalf("Classify: %v", err)
+	}
+	if res.Verdict != VerdictAllow || !res.Allow {
+		t.Fatalf("expected ALLOW under sidecar tau_low=0.22, got %+v", res)
+	}
+}
+
 func TestClassifyTruncationToMaxTextChars(t *testing.T) {
 	var seenLen int
 	sock := startMockUDSServer(t, func(w http.ResponseWriter, r *http.Request) {

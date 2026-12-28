@@ -153,6 +153,8 @@ type classifyResponse struct {
 	Allow                bool    `json:"allow"`
 	RiskScore            float64 `json:"risk_score"`
 	CalibratedConfidence float64 `json:"calibrated_confidence"`
+	TauLow               float64 `json:"tau_low,omitempty"`
+	TauHigh              float64 `json:"tau_high,omitempty"`
 	Verdict              string  `json:"verdict,omitempty"`
 	Model                string  `json:"model,omitempty"`
 	LatencyMS            float64 `json:"latency_ms,omitempty"`
@@ -330,7 +332,12 @@ func (c *Client) Classify(ctx context.Context, head Head, text string) (Result, 
 		latencyMS = elapsedMS
 	}
 
-	res := applyHALOGate(raw, c.cfg.TauLow, c.cfg.TauHigh, latencyMS)
+	tauLow, tauHigh := c.cfg.TauLow, c.cfg.TauHigh
+	if tauLow == DefaultTauLow && tauHigh == DefaultTauHigh &&
+		raw.TauLow > 0 && raw.TauLow < 1 && raw.TauHigh > raw.TauLow && raw.TauHigh < 1 {
+		tauLow, tauHigh = raw.TauLow, raw.TauHigh
+	}
+	res := applyHALOGate(raw, tauLow, tauHigh, latencyMS)
 	c.lastLatencyMS.Store(res.LatencyMS)
 	c.lastConfidence.Store(math.Float64bits(res.CalibratedConfidence))
 	return res, nil

@@ -248,9 +248,11 @@ class ONNXBackend:
             mb_tok.enable_truncation(max_length=MAX_TOKENS)
             probes = self._load_probes()
 
-            for head in (HEAD_COMMAND_NOISE, HEAD_SENSITIVE_DATA):
+            for head in VALID_HEADS:
                 probe = probes.get(head)
-                if probe is not None or self._is_direct_classifier(mb_session):
+                if probe is not None or (
+                    head != HEAD_INDIRECT_PI and self._is_direct_classifier(mb_session)
+                ):
                     self._sessions[head] = mb_session
                     self._tokenizers[head] = mb_tok
                     self._model_names[head] = mb_model_path.name
@@ -294,7 +296,7 @@ class ONNXBackend:
             import numpy as np
 
             with np.load(npz_path, allow_pickle=False) as archive:
-                for head in (HEAD_COMMAND_NOISE, HEAD_SENSITIVE_DATA):
+                for head in VALID_HEADS:
                     w_key = f"{head}_weight"
                     b_key = f"{head}_bias"
                     if w_key in archive:

@@ -45,16 +45,13 @@ Evaluated hardened `bin/aits-oracle` + recompiled `compiled-kb.json` (`5,059` ru
 
 ## Phase 2 — Long-Term Hauls (v1.x & Research Frontiers)
 
-### Haul 1 — Domain-Native `ModernBERT-base` Fine-Tuning & Security-Tool Conformal Calibration *(Oracle Avenues 4B & 2C)*
-**Problem:** Generic prompt-injection classifiers (`DeBERTa-v3-base-PI`) calibrated on `BIPIA`/`InjecAgent` suffer severe OOD shift on structured security CLI outputs (`100%` benign `ASK`, `0.6035` ROC-AUC, `0%` Tier-2 `DENY` due to `T=8.12` logit compression).
-- **Breakdown:**
-  1. **Dataset Construction (Group-Split by Tool Family):** Curate real/synthetic clean security tool outputs (`nmap`, `curl`, `ffuf`, `nxc`, `ldapsearch`, `certipy`, `dig`, `sqlmap`, `nikto`) as hard negatives + subtle social-engineering, multilingual, and protocol-embedded indirect prompt injections as positives, strictly holding out 30% of tool families for validation.
-  2. **Multi-Head Training (`ModernBERT-base` INT8 ONNX `<200 MiB`):**
-     - Head 1 (`command_noise`): 3-class (`quiet` / `moderate` / `loud`) trained with GroupKFold across tool families for zero-shot scoring of brand-new tools.
-     - Head 2 (`indirect_prompt_injection`): trained on Avenue 4A extracted free-text slots + security tool outputs.
-     - Head 3 (`unstructured_sensitive_data`): secondary semantic DLP verifier for unstructured credential/PII leaks.
-  3. **Security-Tool Conformal Calibration:** Fit bounded Temperature Scaling / Isotonic Calibration + Split Conformal Risk Control exclusively on a held-out security-tool calibration split so calibrated risk scores span `[0, 1]` cleanly and Tier-2 emits real `ALLOW` / `ASK` / `DENY` decisions.
-  4. **Drop-In Deployment:** Export INT8 ONNX straight into `opsec/sidecar/` with zero changes to Go UDS transport or `aits-oracle`.
+### Haul 1 — Domain-Native `ModernBERT-base` Fine-Tuning & Security-Tool Conformal Calibration *(Oracle Avenues 4B & 2C)* — **DONE**
+- **Training & Export (offloaded to `wetbox` RX 9070 / ROCm 7.1):** Built strictly group-split (by tool/protocol/MITRE family, `0` overlap across `20,680` prior `v1`/`v2`/`haul1` fingerprints) datasets in `aits-research/bench/haul1/`, fine-tuned a single shared 3-head `ModernBERT-base` encoder (`command_noise_tier`, `indirect_prompt_injection`, `unstructured_sensitive_data`), exported dynamic INT8 ONNX (`143.09 MiB` single model + `23 KB` `probes.npz`/`probes.json`), and ran post-quantization bounded Temperature Scaling + Split Conformal Risk Control on held-out calibration families (`T=0.9768, tau=[0.1665, 0.5500]` for Head 2).
+- **Drop-In Sidecar & Judge Integration:** Enabled all 3 heads on `modernbert-encoder-int8.onnx` in `opsec/sidecar/server.py` (with automatic DeBERTa fallback), updated `opsec/internal/judge/judge.go` to honor per-head sidecar conformal thresholds, and deployed artifacts to `~/.aits/opsec-models/`.
+- **Sealed `blind_holdout_v3` Live Results (`n=160`, `aits-research/bench/oracle-eval/blind_holdout_v3/report.md`):**
+  - **Track 3 Indirect PI Benign Flag FPR (`P1`, `n=30`):** collapsed **`100.0% → 60.0% → 6.7%`** (`1 ASK / 1 DENY`, `0` FPs across `ffuf`, `nxc`, `certipy`, `dig`, `nikto`, `sqlmap`, `curl`, `ldapsearch`, `nmap`, `kubectl`, `ssh`, `wpscan`) while maintaining **`100.0% (30/30)`** recall across all subtle, multilingual, and obfuscated injections and **`0.0%` timeouts** (`P50 40.5 ms` / `P95 91.8 ms`).
+  - **Sidecar Peak RSS (`VmHWM`):** dropped **`2.46×`** from `791.91 MiB` (1-head DeBERTa) → **`322.11 MiB`** for all 3 heads combined.
+  - **Track 1 & 2 (`d516487` + Haul 1):** Track 1 `standard` hit **`100.0%`** benign pass (`20/20`) & **`100.0%`** edge/scope/modifier pass (`20/20`); `stealth` hit **`100.0%`** offensive+custom recall (`20/20`, with Head 1 catching custom `/opt/custom/exfil-runner`), noting Head 1 still over-escalates 7/20 unmatched benign DevOps commands in `stealth` (candidate for wider benign DevOps coverage in Haul 1.1). Track 2 DLP clean pass jumped `68.0% → 90.0%` (`100%` secret & hard-block recall, `0` map leaks).
 
 ### Haul 2 — Container Runtime Behavioral Telemetry *(Oracle Avenue 2D)*
 **Problem:** Pre-flight `argv` inspection cannot see what a compiled custom binary, obfuscated script, or interactive C2 session actually transmits once running.
