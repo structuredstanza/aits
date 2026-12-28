@@ -20,6 +20,7 @@ import (
 	"github.com/aits/opsec/internal/judge"
 	"github.com/aits/opsec/internal/kb"
 	"github.com/aits/opsec/internal/scrub"
+	"github.com/aits/opsec/internal/telemetry"
 )
 
 const (
@@ -75,26 +76,34 @@ type ConfigRequest struct {
 	JudgeEnabled  *bool `json:"judge_enabled,omitempty"`
 }
 
+// TelemetryResponse is returned by GET /v1/telemetry.
+type TelemetryResponse struct {
+	Containers []telemetry.ContainerMetrics `json:"containers"`
+}
+
 // StatusResponse is returned by GET /v1/status.
 type StatusResponse struct {
-	Status          string  `json:"status"`
-	Version         string  `json:"version"`
-	Socket          string  `json:"socket"`
-	RoELoaded       bool    `json:"roe_loaded"`
-	RoEError        string  `json:"roe_error,omitempty"`
-	Engagement      string  `json:"engagement,omitempty"`
-	Posture         string  `json:"posture,omitempty"`
-	RoEHash         string  `json:"roe_hash,omitempty"`
-	RequireVPN      bool    `json:"require_vpn"`
-	VPNActiveIface  string  `json:"vpn_active_iface,omitempty"`
-	VPNOK           bool    `json:"vpn_ok"`
-	KBRuleCount     int     `json:"kb_rule_count"`
-	BurstRate1m     int     `json:"burst_rate_1m"`
-	OracleEnabled   bool    `json:"oracle_enabled"`
-	JudgeEnabled    bool    `json:"judge_enabled"`
-	JudgeLatencyMS  int64   `json:"judge_latency_ms,omitempty"`
-	JudgeConfidence float64 `json:"judge_confidence,omitempty"`
-	CloudLLMPolicy  string  `json:"cloud_llm_policy,omitempty"`
+	Status            string   `json:"status"`
+	Version           string   `json:"version"`
+	Socket            string   `json:"socket"`
+	RoELoaded         bool     `json:"roe_loaded"`
+	RoEError          string   `json:"roe_error,omitempty"`
+	Engagement        string   `json:"engagement,omitempty"`
+	Posture           string   `json:"posture,omitempty"`
+	RoEHash           string   `json:"roe_hash,omitempty"`
+	RequireVPN        bool     `json:"require_vpn"`
+	VPNActiveIface    string   `json:"vpn_active_iface,omitempty"`
+	VPNOK             bool     `json:"vpn_ok"`
+	KBRuleCount       int      `json:"kb_rule_count"`
+	BurstRate1m       int      `json:"burst_rate_1m"`
+	OracleEnabled     bool     `json:"oracle_enabled"`
+	JudgeEnabled      bool     `json:"judge_enabled"`
+	JudgeLatencyMS    int64    `json:"judge_latency_ms,omitempty"`
+	JudgeConfidence   float64  `json:"judge_confidence,omitempty"`
+	CloudLLMPolicy    string   `json:"cloud_llm_policy,omitempty"`
+	RuntimeContainers int      `json:"runtime_containers,omitempty"`
+	RuntimeNoiseScore int      `json:"runtime_noise_score,omitempty"`
+	RuntimeAlerts     []string `json:"runtime_alerts,omitempty"`
 }
 
 // Server is the local-only Unix Domain Socket HTTP/JSON daemon (zero TCP exposure).
@@ -104,6 +113,7 @@ type Server struct {
 	Evaluator  *eval.Evaluator
 	Scrubber   *scrub.Scrubber
 	KB         *kb.Index
+	Telemetry  *telemetry.Collector
 
 	httpServer *http.Server
 	listener   net.Listener
@@ -142,6 +152,7 @@ func NewServer(socketPath, version string, ev *eval.Evaluator, sc *scrub.Scrubbe
 	mux.HandleFunc("/v1/rehydrate", s.handleRehydrate)
 	mux.HandleFunc("/v1/kb/search", s.handleKBSearch)
 	mux.HandleFunc("/v1/status", s.handleStatus)
+	mux.HandleFunc("/v1/telemetry", s.handleTelemetry)
 
 	s.httpServer = &http.Server{
 		Handler:           mux,
@@ -375,6 +386,12 @@ func (s *Server) currentStatus() StatusResponse {
 			st.VPNOK = ok
 		}
 	}
+	if s.Telemetry != nil {
+		sum := s.Telemetry.Summary()
+		st.RuntimeContainers = sum.Containers
+		st.RuntimeNoiseScore = sum.MaxNoiseScore
+		st.RuntimeAlerts = sum.Alerts
+	}
 	return st
 }
 
@@ -384,6 +401,21 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, s.currentStatus())
+}
+
+func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET required"})
+		return
+	}
+	var snap []telemetry.ContainerMetrics
+	if s.Telemetry != nil {
+		snap = s.Telemetry.Snapshot()
+	}
+	if snap == nil {
+		snap = []telemetry.ContainerMetrics{}
+	}
+	writeJSON(w, http.StatusOK, TelemetryResponse{Containers: snap})
 }
 
 func decodeJSON(body io.Reader, dst any) error {
@@ -641,4 +673,25 @@ func (c *Client) SetConfig(ctx context.Context, req ConfigRequest) (*StatusRespo
 		return nil, err
 	}
 	return &out, nil
+}
+
+// Telemetry calls GET /v1/telemetry over UDS.
+func (c *Client) Telemetry(ctx context.Context) ([]telemetry.ContainerMetrics, error) {
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/v1/telemetry", nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.HTTP.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("aits-oracle unreachable at %s: %w", c.SocketPath, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("telemetry returned HTTP %d", resp.StatusCode)
+	}
+	var out TelemetryResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBodyBytes)).Decode(&out); err != nil {
+		return nil, err
+	}
+	return out.Containers, nil
 }

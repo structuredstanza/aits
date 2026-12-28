@@ -199,6 +199,14 @@ func formatStatusTTY(st server.StatusResponse, width int, theme tui.Theme) strin
 	}
 	lines = append(lines, tui.KVLine("judge", judgeVal, keyW, width, theme))
 
+	if st.RuntimeContainers > 0 || st.RuntimeNoiseScore > 0 || len(st.RuntimeAlerts) > 0 {
+		rtVal := fmt.Sprintf("%d ctr  noise=%d", st.RuntimeContainers, st.RuntimeNoiseScore)
+		if len(st.RuntimeAlerts) > 0 {
+			rtVal += "  " + theme.Err(strings.Join(st.RuntimeAlerts, "; "))
+		}
+		lines = append(lines, tui.KVLine("runtime", rtVal, keyW, width, theme))
+	}
+
 	policy := st.CloudLLMPolicy
 	if policy == "" {
 		policy = "-"
@@ -754,6 +762,22 @@ func (s *oracleTUIState) render(width, maxRows int, theme tui.Theme) []string {
 	if len(s.receipts) > 0 {
 		lastNoise = s.receipts[len(s.receipts)-1].NoiseScore
 	}
+	rtStrip := ""
+	if s.statusErr == nil && s.status != nil {
+		if s.status.RuntimeNoiseScore > lastNoise {
+			lastNoise = s.status.RuntimeNoiseScore
+		}
+		if s.status.RuntimeContainers > 0 || s.status.RuntimeNoiseScore > 0 || len(s.status.RuntimeAlerts) > 0 {
+			rtStrip = fmt.Sprintf("  rt:%dctr/%d", s.status.RuntimeContainers, s.status.RuntimeNoiseScore)
+			if len(s.status.RuntimeAlerts) > 0 {
+				alertTag := fmt.Sprintf(" !%d", len(s.status.RuntimeAlerts))
+				if theme.Color() {
+					alertTag = " " + theme.Err(fmt.Sprintf("!%d", len(s.status.RuntimeAlerts)))
+				}
+				rtStrip += alertTag
+			}
+		}
+	}
 	meter := tui.NoiseMeter(lastNoise, thresh, 10, theme)
 
 	var badges []string
@@ -772,13 +796,14 @@ func (s *oracleTUIState) render(width, maxRows int, theme tui.Theme) []string {
 	if len(badges) > 0 {
 		topHeader += "  " + strings.Join(badges, " ")
 	}
-	statusLine := fmt.Sprintf("oracle:%s  roe:%s  vpn:%s  kb:%s  judge:%s  burst:%s  uds:%s (0600)",
+	statusLine := fmt.Sprintf("oracle:%s  roe:%s  vpn:%s  kb:%s  judge:%s  burst:%s%s  uds:%s (0600)",
 		oracle,
 		posture,
 		vpn,
 		kbCount,
 		judge,
 		burst,
+		rtStrip,
 		s.sockPath,
 	)
 

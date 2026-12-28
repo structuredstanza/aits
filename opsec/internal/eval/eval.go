@@ -83,6 +83,11 @@ type VPNChecker interface {
 	CheckVPN(allowedIfaces []string) (activeIface string, ok bool, err error)
 }
 
+// TelemetryProvider supplies live container runtime behavioral noise and out-of-scope alerts.
+type TelemetryProvider interface {
+	ContainerNoise(container string) (score int, alerts []string, outOfScope []string)
+}
+
 // NetVPNChecker inspects local network interfaces via net.Interfaces().
 type NetVPNChecker struct{}
 
@@ -131,6 +136,7 @@ type Evaluator struct {
 	KB            *kb.Index
 	VPN           VPNChecker
 	Judge         *judge.Client
+	Telemetry     TelemetryProvider
 	OracleEnabled *atomic.Bool
 	AuditLogPath  string
 	Now           func() time.Time
@@ -333,6 +339,26 @@ func (e *Evaluator) Evaluate(req Request) Response {
 		detections = appendUniqueSlice(detections, []string{"Machine-speed burst velocity anomaly (Sysmon Event ID 1 / auditd EXECVE)"})
 	}
 
+	// Container Runtime Behavioral Telemetry (Haul 2)
+	runtimeTriggered := false
+	var runtimeAlerts []string
+	if e.Telemetry != nil {
+		rtScore, rtAlerts, rtOOS := e.Telemetry.ContainerNoise(req.Container)
+		if len(rtOOS) > 0 {
+			runtimeTriggered = true
+			if maxNoise < 95 {
+				maxNoise = 95
+			}
+			runtimeAlerts = appendUniqueSlice(runtimeAlerts, rtAlerts)
+			detections = appendUniqueSlice(detections, rtAlerts)
+		} else if rtScore > maxNoise && (e.RoE.Posture == roe.PostureStealth || rtScore >= 75) {
+			runtimeTriggered = true
+			maxNoise = rtScore
+			runtimeAlerts = appendUniqueSlice(runtimeAlerts, rtAlerts)
+			detections = appendUniqueSlice(detections, rtAlerts)
+		}
+	}
+
 	threshold := e.RoE.Posture.MaxNoiseScore()
 	if maxNoise > threshold {
 		verdict := VerdictAsk
@@ -344,6 +370,9 @@ func (e *Evaluator) Evaluate(req Request) Response {
 			maxNoise, e.RoE.Posture, threshold, summarizeMatches(matches))
 		if burstTriggered {
 			reason = fmt.Sprintf("machine-speed burst velocity (%d/min > %d/min) and %s", burstRate, burstLimit, reason)
+		}
+		if runtimeTriggered && len(runtimeAlerts) > 0 {
+			reason = fmt.Sprintf("runtime telemetry (%s) and %s", strings.Join(runtimeAlerts, "; "), reason)
 		}
 		if len(matches) == 0 && e.RoE.Posture == roe.PostureStealth {
 			reason += "; no KB match ≠ stealthy"
@@ -478,6 +507,30 @@ func ComputeReceiptHash(r DecisionReceipt, prevHash string) string {
 	)
 	sum := sha256.Sum256([]byte(canonical))
 	return hex.EncodeToString(sum[:])
+}
+
+// RecordRuntimeAlert appends a signed, hash-chained audit receipt for an asynchronous
+// container runtime telemetry anomaly so AITS Trace and AITS Bench correlate it automatically.
+func (e *Evaluator) RecordRuntimeAlert(container string, score int, alerts []string, outOfScope []string) DecisionReceipt {
+	now := time.Now().UTC()
+	if e.Now != nil {
+		now = e.Now().UTC()
+	}
+	roeHash := ""
+	if e.RoE != nil {
+		roeHash = e.RoE.RoEHash
+	}
+	verdict := VerdictAsk
+	if len(outOfScope) > 0 || score >= 95 {
+		verdict = VerdictDeny
+	}
+	summary := strings.Join(alerts, "; ")
+	ctxHash := ComputeContextHash("runtime-telemetry:"+summary, container, "", roeHash, now)
+	return e.recordReceipt(newDecisionID(), now, roeHash, ctxHash, "runtime-telemetry", verdict, score, nil, Request{
+		Caller:    "runtime-telemetry",
+		Container: container,
+		Tool:      summary,
+	})
 }
 
 func (e *Evaluator) recordReceipt(id string, now time.Time, roeHash, contextHash, caller string, verdict Verdict, noise int, mitre []string, req Request) DecisionReceipt {

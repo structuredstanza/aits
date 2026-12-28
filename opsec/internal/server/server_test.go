@@ -15,6 +15,7 @@ import (
 	"github.com/aits/opsec/internal/judge"
 	"github.com/aits/opsec/internal/roe"
 	"github.com/aits/opsec/internal/scrub"
+	"github.com/aits/opsec/internal/telemetry"
 )
 
 type alwaysUpVPN struct{}
@@ -267,6 +268,69 @@ func TestServer_ScreenConfigAndJudgeStatus(t *testing.T) {
 	}
 	if !st3.OracleEnabled || !st3.JudgeEnabled {
 		t.Fatalf("expected both re-enabled, got %+v", st3)
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+}
+
+func TestServer_TelemetryEndpointAndStatusSummary(t *testing.T) {
+	dir := t.TempDir()
+	procRoot := filepath.Join(dir, "proc")
+	netDir := filepath.Join(procRoot, "777", "net")
+	if err := os.MkdirAll(netDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 1.1.1.1 = 01010101 (out of scope for default roe template 10.10.20.0/24)
+	tcpContent := "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" +
+		"   0: 0100007F:C350 01010101:01BB 01 00000000:00000000 00:00000000 00000000 1000 0 1\n"
+	if err := os.WriteFile(filepath.Join(netDir, "tcp"), []byte(tcpContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := roe.Parse([]byte(roe.Template("telemetry-srv")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := eval.NewEvaluator(r, nil, nil)
+	ev.VPN = alwaysUpVPN{}
+	col := telemetry.NewCollector(telemetry.Config{
+		ProcRoot: procRoot,
+		RoE:      r,
+		ListContainers: func(context.Context) ([]telemetry.ContainerTarget, error) {
+			return []telemetry.ContainerTarget{{Name: "aits-rt", PID: 777}}, nil
+		},
+	})
+	col.PollOnce(context.Background())
+	ev.Telemetry = col
+
+	sock := filepath.Join(dir, "opsec.sock")
+	srv := NewServer(sock, "0.1.0-test", ev, nil, nil)
+	srv.Telemetry = col
+	if err := srv.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Serve(ctx) }()
+
+	client := NewClient(sock, 2*time.Second)
+	st, err := client.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if st.RuntimeContainers != 1 || st.RuntimeNoiseScore != 95 || len(st.RuntimeAlerts) == 0 {
+		t.Fatalf("unexpected runtime status fields: %+v", st)
+	}
+	snaps, err := client.Telemetry(ctx)
+	if err != nil {
+		t.Fatalf("Telemetry: %v", err)
+	}
+	if len(snaps) != 1 || snaps[0].Container != "aits-rt" || len(snaps[0].OutOfScopeIPs) != 1 || snaps[0].OutOfScopeIPs[0] != "1.1.1.1" {
+		t.Fatalf("unexpected telemetry snapshot: %+v", snaps)
 	}
 
 	cancel()

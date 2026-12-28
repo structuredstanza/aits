@@ -727,3 +727,59 @@ func TestEvaluator_ConcurrentReceiptChainingAndReseed(t *testing.T) {
 		prevHash = rec.ReceiptHash
 	}
 }
+
+type fakeTelemetry struct {
+	score  int
+	alerts []string
+	oos    []string
+}
+
+func (f fakeTelemetry) ContainerNoise(_ string) (int, []string, []string) {
+	return f.score, f.alerts, f.oos
+}
+
+func TestEvaluator_RuntimeTelemetryEscalationAndAlertReceipt(t *testing.T) {
+	ev := testEvaluator(t, true)
+	ev.RoE.Posture = roe.PostureStealth
+	auditPath := filepath.Join(t.TempDir(), "rt-audit.ndjson")
+	ev.AuditLogPath = auditPath
+	ev.Telemetry = fakeTelemetry{
+		score:  95,
+		alerts: []string{"out-of-scope live socket: 1.1.1.1"},
+		oos:    []string{"1.1.1.1"},
+	}
+
+	resp := ev.Evaluate(Request{Caller: "mcp", Container: "aits-op1", Command: "ls -la"})
+	if resp.Verdict != VerdictDeny || resp.NoiseScore < 95 {
+		t.Fatalf("expected DENY with noise>=95 from out-of-scope runtime socket, got %+v", resp)
+	}
+	if !strings.Contains(resp.Reason, "runtime telemetry") {
+		t.Fatalf("expected runtime telemetry in reason, got %q", resp.Reason)
+	}
+
+	// Async alert receipt must chain cleanly onto the audit log.
+	rtRec := ev.RecordRuntimeAlert("aits-op1", 85, []string{"SYN scan burst (12 active SYN_SENT)"}, nil)
+	if rtRec.Caller != "runtime-telemetry" || rtRec.Verdict != VerdictAsk || rtRec.NoiseScore != 85 {
+		t.Fatalf("unexpected runtime alert receipt: %+v", rtRec)
+	}
+
+	raw, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 chained receipts, got %d", len(lines))
+	}
+	prevHash := ""
+	for i, line := range lines {
+		var rec DecisionReceipt
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatal(err)
+		}
+		if want := ComputeReceiptHash(rec, prevHash); rec.ReceiptHash != want {
+			t.Fatalf("line %d: hash mismatch got %s want %s", i, rec.ReceiptHash, want)
+		}
+		prevHash = rec.ReceiptHash
+	}
+}

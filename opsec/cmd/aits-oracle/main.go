@@ -21,6 +21,7 @@ import (
 	"github.com/aits/opsec/internal/roe"
 	"github.com/aits/opsec/internal/scrub"
 	"github.com/aits/opsec/internal/server"
+	"github.com/aits/opsec/internal/telemetry"
 	"github.com/aits/tui"
 )
 
@@ -166,6 +167,8 @@ func cmdServe(args []string) int {
 	judgeSock := fs.String("judge-socket", judge.DefaultSocketPath(), "Tier-2 UDS judge socket path (0600)")
 	judgeEnabled := fs.Bool("judge-enabled", false, "Enable Tier-2 UDS HALO Judge")
 	judgeRequired := fs.Bool("judge-required", false, "Fail-closed DENY (instead of ASK) when Tier-2 judge fails")
+	telemetryEnabled := fs.Bool("telemetry", true, "Enable rootless container runtime behavioral telemetry (/proc/net)")
+	telemetryInterval := fs.Duration("telemetry-interval", telemetry.DefaultInterval, "Container runtime telemetry poll interval")
 	if err := fs.Parse(args); err != nil {
 		return 1
 	}
@@ -222,6 +225,18 @@ func cmdServe(args []string) int {
 	ev.Judge = jc
 
 	srv := server.NewServer(*sock, Version, ev, sc, idx)
+	var col *telemetry.Collector
+	if *telemetryEnabled {
+		col = telemetry.NewCollector(telemetry.Config{
+			Interval: *telemetryInterval,
+			RoE:      r,
+			OnAlert: func(m telemetry.ContainerMetrics) {
+				ev.RecordRuntimeAlert(m.Container, m.RuntimeNoiseScore, m.Alerts, m.OutOfScopeIPs)
+			},
+		})
+		ev.Telemetry = col
+		srv.Telemetry = col
+	}
 	if err := srv.Listen(); err != nil {
 		fmt.Fprintf(os.Stderr, "error binding UDS %s: %v\n", *sock, err)
 		return 1
@@ -229,6 +244,9 @@ func cmdServe(args []string) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
+	if col != nil {
+		go col.Run(ctx)
+	}
 
 	fmt.Fprintf(os.Stderr, "aits-oracle %s listening on unix://%s (0600)\n", Version, *sock)
 	if err := srv.Serve(ctx); err != nil {
