@@ -148,6 +148,14 @@ class OpsecClient {
   }
 
   /**
+   * Queries GET /v1/telemetry.
+   * @returns {Promise<any>}
+   */
+  async telemetry() {
+    return this._request('GET', '/v1/telemetry');
+  }
+
+  /**
    * Calls POST /v1/evaluate. Strictly fails closed (verdict: 'DENY') on any error.
    * @param {object} payload
    * @param {string} [payload.caller]

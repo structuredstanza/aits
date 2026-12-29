@@ -12,6 +12,7 @@ const Module = require('node:module');
 const { OpsecClient, expandSocketPath } = require('../src/opsecClient');
 const { MODES, evaluateCommandWithOracle } = require('../src/guardrails');
 const { LLMRouter } = require('../src/providers');
+const { BenchCore, handleOracleSlashCommand: coreHandleOracleSlashCommand } = require('../src/benchCore');
 
 /**
  * Starts a real Node HTTP server listening on a temporary Unix Domain Socket.
@@ -405,5 +406,86 @@ test('handleOracleSlashCommand handles /oracle on | off | status | tier2 on|off'
   } finally {
     await srv.close();
     restore();
+  }
+});
+
+test('OpsecClient.telemetry fetches GET /v1/telemetry over UDS', async () => {
+  const seen = [];
+  const srv = await startMockUdsServer((req, _body, res) => {
+    seen.push(`${req.method} ${req.url}`);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      containers: 2,
+      noise_score: 34,
+      alerts: ['high SYN rate on eth0']
+    }));
+  });
+
+  try {
+    const client = new OpsecClient({ socketPath: srv.socketPath });
+    const tel = await client.telemetry();
+    assert.deepEqual(seen, ['GET /v1/telemetry']);
+    assert.equal(tel.containers, 2);
+    assert.equal(tel.noise_score, 34);
+    assert.deepEqual(tel.alerts, ['high SYN rate on eth0']);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('oracle_enabled and runtime telemetry sync through /oracle status, syncOracleStatus, and buildStateSnapshot', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aits-bench-rt-'));
+  let daemonStatus = {
+    status: 'ok',
+    oracle_enabled: false,
+    posture: 'stealth',
+    vpn_ok: true,
+    kb_rule_count: 64,
+    judge_enabled: true,
+    roe_loaded: true,
+    runtime_containers: 2,
+    runtime_noise_score: 42,
+    runtime_alerts: ['portscan burst', 'dns anomaly']
+  };
+
+  const srv = await startMockUdsServer((req, _body, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.url === '/v1/status' && req.method === 'GET') {
+      res.end(JSON.stringify(daemonStatus));
+      return;
+    }
+    res.end('{}');
+  });
+
+  try {
+    const client = new OpsecClient({ socketPath: srv.socketPath });
+    const sessionState = { oracleEnabled: true, judgeEnabled: false };
+    const slashRes = await coreHandleOracleSlashCommand('/oracle status', client, sessionState);
+    assert.equal(slashRes.handled, true);
+    assert.equal(sessionState.oracleEnabled, false);
+    assert.equal(slashRes.state.runtimeContainers, 2);
+    assert.equal(slashRes.state.runtimeNoiseScore, 42);
+    assert.deepEqual(slashRes.state.runtimeAlerts, ['portscan burst', 'dns anomaly']);
+    assert.match(slashRes.text || '', /^ORACLE: OFF \|/);
+    assert.match(slashRes.text || '', / \| RT: 2ctr noise=42 \(portscan burst; dns anomaly\)$/);
+
+    const core = new BenchCore({
+      aitsHome: tmpDir,
+      storageDir: tmpDir,
+      opsecClient: client,
+      listContainers: async () => []
+    });
+    assert.equal(core.oracleState.oracleEnabled, true);
+    await core.syncOracleStatus();
+
+    const snap = core.buildStateSnapshot().oracle;
+    assert.equal(snap.enabled, false);
+    assert.equal(snap.noiseScore, 42);
+    assert.equal(snap.runtimeContainers, 2);
+    assert.equal(snap.runtimeNoiseScore, 42);
+    assert.deepEqual(snap.runtimeAlerts, ['portscan burst', 'dns anomaly']);
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

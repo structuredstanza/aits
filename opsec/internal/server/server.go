@@ -354,7 +354,7 @@ func (s *Server) currentStatus() StatusResponse {
 		OracleEnabled: true,
 	}
 	if s.KB != nil {
-		st.KBRuleCount = len(s.KB.Search("", 0))
+		st.KBRuleCount = s.KB.RuleCount()
 	}
 	if s.Evaluator != nil {
 		st.OracleEnabled = s.Evaluator.IsOracleEnabled()

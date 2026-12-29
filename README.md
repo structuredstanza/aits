@@ -60,7 +60,7 @@ aih set creds   # Interactive selector -> exports $USER, $PASSWORD, $NT_HASH, $D
 aits-mcp --allow-containers aits-client-acme --max-concurrency 5
 
 # Or run over Streamable HTTP with Bearer authentication
-aits-mcp --transport http --http-addr 127.0.0.1:8787 --auth-token "$AITS_MCP_TOKEN"
+aits-mcp --transport http --listen 127.0.0.1:8787 --auth-token "$AITS_MCP_TOKEN"
 ```
 
 ### 6. Audit & Verify Engagement Telemetry with AITS Trace

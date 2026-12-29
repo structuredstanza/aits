@@ -26,6 +26,14 @@ func NewIndex(rules []Rule) *Index {
 	return idx
 }
 
+// RuleCount returns the number of compiled rules in the index.
+func (idx *Index) RuleCount() int {
+	if idx == nil {
+		return 0
+	}
+	return len(idx.rules)
+}
+
 func (idx *Index) clone() *Index {
 	c := &Index{
 		rules:      make([]compiledRule, len(idx.rules)),

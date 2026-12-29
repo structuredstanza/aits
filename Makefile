@@ -16,11 +16,15 @@ CONTAINER_RUNTIME ?= $(shell command -v podman 2>/dev/null || command -v docker 
 IMAGE_PREFIX      ?= aits
 IMAGE_TAG         ?= latest
 INSTALL_DESKTOP   ?= false
+ifeq ($(notdir $(CONTAINER_RUNTIME)),podman)
+BASE_IMAGE        ?= localhost/$(IMAGE_PREFIX)/base:$(IMAGE_TAG)
+else
 BASE_IMAGE        ?= $(IMAGE_PREFIX)/base:$(IMAGE_TAG)
+endif
 
 .PHONY: help build build-mcp build-sentinel build-trace build-opsec build-oracle test test-tui test-mcp test-sentinel test-opsec test-studio test-e2e vet vet-tui vet-mcp vet-sentinel vet-opsec install uninstall install-codium package-bench clean \
         image-base image-web image-ad image-osint image-full rebuild-images rebuild-all \
-        lint-scripts lint-studio
+        lint-scripts lint-studio up down status
 
 help: ## Show available targets
 	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  \033[36m%-16s\033[0m %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -109,7 +113,8 @@ package-bench: ## Package AITS Bench (studio/) into dist/aits-bench-<version>.vs
 	python3 "$(CURDIR)/scripts/package-bench.py"
 
 clean: ## Remove build artifacts
-	rm -rf "$(BIN_DIR)"
+	rm -rf "$(BIN_DIR)" "$(CURDIR)/dist"
+	find "$(OPSEC_DIR)" -type d -name __pycache__ -exec rm -rf {} +
 
 image-base: ## Build aits/base image (set INSTALL_DESKTOP=true for XFCE+noVNC)
 	$(CONTAINER_RUNTIME) build \
@@ -160,7 +165,8 @@ lint-scripts: ## Validate shell scripts syntax with bash -n (and zsh -n if insta
 		"$(WORKSTATION_DIR)/images/scripts/smoke-test.sh" \
 		"$(SENTINEL_DIR)/hooks/sentinel.bash" \
 		"$(OPSEC_DIR)/scripts/sync-kb-sources.sh" \
-		"$(CURDIR)/scripts/e2e-smoke.sh"; do \
+		"$(CURDIR)/scripts/e2e-smoke.sh" \
+		"$(CURDIR)/scripts/aits-daemons.sh"; do \
 		echo "Checking bash syntax: $$f"; \
 		bash -n "$$f"; \
 	done; \
@@ -181,3 +187,12 @@ lint-studio: ## Validate AITS Bench JavaScript syntax with node --check
 		echo "Checking JS syntax: $$f"; \
 		node --check "$$f"; \
 	done
+
+up: ## Start AITS host daemons (sidecar, oracle, mcp, bench)
+	@bash "$(CURDIR)/scripts/aits-daemons.sh" up
+
+down: ## Stop AITS host daemons
+	@bash "$(CURDIR)/scripts/aits-daemons.sh" down
+
+status: ## Show AITS host daemon status
+	@bash "$(CURDIR)/scripts/aits-daemons.sh" status

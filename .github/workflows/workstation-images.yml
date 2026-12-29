@@ -25,6 +25,9 @@ on:
       - "workstation/images/**"
       - "workstation/cmd/aits-hist/**"
       - "workstation/internal/history/**"
+      - "opsec/**"
+      - "sentinel/**"
+      - "pkg/tui/**"
       - ".github/workflows/workstation-images.yml"
 
 concurrency:

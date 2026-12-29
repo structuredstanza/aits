@@ -150,9 +150,15 @@ COPY workstation/images/base/config.fish /etc/aits/config.fish
 COPY workstation/images/base/fish_history.seed /etc/aits/fish_history.seed
 COPY workstation/images/base/tmux.conf /etc/aits/tmux.conf
 COPY workstation/images/base/fish/completions /etc/fish/completions
+COPY sentinel/hooks/sentinel.zsh /etc/aits/sentinel.zsh
+COPY sentinel/hooks/sentinel.bash /etc/aits/sentinel.bash
+COPY sentinel/profiles/default-triggers.yml /etc/aits/default-triggers.yml
 
 RUN chmod 0755 /usr/local/bin/aits-entrypoint.sh /usr/local/bin/aits-topbar /usr/local/bin/aits-net \
+    && chmod 0644 /etc/aits/sentinel.zsh /etc/aits/sentinel.bash /etc/aits/default-triggers.yml \
     && chmod 0644 /etc/fish/completions/*.fish \
+    && printf 'export PATH="/opt/tools/bin:$PATH"\n' > /etc/profile.d/aits-path.sh \
+    && chmod 0644 /etc/profile.d/aits-path.sh \
     && mkdir -p /root/.config/fish \
     && cp /etc/aits/zshrc /root/.zshrc \
     && cp /etc/aits/config.fish /root/.config/fish/config.fish \

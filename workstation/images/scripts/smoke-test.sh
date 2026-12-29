@@ -71,12 +71,28 @@ run_checks_inside() {
       ;;
   esac
 
+  if bash -lc 'case ":$PATH:" in *:/opt/tools/bin:*) exit 0;; *) exit 1;; esac'; then
+    printf '  [OK]   /opt/tools/bin preserved in login shell PATH\n'
+  else
+    printf '  [FAIL] /opt/tools/bin missing from login shell PATH\n' >&2
+    failures=$((failures + 1))
+  fi
+
   echo "-- Checking core base binaries --"
-  for bin in fish zsh tmux fzf rg jq nvim curl git openvpn wg ip iptables asciinema script python3 uv go aits-hist aih aits-topbar aits-net; do
+  for bin in fish zsh tmux fzf rg jq nvim curl git openvpn wg ip iptables asciinema script python3 uv go aits-hist aih aits-oracle aits-trace aits-topbar aits-net; do
     check_cmd "${bin}"
   done
 
-  echo "-- Checking runtime scripts & aits-hist execution --"
+  echo "-- Checking runtime scripts & AITS binary execution --"
+  for cfg in /etc/aits/sentinel.zsh /etc/aits/sentinel.bash /etc/aits/default-triggers.yml; do
+    if [[ -r "${cfg}" ]]; then
+      printf '  [OK]   %s readable\n' "${cfg}"
+    else
+      printf '  [FAIL] missing or unreadable config: %s\n' "${cfg}" >&2
+      failures=$((failures + 1))
+    fi
+  done
+
   if bash -n /usr/local/bin/aits-entrypoint.sh; then
     printf '  [OK]   entrypoint.sh syntax valid\n'
   else
@@ -104,6 +120,15 @@ run_checks_inside() {
     printf '  [FAIL] aits-hist --help failed\n' >&2
     failures=$((failures + 1))
   fi
+
+  for bin in aits-oracle aits-trace; do
+    if "${bin}" version >/dev/null 2>&1; then
+      printf '  [OK]   %s executes cleanly\n' "${bin}"
+    else
+      printf '  [FAIL] %s version failed\n' "${bin}" >&2
+      failures=$((failures + 1))
+    fi
+  done
 
   check_web() {
     echo "-- Checking web profile tools --"

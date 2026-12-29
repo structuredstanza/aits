@@ -30,7 +30,7 @@ aits-mcp --allow-containers aits-client-acme
 # Streamable HTTP transport with Bearer token authentication
 aits-mcp \
   --transport http \
-  --http-addr 127.0.0.1:8787 \
+  --listen 127.0.0.1:8787 \
   --auth-token "replace-with-strong-secret" \
   --allow-containers aits-client-acme
 ```
@@ -99,7 +99,7 @@ Add to `~/.codeium/windsurf/mcp_config.json`:
 Start the HTTP server bound to localhost (or behind a trusted tunnel) with a bearer token:
 
 ```bash
-aits-mcp --transport http --http-addr 127.0.0.1:8787 --auth-token "$AITS_MCP_TOKEN"
+aits-mcp --transport http --listen 127.0.0.1:8787 --auth-token "$AITS_MCP_TOKEN"
 ```
 
 Clients send JSON-RPC requests to `POST http://127.0.0.1:8787/mcp` with header `Authorization: Bearer <token>`.
@@ -111,16 +111,18 @@ Clients send JSON-RPC requests to `POST http://127.0.0.1:8787/mcp` with header `
 | Flag | Default | Description |
 | --- | --- | --- |
 | `--transport` | `stdio` | Transport mode: `stdio` or `http` (Streamable HTTP). |
-| `--http-addr` | `127.0.0.1:8787` | Listen address when `--transport http` is active. |
+| `--listen` | `127.0.0.1:8787` | Listen address when `--transport http` is active. |
 | `--auth-token` | *(empty)* | Bearer token required for Streamable HTTP requests (`AITS_MCP_AUTH_TOKEN` env fallback). |
 | `--allow-containers` | *(all AITS)* | Comma-separated container allowlist (matches full name or `aits.name` label). |
 | `--max-concurrency` | `5` | Maximum concurrent in-container executions across the server. |
-| `--default-timeout` | `300s` | Default per-command execution timeout. |
-| `--max-timeout` | `600s` | Hard upper bound on per-command timeouts. |
+| `--default-timeout` | `600s` | Default per-command execution timeout. |
+| `--max-timeout` | `3600s` | Hard upper bound on per-command timeouts. |
 | `--workflows-dir` | `./workflows` | Directory containing declarative `.yml`/`.yaml` workflow definitions. |
 | `--audit-log` | *(stderr/file)* | Path to structured JSONL audit log for all tool invocations. |
 | `--redact` | `false` | Enable OpSec regex redaction (API keys, private keys, hashes, tokens) before returning output to LLM clients. |
 | `--denylist` | *(none)* | Additional regex pattern(s) to block on top of the non-disableable safety floor. |
+| `--opsec-socket` | *(auto-detect `~/.aits/opsec.sock`)* | Path to AITS Oracle Unix domain socket for fail-closed RoE gating (`AITS_OPSEC_SOCKET` env fallback). |
+| `--no-opsec` | `false` | Disable automatic detection of `~/.aits/opsec.sock`. |
 
 ---
 

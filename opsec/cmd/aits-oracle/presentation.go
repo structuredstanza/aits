@@ -18,6 +18,7 @@ import (
 	"github.com/aits/opsec/internal/kb"
 	"github.com/aits/opsec/internal/roe"
 	"github.com/aits/opsec/internal/server"
+	"github.com/aits/opsec/internal/telemetry"
 	"github.com/aits/tui"
 )
 
@@ -221,6 +222,59 @@ func formatStatusTTY(st server.StatusResponse, width int, theme tui.Theme) strin
 	lines = append(lines, tui.Rule(width, theme))
 
 	return strings.Join(lines, "\n") + "\n"
+}
+
+func formatTelemetryTTY(containers []telemetry.ContainerMetrics, width int, theme tui.Theme) string {
+	if width <= 0 {
+		width = 80
+	}
+	if len(containers) == 0 {
+		msg := "(no active managed containers)"
+		if theme.Color() {
+			msg = theme.Dim(msg)
+		}
+		return clampLine(msg, width) + "\n"
+	}
+
+	rows := make([][]string, 0, len(containers))
+	for _, c := range containers {
+		alerts := "-"
+		if len(c.Alerts) > 0 {
+			alerts = strings.Join(c.Alerts, "; ")
+		}
+		rows = append(rows, []string{
+			dashIfEmpty(c.Container),
+			fmt.Sprintf("%d", c.PID),
+			fmt.Sprintf("%d", c.UniqueDestIPs60s),
+			fmt.Sprintf("%d", c.UniqueDestPorts60s),
+			fmt.Sprintf("%d", c.ActiveSYNSent),
+			fmt.Sprintf("%d", c.SensitivePortHits60s),
+			fmt.Sprintf("%d", c.TxBytesPerSec),
+			fmt.Sprintf("%d", c.RxBytesPerSec),
+			fmt.Sprintf("%d", c.RuntimeNoiseScore),
+			alerts,
+		})
+	}
+
+	tbl := tui.Table{
+		Columns: []tui.Column{
+			{Header: "CONTAINER", Priority: tui.P0, MinWidth: 9, MaxWidth: 20},
+			{Header: "PID", Priority: tui.P1, MinWidth: 3, MaxWidth: 7, RightAlign: true},
+			{Header: "IPS", Priority: tui.P1, MinWidth: 3, MaxWidth: 6, RightAlign: true},
+			{Header: "PORTS", Priority: tui.P1, MinWidth: 5, MaxWidth: 6, RightAlign: true},
+			{Header: "SYN", Priority: tui.P1, MinWidth: 3, MaxWidth: 6, RightAlign: true},
+			{Header: "SENS", Priority: tui.P2, MinWidth: 4, MaxWidth: 6, RightAlign: true},
+			{Header: "TX/S", Priority: tui.P2, MinWidth: 4, MaxWidth: 10, RightAlign: true},
+			{Header: "RX/S", Priority: tui.P2, MinWidth: 4, MaxWidth: 10, RightAlign: true},
+			{Header: "NOISE", Priority: tui.P0, MinWidth: 5, MaxWidth: 5, RightAlign: true},
+			{Header: "ALERTS", Priority: tui.P0, MinWidth: 6, MaxWidth: 40},
+		},
+		Rows:  rows,
+		Theme: theme,
+		Plain: !theme.Color(),
+	}
+
+	return tbl.Render(width) + "\n"
 }
 
 func formatValidateRoETTY(filePath string, r *roe.RoE, width int, theme tui.Theme) string {

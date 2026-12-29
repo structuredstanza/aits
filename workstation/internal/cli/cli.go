@@ -21,7 +21,7 @@ import (
 )
 
 // Version is overridden at build time via -ldflags.
-var Version = "0.1.0-dev"
+var Version = "0.1.0"
 
 // App encapsulates the AITS Core CLI.
 type App struct {

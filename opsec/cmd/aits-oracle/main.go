@@ -56,6 +56,8 @@ func run(args []string) int {
 		return cmdKB(args[1:])
 	case "status":
 		return cmdStatus(args[1:])
+	case "telemetry":
+		return cmdTelemetry(args[1:])
 	case "session":
 		return cmdSession(args[1:])
 	case "tui":
@@ -89,6 +91,7 @@ Commands:
   init-roe      Generate a starter roe.yml policy file
   kb search     Search the offline OPSEC Knowledge Base (MITRE/Sigma/tools)
   status        Query the running aits-oracle UDS daemon status
+  telemetry     Query live container runtime behavioral telemetry from the daemon
   session       Manage session state (on | off | status | tier2 on|off)
   tui           Launch opt-in inline live audit-log & status view
   version       Print version information
@@ -775,6 +778,32 @@ func cmdStatus(args []string) int {
 		return 0
 	}
 	fmt.Print(formatStatusTTY(*st, termWidth(), tui.DetectTheme(os.Stdout)))
+	return 0
+}
+
+func cmdTelemetry(args []string) int {
+	fs := flag.NewFlagSet("telemetry", flag.ContinueOnError)
+	sock := fs.String("socket", server.DefaultSocketPath(), "Unix domain socket path")
+	asJSON := fs.Bool("json", false, "Output JSON (also automatic when stdout is not a TTY)")
+	if err := fs.Parse(args); err != nil {
+		return 1
+	}
+	client := server.NewClient(*sock, 3*time.Second)
+	containers, err := client.Telemetry(context.Background())
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	if containers == nil {
+		containers = []telemetry.ContainerMetrics{}
+	}
+	if *asJSON || !tui.IsTTY(os.Stdout) {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(containers)
+		return 0
+	}
+	fmt.Print(formatTelemetryTTY(containers, termWidth(), tui.DetectTheme(os.Stdout)))
 	return 0
 }
 

@@ -15,6 +15,24 @@ const { AtlasIndex, DEFAULT_ATLAS_DIR } = require('./atlas');
 const { buildTargetEnvironment, revealCredentialSecret } = require('./targetMap');
 
 /**
+ * Applies daemon `/v1/status` payload fields onto an oracle state object.
+ * @param {any} state
+ * @param {any} st
+ */
+function applyOracleStatus(state, st) {
+  if (!st || typeof st !== 'object') return;
+  if (typeof st.oracle_enabled === 'boolean') state.oracleEnabled = st.oracle_enabled;
+  state.posture = st.posture || state.posture || 'ACTIVE';
+  state.judgeEnabled = Boolean(st.judge_enabled);
+  state.kbRuleCount = typeof st.kb_rule_count === 'number' ? st.kb_rule_count : 0;
+  state.vpnOk = Boolean(st.vpn_ok);
+  state.coverageStatus = st.roe_loaded ? 'ROE LOADED' : 'NO ROE';
+  state.runtimeContainers = typeof st.runtime_containers === 'number' ? st.runtime_containers : 0;
+  state.runtimeNoiseScore = typeof st.runtime_noise_score === 'number' ? st.runtime_noise_score : 0;
+  state.runtimeAlerts = Array.isArray(st.runtime_alerts) ? st.runtime_alerts : [];
+}
+
+/**
  * Handles `/oracle on | off | status | tier2 on|off` slash commands in Room chat.
  * @param {string} input
  * @param {any} opsecClient
@@ -48,17 +66,17 @@ async function handleOracleSlashCommand(input, opsecClient, sessionState = {}) {
     }
     try {
       const st = await opsecClient.status();
-      state.posture = (st && st.posture) || state.posture || 'ACTIVE';
-      state.judgeEnabled = Boolean(st && st.judge_enabled);
-      state.kbRuleCount = typeof (st && st.kb_rule_count) === 'number' ? st.kb_rule_count : 0;
-      state.vpnOk = Boolean(st && st.vpn_ok);
-      state.coverageStatus = st && st.roe_loaded ? 'ROE LOADED' : 'NO ROE';
+      applyOracleStatus(state, st);
       const vpnLabel = st && st.vpn_ok ? 'OK' : (st && st.require_vpn ? 'DOWN' : 'N/A');
+      const rtAlerts = state.runtimeAlerts.length > 0 ? ` (${state.runtimeAlerts.join('; ')})` : '';
+      const rtSuffix = (state.runtimeContainers > 0 || state.runtimeNoiseScore > 0 || state.runtimeAlerts.length > 0)
+        ? ` | RT: ${state.runtimeContainers}ctr noise=${state.runtimeNoiseScore}${rtAlerts}`
+        : '';
       return {
         handled: true,
         status: st,
         state,
-        text: `ORACLE: ${state.oracleEnabled ? 'ON' : 'OFF'} | POSTURE: ${state.posture} | VPN: ${vpnLabel} | KB RULES: ${state.kbRuleCount} | TIER2: ${state.judgeEnabled ? 'ON' : 'OFF'} | SOCKET: ${opsecClient.socketPath}`
+        text: `ORACLE: ${state.oracleEnabled ? 'ON' : 'OFF'} | POSTURE: ${state.posture} | VPN: ${vpnLabel} | KB RULES: ${state.kbRuleCount} | TIER2: ${state.judgeEnabled ? 'ON' : 'OFF'} | SOCKET: ${opsecClient.socketPath}${rtSuffix}`
       };
     } catch (err) {
       const msg = err && err.message ? err.message : String(err);
@@ -207,7 +225,10 @@ class BenchCore {
       noiseScore: 0,
       coverageStatus: this.opsecClient.isConfigured() ? 'READY' : 'STANDALONE',
       kbRuleCount: 0,
-      vpnOk: false
+      vpnOk: false,
+      runtimeContainers: 0,
+      runtimeNoiseScore: 0,
+      runtimeAlerts: []
     };
 
     this.llmRouter = opts.llmRouter || new LLMRouter({
@@ -370,11 +391,8 @@ class BenchCore {
     try {
       const st = await this.opsecClient.status();
       if (st && typeof st === 'object') {
-        this.oracleState.posture = st.posture || this.oracleState.posture;
-        this.oracleState.judgeEnabled = Boolean(st.judge_enabled);
-        this.oracleState.kbRuleCount = typeof st.kb_rule_count === 'number' ? st.kb_rule_count : 0;
-        this.oracleState.vpnOk = Boolean(st.vpn_ok);
-        this.oracleState.coverageStatus = st.roe_loaded ? 'ROE LOADED' : 'NO ROE';
+        applyOracleStatus(this.oracleState, st);
+        this.oracleState.noiseScore = Math.max(this.oracleState.noiseScore || 0, this.oracleState.runtimeNoiseScore);
       }
     } catch (_) {
       this.oracleState.coverageStatus = 'OFFLINE';
@@ -480,6 +498,9 @@ class BenchCore {
         coverageStatus: this.oracleState.coverageStatus,
         kbRuleCount: this.oracleState.kbRuleCount,
         vpnOk: this.oracleState.vpnOk,
+        runtimeContainers: this.oracleState.runtimeContainers,
+        runtimeNoiseScore: this.oracleState.runtimeNoiseScore,
+        runtimeAlerts: this.oracleState.runtimeAlerts,
         socketPath: (this.opsecClient && this.opsecClient.socketPath) || ''
       },
       notice: this.notice

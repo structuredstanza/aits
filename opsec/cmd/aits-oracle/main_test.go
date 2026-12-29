@@ -17,6 +17,7 @@ import (
 	"github.com/aits/opsec/internal/roe"
 	"github.com/aits/opsec/internal/scrub"
 	"github.com/aits/opsec/internal/server"
+	"github.com/aits/opsec/internal/telemetry"
 	"github.com/aits/tui"
 )
 
@@ -838,5 +839,101 @@ func TestCLI_ReadRecentReceiptsTail_StatGatedAndSeek(t *testing.T) {
 	}
 	if got := s.receipts[len(s.receipts)-1]; got.DecisionID != "dec-appended" || got.NoiseScore != 95 {
 		t.Fatalf("appended receipt mismatch: %+v", got)
+	}
+}
+
+func TestCLI_TelemetrySubcommandAndFormatTTY(t *testing.T) {
+	// 1. Empty formatTelemetryTTY
+	emptyOut := formatTelemetryTTY(nil, 80, tui.PlainTheme())
+	if strings.TrimSpace(emptyOut) != "(no active managed containers)" {
+		t.Fatalf("unexpected empty formatTelemetryTTY output: %q", emptyOut)
+	}
+
+	// 2. Populated formatTelemetryTTY at 80 and 120 cols
+	sample := []telemetry.ContainerMetrics{
+		{
+			Container:            "aits-op1",
+			PID:                  4242,
+			UniqueDestIPs60s:     3,
+			UniqueDestPorts60s:   80,
+			ActiveSYNSent:        12,
+			SensitivePortHits60s: 2,
+			TxBytesPerSec:        2048,
+			RxBytesPerSec:        4096,
+			RuntimeNoiseScore:    85,
+			Alerts:               []string{"SYN scan burst"},
+		},
+	}
+	for _, width := range []int{80, 120} {
+		out := formatTelemetryTTY(sample, width, tui.PlainTheme())
+		for _, line := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
+			if vw := tui.VisibleWidth(line); vw > width {
+				t.Fatalf("telemetry width %d: line visible width %d exceeds %d: %q", width, vw, width, line)
+			}
+		}
+		for _, want := range []string{"CONTAINER", "PID", "IPS", "PORTS", "SYN", "SENS", "TX/S", "RX/S", "NOISE", "ALERTS", "aits-op1", "4242", "2048", "4096", "85", "SYN scan burst"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("telemetry width %d: missing %q in:\n%s", width, want, out)
+			}
+		}
+	}
+
+	// 3. Live UDS round-trip via `aits-oracle telemetry --socket <sock> --json`
+	dir := t.TempDir()
+	procRoot := filepath.Join(dir, "proc")
+	netDir := filepath.Join(procRoot, "777", "net")
+	if err := os.MkdirAll(netDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	tcpContent := "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n" +
+		"   0: 0100007F:C350 01010101:01BB 01 00000000:00000000 00:00000000 00000000 1000 0 1\n"
+	if err := os.WriteFile(filepath.Join(netDir, "tcp"), []byte(tcpContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := roe.Parse([]byte(roe.Template("cli-telemetry")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := eval.NewEvaluator(r, nil, nil)
+	col := telemetry.NewCollector(telemetry.Config{
+		ProcRoot: procRoot,
+		RoE:      r,
+		ListContainers: func(context.Context) ([]telemetry.ContainerTarget, error) {
+			return []telemetry.ContainerTarget{{Name: "aits-rt", PID: 777}}, nil
+		},
+	})
+	col.PollOnce(context.Background())
+
+	sock := filepath.Join(dir, "opsec.sock")
+	srv := server.NewServer(sock, Version, ev, nil, nil)
+	srv.Telemetry = col
+	if err := srv.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx) }()
+
+	client := server.NewClient(sock, time.Second)
+	for i := 0; i < 20; i++ {
+		if _, err := client.Status(ctx); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	code, jsonOut := captureStdout(t, func() int {
+		return run([]string{"telemetry", "--socket", sock, "--json"})
+	})
+	if code != 0 {
+		t.Fatalf("telemetry --json exited %d, want 0 (out=%q)", code, jsonOut)
+	}
+	var got []telemetry.ContainerMetrics
+	if err := json.Unmarshal([]byte(jsonOut), &got); err != nil {
+		t.Fatalf("unmarshal telemetry JSON: %v\noutput:\n%s", err, jsonOut)
+	}
+	if len(got) != 1 || got[0].Container != "aits-rt" || got[0].PID != 777 || len(got[0].OutOfScopeIPs) != 1 || got[0].OutOfScopeIPs[0] != "1.1.1.1" {
+		t.Fatalf("unexpected telemetry JSON result: %+v", got)
 	}
 }

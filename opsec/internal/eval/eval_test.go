@@ -783,3 +783,83 @@ func TestEvaluator_RuntimeTelemetryEscalationAndAlertReceipt(t *testing.T) {
 		prevHash = rec.ReceiptHash
 	}
 }
+
+func TestEvaluator_TailSeedAndCrossInstanceFlock(t *testing.T) {
+	auditPath := filepath.Join(t.TempDir(), "large-audit.ndjson")
+
+	// Seed a > 128 KiB audit log with an initial valid hash chain so tail-seeding
+	// must seek across the 64 KiB boundary without loading the entire file.
+	var prevHash string
+	var initLines strings.Builder
+	bigCaller := strings.Repeat("caller-", 20)
+	for i := 0; i < 400; i++ {
+		rec := DecisionReceipt{
+			DecisionID:  "dec-seed-" + string(rune('a'+i%26)),
+			Timestamp:   "2026-12-09T10:00:00Z",
+			RoEHash:     "sha256:seedroe",
+			ContextHash: "sha256:seedctx",
+			Caller:      bigCaller,
+			Verdict:     VerdictAllow,
+			NoiseScore:  5,
+		}
+		rec.ReceiptHash = ComputeReceiptHash(rec, prevHash)
+		prevHash = rec.ReceiptHash
+		b, err := json.Marshal(rec)
+		if err != nil {
+			t.Fatal(err)
+		}
+		initLines.Write(b)
+		initLines.WriteByte('\n')
+	}
+	if initLines.Len() <= 128*1024 {
+		t.Fatalf("seed log size %d must exceed 128 KiB", initLines.Len())
+	}
+	if err := os.WriteFile(auditPath, []byte(initLines.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ev1 := testEvaluator(t, true)
+	ev1.RoE.Posture = roe.PostureLoud
+	ev1.AuditLogPath = auditPath
+
+	ev2 := testEvaluator(t, true)
+	ev2.RoE.Posture = roe.PostureLoud
+	ev2.AuditLogPath = auditPath
+
+	// Interleave concurrent writes from two separate Evaluator instances sharing the same file.
+	const perEval = 15
+	var wg sync.WaitGroup
+	wg.Add(2)
+	for _, ev := range []*Evaluator{ev1, ev2} {
+		ev := ev
+		go func() {
+			defer wg.Done()
+			for j := 0; j < perEval; j++ {
+				ev.Evaluate(Request{Caller: "mcp", Command: "nmap -sS -T2 10.10.20.14"})
+			}
+		}()
+	}
+	wg.Wait()
+
+	raw, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatalf("read audit log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	wantLines := 400 + 2*perEval
+	if len(lines) != wantLines {
+		t.Fatalf("expected %d audit entries, got %d", wantLines, len(lines))
+	}
+
+	chainPrev := ""
+	for i, line := range lines {
+		var rec DecisionReceipt
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("line %d: unmarshal: %v", i, err)
+		}
+		if want := ComputeReceiptHash(rec, chainPrev); rec.ReceiptHash != want {
+			t.Fatalf("line %d: broken hash chain got %s want %s (prev=%s)", i, rec.ReceiptHash, want, chainPrev)
+		}
+		chainPrev = rec.ReceiptHash
+	}
+}

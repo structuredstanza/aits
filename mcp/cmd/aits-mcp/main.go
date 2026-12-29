@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -60,6 +61,7 @@ func main() {
 		redact            = flag.Bool("redact", false, "Enable regex secret/PII redaction on tool outputs")
 		auditLogPath      = flag.String("audit-log", "", "Path to structured JSONL audit log file")
 		opsecSocket       = flag.String("opsec-socket", os.Getenv("AITS_OPSEC_SOCKET"), "Path to AITS Oracle Unix domain socket (or env AITS_OPSEC_SOCKET)")
+		noOpsec           = flag.Bool("no-opsec", false, "Disable automatic detection of ~/.aits/opsec.sock")
 		showVersion       = flag.Bool("version", false, "Print version and exit")
 	)
 	flag.Var(&defaultTimeout, "default-timeout", "Default execution timeout (e.g. 600s or 600)")
@@ -99,13 +101,21 @@ func main() {
 		logger.Fatalf("audit log error: %v", err)
 	}
 
+	homeDir, _ := os.UserHomeDir()
+	sock, autoDetected := resolveOpsecSocket(*opsecSocket, *noOpsec, homeDir)
 	var opsecClient *guard.OpsecClient
-	if sock := strings.TrimSpace(*opsecSocket); sock != "" {
+	if sock != "" {
 		opsecClient, err = guard.NewOpsecClient(sock, 5*time.Second)
 		if err != nil {
 			logger.Fatalf("opsec socket config error: %v", err)
 		}
-		logger.Printf("OPSEC oracle fail-closed gating enabled (socket=%s)", opsecClient.SocketPath())
+		if autoDetected {
+			logger.Printf("OPSEC oracle fail-closed gating enabled (auto-detected socket=%s)", opsecClient.SocketPath())
+		} else {
+			logger.Printf("OPSEC oracle fail-closed gating enabled (socket=%s)", opsecClient.SocketPath())
+		}
+	} else {
+		logger.Printf("warning: OPSEC oracle not active (running without pre-flight RoE gating; pass --opsec-socket or start aits-oracle serve)")
 	}
 
 	wfs := loadWorkflows(*workflowsDir, logger)
@@ -192,4 +202,25 @@ func loadWorkflows(explicitDir string, logger *log.Logger) []workflow.Workflow {
 		}
 	}
 	return nil
+}
+
+// resolveOpsecSocket selects the OPSEC oracle UDS path from explicit flags,
+// opt-out, or a live ~/.aits/opsec.sock listener.
+func resolveOpsecSocket(explicit string, noOpsec bool, homeDir string) (sock string, autoDetected bool) {
+	if noOpsec {
+		return "", false
+	}
+	if s := strings.TrimSpace(explicit); s != "" {
+		return s, false
+	}
+	if strings.TrimSpace(homeDir) == "" {
+		return "", false
+	}
+	cand := filepath.Join(homeDir, ".aits", "opsec.sock")
+	conn, err := net.DialTimeout("unix", cand, 200*time.Millisecond)
+	if err != nil {
+		return "", false
+	}
+	_ = conn.Close()
+	return cand, true
 }

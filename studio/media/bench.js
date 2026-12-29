@@ -252,7 +252,11 @@
     const tier2On = Boolean(o.judgeEnabled);
 
     if (els.oraclePosture) {
-      els.oraclePosture.textContent = `ORACLE: ${String(posture).toUpperCase()}`;
+      const hasRtAlerts = o.configured && o.enabled !== false && Array.isArray(o.runtimeAlerts) && o.runtimeAlerts.length > 0;
+      els.oraclePosture.textContent = `ORACLE: ${String(posture).toUpperCase()}${hasRtAlerts ? ` · RT:${o.runtimeAlerts.length}!` : ''}`;
+      els.oraclePosture.title = hasRtAlerts
+        ? o.runtimeAlerts.join('\n')
+        : (o.runtimeContainers > 0 ? `Runtime containers: ${o.runtimeContainers} (noise=${o.runtimeNoiseScore || 0})` : '');
       els.oraclePosture.className = 'status-pill ' + (o.configured && o.enabled !== false ? 'oracle-badge-on' : 'oracle-badge-off');
     }
     if (els.oracleNoiseLabel) {
