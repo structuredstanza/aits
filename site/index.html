@@ -18,8 +18,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@300;400;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="assets/style.css?v=20261228b">
-  <script src="assets/app.js?v=20261228b" defer></script>
+  <link rel="stylesheet" href="assets/style.css?v=20261228c">
+  <script src="assets/app.js?v=20261228c" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -174,8 +174,8 @@
           <h2>Built for live operator speed</h2>
           <p>
             High-signal <code>fish</code>/<code>tmux</code> <code>aits-topbar</code> HUD with live VPN IP,
-            Oracle meter, and <code>[REC]</code> badges, pipe-safe <code>pkg/tui</code> inline watch views,
-            <code>aih set</code> exports (<code>$IP</code>, <code>$USER</code>, <code>$DC_IP</code>), and YAML profiles.
+            Oracle meter, <code>RT:&lt;n&gt;!</code> runtime alerts, <code>ASK:&lt;n&gt;</code> pending approvals, and <code>[REC]</code> badges,
+            pipe-safe <code>pkg/tui</code> inline watch views, <code>aih set</code> exports (<code>$IP</code>, <code>$USER</code>, <code>$DC_IP</code>), and YAML profiles.
           </p>
         </article>
       </div>
@@ -260,7 +260,7 @@
           </button>
           <button type="button" class="product-tab" role="tab" aria-selected="false" data-product-tab="mcp">
             <span class="product-tab-name">AITS MCP</span>
-            <span class="product-tab-desc">Sandboxed MCP server, <code>--opsec-socket</code> &amp; parsers</span>
+            <span class="product-tab-desc">Sandboxed MCP, auto <code>opsec.sock</code> &amp; CaMeL taint</span>
           </button>
           <button type="button" class="product-tab" role="tab" aria-selected="false" data-product-tab="trace">
             <span class="product-tab-name">AITS Trace</span>
@@ -272,7 +272,7 @@
           </button>
           <button type="button" class="product-tab" role="tab" aria-selected="false" data-product-tab="oracle">
             <span class="product-tab-name">AITS Oracle</span>
-            <span class="product-tab-desc">5,045-rule CLI KB, RE2 scrub &amp; ONNX Tier-2 UDS</span>
+            <span class="product-tab-desc">4,945-rule CLI KB, RE2 scrub &amp; ModernBERT ONNX</span>
           </button>
         </div>
 
@@ -289,7 +289,7 @@
               <div class="spec-matrix">
                 <div class="spec-row">
                   <code class="spec-key">aits/base</code>
-                  <span class="spec-val">Core operator shell (<code>fish</code> + <code>tmux</code> persistent <code>aits-topbar</code> HUD, <code>zsh</code>, baked <code>aits-hist</code>/<code>aits-oracle</code>/<code>aits-trace</code>, VPN, optional XFCE/noVNC)</span>
+                  <span class="spec-val">Core operator shell (<code>fish</code> + <code>tmux</code> persistent <code>aits-topbar</code> HUD with <code>RT:&lt;n&gt;!</code> &amp; <code>ASK:&lt;n&gt;</code> badges, <code>zsh</code>, baked <code>aits-hist</code>/<code>aits-oracle</code>/<code>aits-trace</code>, VPN, optional XFCE/noVNC)</span>
                 </div>
                 <div class="spec-row">
                   <code class="spec-key">aits/web</code>
@@ -322,10 +322,10 @@
 
               <div class="cli-panel is-active" data-cli-panel="lifecycle">
                 <ul class="cmd-list">
+                  <li><code>make up</code> / <code>make status</code> / <code>make down</code><span>Unified daemon stack (Oracle, MCP &amp; Bench Web)</span></li>
                   <li><code>aits up [name] [alias]</code> / <code>aits down [name] [--wipe]</code><span>Idempotent create/attach or clean stop + remove</span></li>
                   <li><code>aits start &lt;alias&gt; --rm</code> / <code>--vpn lab.ovpn --log</code><span>Disposable box or persistent VPN + recording</span></li>
-                  <li><code>aits exec &lt;name&gt;</code><span>Attach interactive Fish/tmux HUD shell</span></li>
-                  <li><code>aits ui</code> / <code>aits ls</code><span>Interactive watch (<code>Enter</code> attach, <code>n</code>/<code>d</code>/<code>/</code> controls)</span></li>
+                  <li><code>aits exec &lt;name&gt;</code> / <code>aits ui</code> / <code>aits ls</code><span>Attach Fish/tmux HUD or interactive watch (<code>Enter</code>/<code>n</code>/<code>d</code>)</span></li>
                   <li><code>aits info &lt;name&gt;</code> / <code>aits rm &lt;name&gt; --wipe-workspace</code><span>Inspect VPN/noVNC state or remove workspace</span></li>
                 </ul>
               </div>
@@ -366,7 +366,11 @@
               <div class="spec-matrix">
                 <div class="spec-row">
                   <code class="spec-key">Isolation</code>
-                  <span class="spec-val">Container allowlist (<code>--allow-containers</code>), hard escape denylist (<code>nsenter</code>, <code>docker.sock</code>, <code>--privileged</code>), fail-closed <code>--opsec-socket</code> UDS wiring, indirect prompt-injection quarantine, and transparent <code>scrub</code> &#8596; <code>rehydrate</code></span>
+                  <span class="spec-val">Container allowlist (<code>--allow-containers</code>), hard escape denylist (<code>nsenter</code>, <code>docker.sock</code>, <code>--privileged</code>), live <code>~/.aits/opsec.sock</code> auto-detection (<code>--no-opsec</code> opt-out), fail-closed <code>--opsec-socket</code> UDS wiring, and transparent <code>scrub</code> &#8596; <code>rehydrate</code></span>
+                </div>
+                <div class="spec-row">
+                  <code class="spec-key">CaMeL Taint</code>
+                  <span class="spec-val">Indirect prompt-injection quarantine with Haul 3 taint stamping (<code>taint_id</code>, <code>screen_status</code>, <code>get_taint_status</code>), per-agent <code>agent_id</code> tracking, and single-use <code>approval_id</code> gating</span>
                 </div>
                 <div class="spec-row">
                   <code class="spec-key">Execution</code>
@@ -417,14 +421,14 @@
             <div class="stage-col">
               <h3 class="stage-title">Command Auditing, Triggers &amp; SIEM Streaming</h3>
               <p class="stage-sub">
-                Sub-10ms <code>zsh</code> / <code>bash</code> hook instrumentation writing flock-safe NDJSON
-                events with zero TUI disruption (<code>vim</code>, <code>tmux</code>, <code>fzf</code>, <code>msfconsole</code>).
+                Sub-10ms <code>fish</code> (default shell, <code>aits-trace-toggle</code>), <code>zsh</code>, and <code>bash</code>
+                hook instrumentation writing flock-safe NDJSON events with zero TUI disruption (<code>vim</code>, <code>tmux</code>, <code>fzf</code>, <code>msfconsole</code>).
               </p>
 
               <div class="spec-matrix">
                 <div class="spec-row">
                   <code class="spec-key">NDJSON Log</code>
-                  <span class="spec-val">Captures <code>event_id</code> (UUIDv4), <code>raw_command</code>, <code>resolved_command</code>, redacted <code>referenced_env_vars</code>, <code>exit_code</code>, <code>artifact_id</code>, and SHA-256 <code>event_hash</code> chain</span>
+                  <span class="spec-val">Captures <code>event_id</code> (UUIDv4), <code>agent_id</code> (<code>--agent-id</code> / <code>aits-trace query --agent-id</code>), <code>raw_command</code>, <code>resolved_command</code>, redacted <code>referenced_env_vars</code>, <code>exit_code</code>, <code>artifact_id</code>, and SHA-256 <code>event_hash</code> chain</span>
                 </div>
                 <div class="spec-row">
                   <code class="spec-key">Triggers</code>
@@ -453,7 +457,8 @@
               <pre class="code-box"><code id="trace-ndjson-snippet">{
   "event_id": "9f8c3d2a-4e7b-41a0-9b62-3c1f0e8a4d11",
   "container_name": "client-acme",
-  "shell_type": "zsh",
+  "shell_type": "fish",
+  "agent_id": "room-ad-recon-1",
   "raw_command": "impacket-getTGT $DOMAIN/$USER:$PASSWORD",
   "referenced_env_vars": {
     "DOMAIN": "acme.local",
@@ -481,7 +486,11 @@
               <div class="spec-matrix">
                 <div class="spec-row">
                   <code class="spec-key">Rooms</code>
-                  <span class="spec-val">Parallel split-pane <strong>Rooms &amp; Sessions</strong> with live model probing, modes (<code>Plan</code> / <code>Ask</code> / <code>Auto</code> / <code>Bypass</code>), and <code>Operator</code> / <code>Mentor</code> / <code>Stealth</code> personas</span>
+                  <span class="spec-val">Parallel split-pane <strong>Rooms &amp; Sessions</strong> with live model probing, modes (<code>Plan</code> / <code>Ask</code> / <code>Auto</code> / <code>Bypass</code>), <code>Operator</code> / <code>Mentor</code> / <code>Stealth</code> personas, and per-session CaMeL taint tracking</span>
+                </div>
+                <div class="spec-row">
+                  <code class="spec-key">Telemetry</code>
+                  <span class="spec-val">Haul 2 live runtime telemetry alerts (<code>RT:&lt;n&gt;!</code>) and Haul 3 multi-agent approval queue banner (<code>ASK:&lt;n&gt;</code>) for single-use tainted execution review</span>
                 </div>
                 <div class="spec-row">
                   <code class="spec-key">LLM OpSec</code>
@@ -541,11 +550,19 @@
                 </div>
                 <div class="spec-row">
                   <code class="spec-key">Offline KB</code>
-                  <span class="spec-val">5,045 quality-filtered CLI detection rules (SigmaHQ, Atomic Red Team, Elastic, LOLBAS, GTFOBins, WADComs, HijackLibs) + 100% Kali host-interacting tool taxonomy (540 entries) + 706 MITRE ATT&amp;CK techniques (0% benign FPR, 2.4 ms UDS), OS telemetry, and SARIF v2.1.0 linter</span>
+                  <span class="spec-val">4,945 quality-filtered CLI detection rules (SigmaHQ, Atomic Red Team, Elastic, LOLBAS, GTFOBins, WADComs, HijackLibs) + 100% Kali host-interacting tool taxonomy (540 entries) + 706 MITRE ATT&amp;CK techniques (0% benign FPR, 2.4 ms UDS), OS telemetry, and SARIF v2.1.0 linter</span>
                 </div>
                 <div class="spec-row">
                   <code class="spec-key">LLM Scrub</code>
-                  <span class="spec-val">222 Gitleaks + 126 Presidio RE2 secret/PII scrubber (0.66 ms) with reversible pseudonymization + opt-in pure ONNX INT8 <code>0600</code> UDS Tier-2 judge (ModernBERT-base + DeBERTa-v3 Conformal Risk Control, zero TCP listeners)</span>
+                  <span class="spec-val">222 Gitleaks + 126 Presidio RE2 secret/PII scrubber (0.66 ms) with reversible pseudonymization + opt-in pure ONNX INT8 <code>0600</code> UDS Tier-2 judge: single shared 3-head fine-tuned <code>ModernBERT-base</code> INT8 ONNX (<code>143 MiB</code>, sliding-window head+tail chunking, Conformal Risk Control, zero TCP listeners)</span>
+                </div>
+                <div class="spec-row">
+                  <code class="spec-key">Telemetry</code>
+                  <span class="spec-val">Haul 2 rootless container runtime telemetry via <code>/proc/&lt;pid&gt;/net/*</code> polling, <code>aits-oracle telemetry</code>, and live <code>RT:&lt;n&gt;!</code> alerts</span>
+                </div>
+                <div class="spec-row">
+                  <code class="spec-key">CaMeL Policy</code>
+                  <span class="spec-val">Haul 3 CaMeL taint policy &amp; single-use approvals via <code>aits-oracle approvals [ls|approve|deny]</code>, <code>a</code>/<code>x</code> TUI hotkeys, and <code>ASK:&lt;n&gt;</code> HUD badge</span>
                 </div>
               </div>
             </div>
