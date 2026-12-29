@@ -71,6 +71,23 @@ Evaluated hardened `bin/aits-oracle` + recompiled `compiled-kb.json` (`5,059` ru
 **Goal:** Frictionless installation and reproducible verification for external security engineers and researchers.
 - **Breakdown:**
   1. Tagged GitHub Releases with cross-compiled static binaries (`linux/amd64`, `linux/arm64`, `darwin/arm64`) + `SHA256SUMS` + signed provenance.
-  2. One-line `install.sh` (plus Homebrew tap / AUR `PKGBUILD` recipes) and published `aits-bench.vsix` release asset.
+  2. One-line `install.sh` *(DONE — live at `exploit.computer/install.sh`)*, plus Homebrew tap / AUR `PKGBUILD` recipes and published `aits-bench.vsix` release asset.
   3. Periodic Kali Rolling taxonomy drift check in CI (`opsec/scripts/audit_kali_taxonomy.py`).
   4. Finalize & publish the OPSEC Oracle engineering deep-dive blogpost and reproducible benchmark artifacts.
+
+### Haul 6 — Oracle-Governed C2 Integration (`AdaptixC2` Primary + Pluggable `C2Adapter`)
+**Goal:** Bring C2-plane operations under the same fail-closed RoE enforcement, endpoint EDR/telemetry scoring, CaMeL taint separation, tamper-evident Trace auditing, and Bench visualization as AITS Core containers—without introducing third-party Go/Node dependencies into core binaries.
+- **Why AdaptixC2 first:** Lightweight single-container Go teamserver (~150 MB RAM) exposing a JWT-authenticated HTTPS REST API + Webhooks + server-side plugin hooks and an existing MCP surface (`ADAPTIX_ENDPOINT` / `ADAPTIX_CA`), consumable natively via Go stdlib `net/http`. Designed behind a thin `C2Adapter` interface so **Mythic** (GraphQL + native `opsec_pre_check`) and **Sliver** (optional gRPC-to-UDS sidecar) plug in cleanly later.
+- **Breakdown:**
+  1. **Oracle C2-Plane Scoring & Session Heat (`opsec/`):**
+     - Extend `POST /v1/evaluate` with an optional structured `c2` context block (`framework`, `session_id`, `target_ip`, `target_host`, `target_os`, `integrity`, `task`, `params_summary`, `mitre_ids`, `spawns_process`, `sleep_sec`).
+     - Validate `c2.target_ip` / `c2.target_host` against `roe.yml` at Stage 2 so out-of-scope callbacks fail closed immediately even when no IP appears in task arguments.
+     - Add `opsec/internal/kb/c2_taxonomy.go` mapping normalized C2 primitives (`native_api_recon`, `child_shell_spawn`, `file_write`, `in_memory_exec`, `cred_access`, `process_inject`, `persistence`, `socks_pivot`) to noise scores, expected target EDR/Sysmon/EventLog telemetry, and safer native-API alternatives, plus a rolling **per-callback heat tracker** (`GET /v1/c2/heat` & `/v1/status`).
+     - Bind `ComputeApprovalBindingHash` to `(framework, session_id, task, params_hash, roe_hash)` so single-use CaMeL `ASK` approvals cannot replay across callbacks.
+  2. **Isolated Containerized Teamserver & Zero-Dep `C2Adapter` (`workstation/`, `mcp/`):**
+     - Dedicated `aits.role=c2` container profile bound strictly to the engagement VPN/network namespace, with `ADAPTIX_CA` and operator credentials loaded from `0600` host secret files (never inline in profiles or images).
+     - Thin `C2Adapter` in `aits-mcp` (`c2_list_sessions`, `c2_list_listeners`, `c2_submit_task`, `c2_get_task_output`, `c2_halt_all`) proxying/wrapping AdaptixC2's REST + MCP workflows so every task is pre-flight gated by `aits-oracle` and every task output is `/v1/screen`-checked and stamped with `taint_id`.
+  3. **End-to-End Trace, Bench, Reporting & Emergency Stop Wiring (`sentinel/`, `studio/`, `workstation/`):**
+     - Stream C2 task dispatches & callbacks into hash-chained `aits-trace` NDJSON and `aits report` SOC deconfliction CSVs.
+     - Auto-sync discovered C2 targets, credentials, SOCKS pivots, and live Oracle **callback heat** into `aits-hist` and **AITS Bench** (Target Map node heat coloring + Kill-Chain edges + pre-flight EDR warning preview).
+     - Wire **`aits halt`** (CLI + Bench emergency button) to invoke `c2_halt_all` (pausing listeners/cancelling queued tasks) alongside Oracle `POST /v1/halt`, MCP `kill_all_jobs`, and container pause.
