@@ -118,10 +118,10 @@ To pull MITRE ATT&CK Enterprise STIX JSON and SigmaHQ YAML rules for offline bun
 ./opsec/scripts/sync-kb-sources.sh --dest ./opsec/kb/sources
 ```
 
-Load any directory of `.yml`/`.yaml`/`.json` rules or compiled bundles via `--kb-dir`:
+Load any directory of `.yml`/`.yaml`/`.json` rules or compiled bundles via `--kb-dir`. Custom image tool manifests (`/etc/aits/tool-manifest.json` inside containers and `~/.aits/tool-manifests/*.json` on the host, or `--tool-manifest <path>` / `AITS_TOOL_MANIFEST`) are merged automatically as command-position rules without overwriting existing KB/taxonomy entries:
 
 ```bash
-aits-oracle serve --roe ./roe.yml --kb-dir ./opsec/kb
+aits-oracle serve --roe ./roe.yml --kb-dir ./opsec/kb --tool-manifest ~/.aits/tool-manifests/custom-web.json
 ```
 
 ## Testing & Verification

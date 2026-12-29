@@ -24,6 +24,8 @@ type stubRuntime struct {
 	removed     []string
 	pulled      []string
 	built       []runtime.BuildSpec
+	commits     []runtime.CommitSpec
+	commitID    string
 	removedImgs []string
 	listResult  []runtime.ContainerInfo
 	inspectInfo *runtime.ContainerInfo
@@ -75,6 +77,13 @@ func (s *stubRuntime) Pull(_ context.Context, image string) error {
 func (s *stubRuntime) Build(_ context.Context, spec runtime.BuildSpec) error {
 	s.built = append(s.built, spec)
 	return nil
+}
+func (s *stubRuntime) Commit(_ context.Context, spec runtime.CommitSpec) (string, error) {
+	s.commits = append(s.commits, spec)
+	if s.commitID != "" {
+		return s.commitID, nil
+	}
+	return "sha256:abcdef1234567890", nil
 }
 func (s *stubRuntime) RemoveImage(_ context.Context, image string, _ bool) error {
 	s.removedImgs = append(s.removedImgs, image)
@@ -745,5 +754,151 @@ func TestCLI_UIUpgradesFilterCreateRemoveAndEnter(t *testing.T) {
 	pgLines := buildUILinesWithStatus(pgList, UIStatus{}, 0, &offset, false, "", 110, 10, tui.PlainTheme())
 	if !strings.Contains(strings.Join(pgLines, "\n"), "[1-2/3]") {
 		t.Errorf("expected [1-2/3] pagination indicator, got:\n%s", strings.Join(pgLines, "\n"))
+	}
+}
+
+func TestCLI_ImageRecipesAndBuild(t *testing.T) {
+	rt := &stubRuntime{
+		images: []runtime.ImageInfo{
+			{ID: "imgbase", Repository: "localhost/aits/web", Tag: "latest"},
+		},
+	}
+	app, out, errBuf, tmp := newTestApp(t, rt)
+
+	// 1. image create with comma-separated and repeatable flags
+	if code := app.Run(context.Background(), []string{
+		"image", "create", "my-web",
+		"--from", "web",
+		"--apt", "gobuster,nikto",
+		"--apt", "jq",
+		"--go", "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest",
+		"--uv", "impacket==0.12.0",
+		"--description", "Web custom stack",
+		"--noise", "60",
+	}); code != 0 {
+		t.Fatalf("image create exit=%d stderr=%s", code, errBuf.String())
+	}
+	recipeFile := filepath.Join(tmp, "images", "my-web.yml")
+	if _, err := os.Stat(recipeFile); err != nil {
+		t.Fatalf("expected recipe file %s: %v", recipeFile, err)
+	}
+	if !strings.Contains(out.String(), "Saved recipe my-web") {
+		t.Errorf("unexpected image create output: %s", out.String())
+	}
+
+	// 2. image recipes lists saved recipe
+	out.Reset()
+	if code := app.Run(context.Background(), []string{"image", "recipes"}); code != 0 {
+		t.Fatalf("image recipes exit=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "my-web") || !strings.Contains(out.String(), "web") {
+		t.Errorf("unexpected image recipes output:\n%s", out.String())
+	}
+
+	// 3. image build --recipe my-web --dry-run (prefers localhost/aits/web:latest, no Build call)
+	out.Reset()
+	if code := app.Run(context.Background(), []string{"image", "build", "--recipe", "my-web", "--dry-run"}); code != 0 {
+		t.Fatalf("image build --dry-run exit=%d stderr=%s", code, errBuf.String())
+	}
+	if len(rt.built) != 0 {
+		t.Fatalf("expected no Build call on --dry-run, got %+v", rt.built)
+	}
+	if !strings.Contains(out.String(), "FROM localhost/aits/web:latest") || !strings.Contains(out.String(), "gobuster nikto jq") {
+		t.Errorf("unexpected dry-run Containerfile:\n%s", out.String())
+	}
+
+	// 4. image build --recipe my-web (runs Build and writes host tool-manifest JSON)
+	out.Reset()
+	if code := app.Run(context.Background(), []string{"image", "build", "--recipe", "my-web", "--no-cache"}); code != 0 {
+		t.Fatalf("image build --recipe exit=%d stderr=%s", code, errBuf.String())
+	}
+	if len(rt.built) != 1 || rt.built[0].Tag != "aits/my-web:latest" || !rt.built[0].NoCache {
+		t.Fatalf("unexpected Build call: %+v", rt.built)
+	}
+	manifestPath := filepath.Join(tmp, "tool-manifests", "my-web.json")
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		t.Fatalf("expected host manifest %s: %v", manifestPath, err)
+	}
+	if !strings.Contains(string(data), `"nuclei"`) || !strings.Contains(string(data), `"impacket"`) || !strings.Contains(string(data), `"gobuster"`) {
+		t.Errorf("host manifest missing expected tools:\n%s", string(data))
+	}
+}
+
+func TestCLI_CommitCleanAndGuards(t *testing.T) {
+	// 1. Running managed container with default --clean=true
+	rt := &stubRuntime{
+		inspectInfo: &runtime.ContainerInfo{
+			ID:    "cid1",
+			Name:  "aits-acme",
+			Image: "aits/ad:latest",
+			State: "running",
+			Labels: map[string]string{
+				container.LabelManaged: "true",
+				container.LabelName:    "acme",
+			},
+		},
+	}
+	app, out, errBuf, _ := newTestApp(t, rt)
+	if code := app.Run(context.Background(), []string{"commit", "acme", "aits/acme-snap:v1", "--message", "after setup"}); code != 0 {
+		t.Fatalf("commit exit=%d stderr=%s", code, errBuf.String())
+	}
+	if len(rt.execSpecs) != 1 || rt.execSpecs[0].Container != "aits-acme" {
+		t.Fatalf("expected 1 cleanup exec on aits-acme, got %+v", rt.execSpecs)
+	}
+	cleanCmd := strings.Join(rt.execSpecs[0].Command, " ")
+	if strings.Contains(cleanCmd, "/workspace") || !strings.Contains(cleanCmd, "/var/log/aits/sentinel/*") {
+		t.Errorf("unexpected cleanup command: %q", cleanCmd)
+	}
+	if len(rt.commits) != 1 || rt.commits[0].Container != "aits-acme" || rt.commits[0].Image != "aits/acme-snap:v1" || rt.commits[0].Message != "after setup" {
+		t.Fatalf("unexpected commit spec: %+v", rt.commits)
+	}
+	if !strings.Contains(out.String(), "Committed acme -> aits/acme-snap:v1 (abcdef123456)") {
+		t.Errorf("unexpected commit stdout: %q", out.String())
+	}
+
+	// 2. Stopped managed container with --clean=true must fail cleanly without lying
+	rt2 := &stubRuntime{
+		inspectInfo: &runtime.ContainerInfo{
+			ID:    "cid2",
+			Name:  "aits-acme",
+			State: "exited",
+			Labels: map[string]string{
+				container.LabelManaged: "true",
+				container.LabelName:    "acme",
+			},
+		},
+	}
+	app2, _, errBuf2, _ := newTestApp(t, rt2)
+	if code := app2.Run(context.Background(), []string{"commit", "acme", "aits/acme-snap:v1"}); code == 0 {
+		t.Fatalf("expected error committing stopped container with --clean=true")
+	}
+	if !strings.Contains(errBuf2.String(), "--clean=false") || len(rt2.commits) != 0 {
+		t.Errorf("expected --clean=false guidance and no commit, stderr=%q commits=%+v", errBuf2.String(), rt2.commits)
+	}
+
+	// 3. Stopped managed container with --clean=false succeeds without exec
+	if code := app2.Run(context.Background(), []string{"commit", "acme", "aits/acme-snap:v1", "--clean=false"}); code != 0 {
+		t.Fatalf("commit --clean=false exit=%d stderr=%s", code, errBuf2.String())
+	}
+	if len(rt2.execSpecs) != 0 || len(rt2.commits) != 1 {
+		t.Errorf("expected 0 execs and 1 commit with --clean=false, execs=%d commits=%d", len(rt2.execSpecs), len(rt2.commits))
+	}
+
+	// 4. Non-AITS container (missing aits.managed=true) is refused
+	rt3 := &stubRuntime{
+		inspectInfo: &runtime.ContainerInfo{
+			ID:     "cid3",
+			Name:   "random-box",
+			State:  "running",
+			Labels: map[string]string{},
+		},
+	}
+	app3, _, errBuf3, _ := newTestApp(t, rt3)
+	if code := app3.Run(context.Background(), []string{"commit", "random-box", "aits/nope:latest"}); code == 0 {
+		t.Fatalf("expected refusal for non-AITS container")
+	}
+	if !strings.Contains(errBuf3.String(), "refusing to commit non-AITS container") {
+		t.Errorf("expected refusal message, got: %s", errBuf3.String())
 	}
 }

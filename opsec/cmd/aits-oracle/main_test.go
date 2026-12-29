@@ -1089,3 +1089,103 @@ type alwaysUpVPNCLI struct{}
 func (alwaysUpVPNCLI) CheckVPN(_ []string) (string, bool, error) {
 	return "tun0", true, nil
 }
+
+func TestCLI_EvaluateAndKBWithToolManifest(t *testing.T) {
+	dir := t.TempDir()
+	roePath := filepath.Join(dir, "roe.yml")
+	if err := os.WriteFile(roePath, []byte("engagement_name: cli-manifest\nposture: stealth\nin_scope: [10.10.20.0/24]\nrequire_vpn: false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	manifestPath := filepath.Join(dir, "tool-manifest.json")
+	manifestJSON := `{
+  "schema_version": 1,
+  "image": "aits/custom-web:latest",
+  "base": "aits/base:latest",
+  "generated_at": "2026-12-28T22:00:00Z",
+  "tools": [
+    {
+      "name": "customprobe-h4",
+      "source": "go",
+      "package": "example.com/customprobe-h4@latest",
+      "binary_path": "/opt/tools/bin/customprobe-h4",
+      "category": "custom",
+      "noise_score": 55
+    }
+  ]
+}`
+	if err := os.WriteFile(manifestPath, []byte(manifestJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Explicit --tool-manifest flag on evaluate recognizes customprobe-h4 (noise 55 > stealth 40 -> ASK exit 2).
+	code, out := captureStdout(t, func() int {
+		return run([]string{"evaluate", "--json", "--roe", roePath, "--tool-manifest", manifestPath, "--command", "customprobe-h4 -t 10.10.20.5"})
+	})
+	if code != 2 {
+		t.Fatalf("evaluate --tool-manifest exited %d, want 2 (ASK); out=%s", code, out)
+	}
+	var resp eval.Response
+	if err := json.Unmarshal([]byte(out), &resp); err != nil {
+		t.Fatalf("unmarshal evaluate JSON: %v\nout=%s", err, out)
+	}
+	if resp.NoiseScore != 55 || resp.CoverageStatus != "matched" {
+		t.Fatalf("unexpected evaluate response for custom manifest tool: %+v", resp)
+	}
+	if len(resp.MatchedDetections) == 0 || !strings.Contains(resp.MatchedDetections[0], "customprobe-h4") {
+		t.Fatalf("expected customprobe-h4 detection in MatchedDetections, got %+v", resp.MatchedDetections)
+	}
+
+	// Explicit invalid/missing --tool-manifest must fail closed (exit 1).
+	if failCode := run([]string{"evaluate", "--roe", roePath, "--tool-manifest", filepath.Join(dir, "missing.json"), "--command", "echo hi"}); failCode != 1 {
+		t.Fatalf("evaluate with missing --tool-manifest exited %d, want 1", failCode)
+	}
+
+	// AITS_TOOL_MANIFEST env var works when --tool-manifest flag is omitted.
+	t.Setenv("AITS_TOOL_MANIFEST", manifestPath)
+	code, envOut := captureStdout(t, func() int {
+		return run([]string{"evaluate", "--json", "--roe", roePath, "--command", "customprobe-h4 -t 10.10.20.5"})
+	})
+	if code != 2 {
+		t.Fatalf("evaluate with AITS_TOOL_MANIFEST exited %d, want 2; out=%s", code, envOut)
+	}
+	var envResp eval.Response
+	if err := json.Unmarshal([]byte(envOut), &envResp); err != nil || envResp.NoiseScore != 55 || envResp.CoverageStatus != "matched" {
+		t.Fatalf("unexpected AITS_TOOL_MANIFEST evaluate response: err=%v resp=%+v", err, envResp)
+	}
+	t.Setenv("AITS_TOOL_MANIFEST", "")
+
+	// Host $AITS_HOME/tool-manifests auto-merge + `kb search --tool-manifest` work.
+	aitsHome := filepath.Join(dir, "aits-home")
+	hostDir := filepath.Join(aitsHome, "tool-manifests")
+	if err := os.MkdirAll(hostDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hostManifest := `{"schema_version":1,"image":"aits/host:v1","tools":[{"name":"hostprobe-h4","source":"cargo","noise_score":68}]}`
+	if err := os.WriteFile(filepath.Join(hostDir, "host.json"), []byte(hostManifest), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AITS_HOME", aitsHome)
+
+	code, kbOut := captureStdout(t, func() int {
+		return run([]string{"kb", "search", "--tool-manifest", manifestPath, "--json", "customprobe-h4"})
+	})
+	if code != 0 {
+		t.Fatalf("kb search exited %d, want 0; out=%s", code, kbOut)
+	}
+	var matches []kb.Match
+	if err := json.Unmarshal([]byte(kbOut), &matches); err != nil || len(matches) == 0 || matches[0].Tool != "customprobe-h4" {
+		t.Fatalf("expected customprobe-h4 in kb search output, err=%v out=%s", err, kbOut)
+	}
+
+	code, hostOut := captureStdout(t, func() int {
+		return run([]string{"evaluate", "--json", "--roe", roePath, "--command", "hostprobe-h4 10.10.20.5"})
+	})
+	if code != 2 {
+		t.Fatalf("evaluate with AITS_HOME/tool-manifests exited %d, want 2; out=%s", code, hostOut)
+	}
+	var hostResp eval.Response
+	if err := json.Unmarshal([]byte(hostOut), &hostResp); err != nil || hostResp.NoiseScore != 68 || hostResp.CoverageStatus != "matched" {
+		t.Fatalf("unexpected AITS_HOME host manifest evaluate response: err=%v resp=%+v", err, hostResp)
+	}
+}

@@ -114,6 +114,35 @@ func TestCLIRuntime_DockerAndPodmanRunExecLifecycle(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("Build: %v", err)
 			}
+			commitID, err := rt.Commit(context.Background(), CommitSpec{
+				Container: "aits-client1",
+				Image:     "aits/client1-snap:v1",
+				Message:   "post-setup snapshot",
+				Author:    "operator",
+				Changes:   []string{"ENV FOO=bar"},
+			})
+			if err != nil {
+				t.Fatalf("Commit: %v", err)
+			}
+			if commitID != "abcdef1234567890" {
+				t.Errorf("Commit id = %q, want abcdef1234567890", commitID)
+			}
+			commitCall := mx.calls[len(mx.calls)-1]
+			wantCommitArgs := []string{"commit"}
+			if kind == KindPodman {
+				wantCommitArgs = append(wantCommitArgs, "--change", `LABEL aits.commit.message="post-setup snapshot"`)
+			} else {
+				wantCommitArgs = append(wantCommitArgs, "-m", "post-setup snapshot")
+			}
+			wantCommitArgs = append(wantCommitArgs,
+				"-a", "operator",
+				"--change", "ENV FOO=bar",
+				"aits-client1",
+				"aits/client1-snap:v1",
+			)
+			if commitCall.interactive || commitCall.binary != string(kind) || !reflect.DeepEqual(commitCall.args, wantCommitArgs) {
+				t.Errorf("commit call = %+v, want binary=%s args=%v", commitCall, kind, wantCommitArgs)
+			}
 			if err := rt.RemoveImage(context.Background(), "aits/base:latest", false); err != nil {
 				t.Fatalf("RemoveImage: %v", err)
 			}

@@ -17,6 +17,7 @@ import (
 	"github.com/aits/workstation/internal/config"
 	"github.com/aits/workstation/internal/container"
 	"github.com/aits/workstation/internal/profile"
+	"github.com/aits/workstation/internal/recipe"
 	"github.com/aits/workstation/internal/runtime"
 )
 
@@ -74,6 +75,8 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		err = a.cmdRestart(ctx, st, rest)
 	case "exec":
 		err = a.cmdExec(ctx, st, rest)
+	case "commit":
+		err = a.cmdCommit(ctx, st, rest)
 	case "rm", "remove":
 		err = a.cmdRemove(ctx, st, rest)
 	case "ls", "list", "ps":
@@ -755,6 +758,88 @@ func (a *App) cmdExec(ctx context.Context, _ Styler, args []string) error {
 	return mgr.Exec(ctx, name, cmdArgs)
 }
 
+func (a *App) cmdCommit(ctx context.Context, st Styler, args []string) error {
+	fs := flag.NewFlagSet("commit", flag.ContinueOnError)
+	fs.SetOutput(a.Stderr)
+	var clean bool
+	var message string
+	fs.BoolVar(&clean, "clean", true, "Clean temporary files, shell histories, and sentinel logs before committing")
+	fs.StringVar(&message, "message", "", "Commit message")
+	fs.StringVar(&message, "m", "", "Commit message (shorthand)")
+
+	fs.Usage = func() {
+		fmt.Fprintf(a.Stderr, "%s\n  aits commit <container> <target-image> [--clean=true] [--message \"...\"]\n\n%s\n", st.Bold("Usage:"), st.Bold("Flags:"))
+		fs.PrintDefaults()
+	}
+
+	reordered := reorderFlags(args, map[string]bool{"clean": true, "h": true, "help": true})
+	if err := fs.Parse(reordered); err != nil {
+		return err
+	}
+	if fs.NArg() != 2 {
+		return errors.New(`usage: aits commit <container> <target-image> [--clean=true] [--message "..."]`)
+	}
+
+	targetCtr := fs.Arg(0)
+	targetImage := fs.Arg(1)
+
+	mgr, _, err := a.newManager()
+	if err != nil {
+		return err
+	}
+	info, err := mgr.Info(ctx, targetCtr)
+	if err != nil {
+		return err
+	}
+	if info == nil || info.Labels[container.LabelManaged] != "true" {
+		return fmt.Errorf("refusing to commit non-AITS container %q (missing %s=true label)", targetCtr, container.LabelManaged)
+	}
+
+	engName := info.Labels[container.LabelName]
+	if engName == "" {
+		engName = container.EngagementName(info.Name)
+	}
+	ctrName := info.Name
+	if ctrName == "" {
+		ctrName = container.ContainerName(engName)
+	}
+
+	if clean {
+		if !strings.EqualFold(info.State, "running") {
+			return fmt.Errorf("container %s is %s; start it first (`aits start %s`) or pass --clean=false", engName, info.State, engName)
+		}
+		if err := mgr.Runtime.Exec(ctx, runtime.ExecSpec{
+			Container: ctrName,
+			Command: []string{
+				"/bin/sh",
+				"-c",
+				"rm -rf /tmp/* /var/tmp/* /root/.bash_history /root/.zsh_history /root/.local/share/fish/fish_history /var/log/aits/sentinel/* 2>/dev/null || true",
+			},
+		}); err != nil {
+			return fmt.Errorf("clean container %s before commit: %w", engName, err)
+		}
+	}
+
+	imgID, err := mgr.Runtime.Commit(ctx, runtime.CommitSpec{
+		Container: ctrName,
+		Image:     targetImage,
+		Message:   message,
+	})
+	if err != nil {
+		return err
+	}
+	short := strings.TrimPrefix(imgID, "sha256:")
+	if len(short) > 12 {
+		short = short[:12]
+	}
+	if short != "" {
+		fmt.Fprintf(a.Stdout, "%s Committed %s -> %s (%s)\n", st.Green("✓"), st.Bold(engName), targetImage, short)
+	} else {
+		fmt.Fprintf(a.Stdout, "%s Committed %s -> %s\n", st.Green("✓"), st.Bold(engName), targetImage)
+	}
+	return nil
+}
+
 func (a *App) cmdRemove(ctx context.Context, st Styler, args []string) error {
 	fs := flag.NewFlagSet("rm", flag.ContinueOnError)
 	fs.SetOutput(a.Stderr)
@@ -943,7 +1028,7 @@ func (a *App) cmdInfo(ctx context.Context, st Styler, args []string) error {
 
 func (a *App) cmdImage(ctx context.Context, st Styler, args []string) error {
 	if len(args) == 0 || isHelpArg(args[0]) {
-		fmt.Fprintf(a.Stdout, "%s\n  aits image ls [--all]\n  aits image pull <image>\n  aits image build [-f Dockerfile] -t <tag> [context]\n  aits image rm <image> [--force]\n", st.Bold("Usage:"))
+		fmt.Fprintf(a.Stdout, "%s\n  aits image ls [--all]\n  aits image pull <image>\n  aits image build [-f Dockerfile] -t <tag> [context]\n  aits image build --recipe <name|file.yml> [-t <tag>] [--no-cache] [--dry-run]\n  aits image create <name> --from <alias|image> [--apt a,b] [--go a,b] [--uv a,b] [--description ...] [--noise 55] [--force]\n  aits image recipes\n  aits image rm <image> [--force]\n", st.Bold("Usage:"))
 		return nil
 	}
 	sub := args[0]
@@ -1003,26 +1088,98 @@ func (a *App) cmdImage(ctx context.Context, st Styler, args []string) error {
 		target := container.RemoteImageRef(container.ResolveImageAlias(rest[0], cfg.DefaultImage))
 		return rt.Pull(ctx, target)
 
+	case "create":
+		fs := flag.NewFlagSet("image create", flag.ContinueOnError)
+		fs.SetOutput(a.Stderr)
+		var from, description string
+		var noise int
+		var force bool
+		var aptFlags, goFlags, uvFlags stringSliceFlag
+		fs.StringVar(&from, "from", "", "Base image alias (base|web|ad|osint|full) or full image reference")
+		fs.Var(&aptFlags, "apt", "APT package(s) to install (repeatable or comma-separated)")
+		fs.Var(&goFlags, "go", "Go package(s) to install via go install (repeatable or comma-separated)")
+		fs.Var(&uvFlags, "uv", "Python tool(s) to install via uv tool install (repeatable or comma-separated)")
+		fs.StringVar(&description, "description", "", "Human-readable recipe description")
+		fs.IntVar(&noise, "noise", 0, "Default OPSEC noise score (10-95; defaults to 55 if unset)")
+		fs.BoolVar(&force, "force", false, "Overwrite existing recipe")
+		reordered := reorderFlags(rest, map[string]bool{"force": true, "h": true, "help": true})
+		if err := fs.Parse(reordered); err != nil {
+			return err
+		}
+		if fs.NArg() < 1 {
+			return errors.New("usage: aits image create <name> --from <alias|image> [--apt a,b] [--go a,b] [--uv a,b] [--description ...] [--noise 55] [--force]")
+		}
+		rec := &recipe.Recipe{
+			Name:              fs.Arg(0),
+			From:              from,
+			Description:       description,
+			Apt:               splitCommaList(aptFlags),
+			Go:                splitCommaList(goFlags),
+			UV:                splitCommaList(uvFlags),
+			DefaultNoiseScore: noise,
+		}
+		savedPath, err := recipe.Save(recipe.RecipesDir(cfg.Paths.BaseDir), rec, force)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(a.Stdout, "%s Saved recipe %s (%s)\n", st.Green("✓"), st.Bold(rec.Name), savedPath)
+		return nil
+
+	case "recipes":
+		recipes, err := recipe.List(recipe.RecipesDir(cfg.Paths.BaseDir))
+		if err != nil {
+			return err
+		}
+		if len(recipes) == 0 {
+			fmt.Fprintln(a.Stdout, st.Dim("No image recipes found. Create one with `aits image create <name> --from <base>`."))
+			return nil
+		}
+		th, _, _ := tui.DetectRenderContext(a.Stdout)
+		rows := make([][]string, 0, len(recipes))
+		for _, r := range recipes {
+			desc := r.Description
+			if desc == "" {
+				desc = "-"
+			}
+			rows = append(rows, []string{
+				th.Primary(r.Name),
+				th.Accent(r.From),
+				th.Muted(fmt.Sprintf("%d", len(r.Apt))),
+				th.Muted(fmt.Sprintf("%d", len(r.Go))),
+				th.Muted(fmt.Sprintf("%d", len(r.UV))),
+				th.Muted(fmt.Sprintf("%d", r.EffectiveNoiseScore())),
+				th.Muted(desc),
+			})
+		}
+		tui.RenderTable(a.Stdout, []tui.Column{
+			{Header: "NAME", Priority: tui.P0, MinWidth: 8},
+			{Header: "FROM", Priority: tui.P0, MinWidth: 8},
+			{Header: "APT", Priority: tui.P1, MinWidth: 3},
+			{Header: "GO", Priority: tui.P1, MinWidth: 3},
+			{Header: "UV", Priority: tui.P1, MinWidth: 3},
+			{Header: "NOISE", Priority: tui.P2, MinWidth: 5},
+			{Header: "DESCRIPTION", Priority: tui.P2, MinWidth: 10},
+		}, rows)
+		return nil
+
 	case "build":
 		fs := flag.NewFlagSet("image build", flag.ContinueOnError)
 		fs.SetOutput(a.Stderr)
-		var dockerfile, tag string
-		var noCache bool
+		var dockerfile, tag, recipeRef string
+		var noCache, dryRun bool
 		var buildArgs stringSliceFlag
 		fs.StringVar(&dockerfile, "f", "", "Path to Dockerfile")
 		fs.StringVar(&dockerfile, "file", "", "Path to Dockerfile")
 		fs.StringVar(&tag, "t", "", "Image name and tag (e.g. aits/base:latest)")
 		fs.StringVar(&tag, "tag", "", "Image name and tag")
+		fs.StringVar(&recipeRef, "recipe", "", "Declarative recipe name or YAML file path")
 		fs.BoolVar(&noCache, "no-cache", false, "Do not use cache when building image")
+		fs.BoolVar(&dryRun, "dry-run", false, "Print rendered Containerfile for --recipe without building")
 		fs.Var(&buildArgs, "build-arg", "Build-time variable KEY=VALUE (repeatable)")
 
-		reordered := reorderFlags(rest, map[string]bool{"no-cache": true, "h": true, "help": true})
+		reordered := reorderFlags(rest, map[string]bool{"no-cache": true, "dry-run": true, "h": true, "help": true})
 		if err := fs.Parse(reordered); err != nil {
 			return err
-		}
-		ctxDir := "."
-		if fs.NArg() > 0 {
-			ctxDir = fs.Arg(0)
 		}
 		baMap := map[string]string{}
 		for _, kv := range buildArgs {
@@ -1031,6 +1188,57 @@ func (a *App) cmdImage(ctx context.Context, st Styler, args []string) error {
 				return fmt.Errorf("invalid --build-arg %q: expected KEY=VALUE", kv)
 			}
 			baMap[parts[0]] = parts[1]
+		}
+		if recipeRef != "" {
+			recPath, err := recipe.Resolve(recipe.RecipesDir(cfg.Paths.BaseDir), recipeRef)
+			if err != nil {
+				return err
+			}
+			rec, err := recipe.Load(recPath)
+			if err != nil {
+				return err
+			}
+			if err := rec.Validate(); err != nil {
+				return err
+			}
+			baseImageRef := resolveRecipeBaseImage(ctx, rt, rec.From, cfg.DefaultImage)
+			if tag == "" {
+				tag = fmt.Sprintf("aits/%s:latest", rec.Name)
+			}
+			cf := recipe.RenderContainerfile(rec, baseImageRef, tag)
+			if dryRun {
+				fmt.Fprint(a.Stdout, cf)
+				return nil
+			}
+			tmpDir, err := os.MkdirTemp("", "aits-recipe-build-*")
+			if err != nil {
+				return fmt.Errorf("create temp build context: %w", err)
+			}
+			defer os.RemoveAll(tmpDir)
+			cfPath := filepath.Join(tmpDir, "Containerfile")
+			if err := os.WriteFile(cfPath, []byte(cf), 0o600); err != nil {
+				return fmt.Errorf("write Containerfile: %w", err)
+			}
+			if err := rt.Build(ctx, runtime.BuildSpec{
+				ContextDir: tmpDir,
+				Dockerfile: cfPath,
+				Tag:        tag,
+				BuildArgs:  baMap,
+				NoCache:    noCache,
+			}); err != nil {
+				return err
+			}
+			manifestPath, err := recipe.ExportHostManifest(rec, baseImageRef, tag, cfg.Paths.BaseDir)
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(a.Stdout, "%s Built %s from recipe %s\n", st.Green("✓"), st.Bold(tag), rec.Name)
+			fmt.Fprintf(a.Stdout, "  Tool manifest: %s\n", manifestPath)
+			return nil
+		}
+		ctxDir := "."
+		if fs.NArg() > 0 {
+			ctxDir = fs.Arg(0)
 		}
 		return rt.Build(ctx, runtime.BuildSpec{
 			ContextDir: ctxDir,
@@ -1060,7 +1268,7 @@ func (a *App) cmdImage(ctx context.Context, st Styler, args []string) error {
 		return nil
 
 	default:
-		return fmt.Errorf("unknown image subcommand %q (expected ls, pull, build, rm)", sub)
+		return fmt.Errorf("unknown image subcommand %q (expected ls, pull, build, create, recipes, rm)", sub)
 	}
 }
 
@@ -1290,13 +1498,14 @@ func (a *App) printRootHelp(st Styler) {
   %s       Stop a running engagement container
   %s    Restart an engagement container
   %s       Execute a command inside a running container
+  %s     Commit a container to a new image (cleans temp/history)
   %s         Remove a container (optional --wipe-workspace)
   %s         List AITS engagement containers
   %s         Interactive inline container watch (alias: dash)
   %s       Show detailed container or --profile metadata
 
 %s
-  %s      Manage container images (ls, pull, build, rm)
+  %s      Manage container images (ls, pull, build, create, recipes, rm)
   %s    Manage declarative YAML profiles (ls, show, validate, init)
   %s     Manage global configuration (show, init, path)
   %s    Print version information
@@ -1320,6 +1529,7 @@ func (a *App) printRootHelp(st Styler) {
 		st.Cyan("stop"),
 		st.Cyan("restart"),
 		st.Cyan("exec"),
+		st.Cyan("commit"),
 		st.Cyan("rm"),
 		st.Cyan("ls"),
 		st.Cyan("ui"),
@@ -1341,6 +1551,46 @@ func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
 func (s *stringSliceFlag) Set(v string) error {
 	*s = append(*s, v)
 	return nil
+}
+
+func splitCommaList(vals []string) []string {
+	var out []string
+	for _, raw := range vals {
+		for _, part := range strings.Split(raw, ",") {
+			if p := strings.TrimSpace(part); p != "" {
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
+func resolveRecipeBaseImage(ctx context.Context, rt runtime.Runtime, from, defaultImage string) string {
+	resolved := container.ResolveImageAlias(from, defaultImage)
+	if container.IsImageAlias(from) && rt != nil && rt.Kind() == runtime.KindPodman {
+		if imgs, err := rt.Images(ctx, ""); err == nil {
+			base := strings.ToLower(strings.TrimSpace(from))
+			wantTag := "latest"
+			if idx := strings.IndexByte(base, ':'); idx > 0 {
+				wantTag = base[idx+1:]
+				if wantTag == "" {
+					wantTag = "latest"
+				}
+				base = base[:idx]
+			}
+			wantRepo := "localhost/aits/" + base
+			for _, img := range imgs {
+				tag := img.Tag
+				if tag == "" || tag == "<none>" {
+					tag = "latest"
+				}
+				if strings.EqualFold(img.Repository, wantRepo) && tag == wantTag {
+					return img.Repository + ":" + tag
+				}
+			}
+		}
+	}
+	return resolved
 }
 
 func isHelpArg(s string) bool {

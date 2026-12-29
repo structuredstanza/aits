@@ -235,13 +235,11 @@ func Validate(p *Profile, rawContent string) []ValidationError {
 	var errs []ValidationError
 
 	// 1. Scan raw content for PEM blocks, inline OVPN certs, or WireGuard keys.
-	for _, rule := range inlineSecretMarkers {
-		if rule.pattern.MatchString(rawContent) {
-			errs = append(errs, ValidationError{
-				Field:   "content",
-				Message: rule.reason,
-			})
-		}
+	if reason := CheckInlineSecrets(rawContent); reason != "" {
+		errs = append(errs, ValidationError{
+			Field:   "content",
+			Message: reason,
+		})
 	}
 
 	// 2. Validate vpn_path is a file path reference, not inline config content.
@@ -273,34 +271,10 @@ func Validate(p *Profile, rawContent string) []ValidationError {
 	sort.Strings(envKeys)
 
 	for _, k := range envKeys {
-		v := strings.TrimSpace(p.Env[k])
-		upper := strings.ToUpper(k)
-
-		// Check if value matches a known token signature regardless of key name.
-		if reason := matchSecretValue(v); reason != "" {
+		if msg := CheckEnvSecret(k, p.Env[k]); msg != "" {
 			errs = append(errs, ValidationError{
 				Field:   "env." + k,
-				Message: reason + "; profiles must be secret-free (use a file path reference instead)",
-			})
-			continue
-		}
-
-		// Keys explicitly referencing a file path (e.g. *_FILE or *_PATH) are
-		// allowed provided their value actually looks like a path.
-		if strings.HasSuffix(upper, "_FILE") || strings.HasSuffix(upper, "_PATH") {
-			if v != "" && !looksLikeFilePath(v) {
-				errs = append(errs, ValidationError{
-					Field:   "env." + k,
-					Message: "key indicates a file reference but value does not look like a file path",
-				})
-			}
-			continue
-		}
-
-		if isSensitiveEnvKey(upper) && v != "" && !looksLikeFilePath(v) {
-			errs = append(errs, ValidationError{
-				Field:   "env." + k,
-				Message: "inline secret/credential values are forbidden in profiles; pass a file path reference (e.g. *_FILE) or set at runtime",
+				Message: msg,
 			})
 		}
 	}
@@ -321,6 +295,36 @@ func Validate(p *Profile, rawContent string) []ValidationError {
 	}
 
 	return errs
+}
+
+// CheckInlineSecrets scans raw text for inline PEM keys, OpenVPN certs, or WireGuard keys.
+func CheckInlineSecrets(raw string) string {
+	for _, rule := range inlineSecretMarkers {
+		if rule.pattern.MatchString(raw) {
+			return rule.reason
+		}
+	}
+	return ""
+}
+
+// CheckEnvSecret checks an environment variable key/value pair for inline secrets or tokens.
+func CheckEnvSecret(key, val string) string {
+	v := strings.TrimSpace(val)
+	upper := strings.ToUpper(key)
+
+	if reason := matchSecretValue(v); reason != "" {
+		return reason + "; profiles must be secret-free (use a file path reference instead)"
+	}
+	if strings.HasSuffix(upper, "_FILE") || strings.HasSuffix(upper, "_PATH") {
+		if v != "" && !looksLikeFilePath(v) {
+			return "key indicates a file reference but value does not look like a file path"
+		}
+		return ""
+	}
+	if isSensitiveEnvKey(upper) && v != "" && !looksLikeFilePath(v) {
+		return "inline secret/credential values are forbidden in profiles; pass a file path reference (e.g. *_FILE) or set at runtime"
+	}
+	return ""
 }
 
 func isSensitiveEnvKey(upperKey string) bool {

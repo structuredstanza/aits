@@ -101,6 +101,7 @@ make down       # Gracefully stop all daemons & clean stale sockets
 | `aits ui` | Launch the interactive inline container watch TUI (`Enter` attach, `n` new, `d` stop/rm, `/` filter, `r` refresh) |
 | `aits rm <name> [--wipe-workspace]` | Remove a container (and optionally delete its host workspace) |
 | `aits ls` | List all AITS-managed containers |
+| `aits commit <ctr> <image> [--clean]` | Snapshot a managed container into a new image (`--clean=true` scrubs `/tmp`, `/var/tmp`, and shell histories without touching `/workspace`) |
 | `aits info [<name> \| --profile <name>]` | Inspect container metadata (workspace, VPN, desktop URL/creds) or a profile |
 
 #### Common `aits start` / `aits up` Flags
@@ -124,9 +125,13 @@ make down       # Gracefully stop all daemons & clean stale sockets
 
 ```bash
 aits image ls
+aits image create custom-web --from web --apt nikto --uv impacket --go github.com/projectdiscovery/katana/cmd/katana@latest
+aits image recipes
+aits image build --recipe custom-web [--dry-run]
 aits image pull ghcr.io/structuredstanza/aits-ad:latest
 aits image build -f workstation/images/base/Dockerfile -t aits/base:latest workstation
 aits image rm aits/base:latest
+aits commit my-box aits/my-box:snap --clean
 
 aits profile init internal-ad --source team
 aits profile validate team/internal-ad

@@ -144,6 +144,15 @@ type BuildSpec struct {
 	NoCache    bool
 }
 
+// CommitSpec configures `docker/podman commit`.
+type CommitSpec struct {
+	Container string
+	Image     string
+	Message   string
+	Author    string
+	Changes   []string
+}
+
 // ContainerInfo is the normalized representation of a container across Docker & Podman.
 type ContainerInfo struct {
 	ID        string
@@ -182,6 +191,7 @@ type Runtime interface {
 	Images(ctx context.Context, filter string) ([]ImageInfo, error)
 	Pull(ctx context.Context, image string) error
 	Build(ctx context.Context, spec BuildSpec) error
+	Commit(ctx context.Context, spec CommitSpec) (string, error)
 	RemoveImage(ctx context.Context, image string, force bool) error
 }
 
@@ -402,6 +412,42 @@ func (r *CLIRuntime) Build(ctx context.Context, spec BuildSpec) error {
 	}
 	args = append(args, spec.ContextDir)
 	return r.exec.RunInteractive(ctx, r.binary, args...)
+}
+
+// BuildCommitArgs constructs deterministic CLI arguments for `commit`.
+func (r *CLIRuntime) BuildCommitArgs(spec CommitSpec) []string {
+	args := []string{"commit"}
+	if spec.Message != "" {
+		if r.kind == KindPodman {
+			// Podman defaults to OCI image format, which rejects -m; preserve message as a label.
+			args = append(args, "--change", "LABEL aits.commit.message="+strconv.Quote(spec.Message))
+		} else {
+			args = append(args, "-m", spec.Message)
+		}
+	}
+	if spec.Author != "" {
+		args = append(args, "-a", spec.Author)
+	}
+	for _, c := range spec.Changes {
+		args = append(args, "--change", c)
+	}
+	args = append(args, spec.Container, spec.Image)
+	return args
+}
+
+func (r *CLIRuntime) Commit(ctx context.Context, spec CommitSpec) (string, error) {
+	if strings.TrimSpace(spec.Container) == "" {
+		return "", errors.New("container name is required")
+	}
+	if strings.TrimSpace(spec.Image) == "" {
+		return "", errors.New("target image is required")
+	}
+	args := r.BuildCommitArgs(spec)
+	out, err := r.exec.Run(ctx, r.binary, args...)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(string(out)), nil
 }
 
 func (r *CLIRuntime) RemoveImage(ctx context.Context, image string, force bool) error {

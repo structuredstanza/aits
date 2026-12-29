@@ -59,6 +59,9 @@ func (f *fakeRuntime) Pull(_ context.Context, image string) error {
 	return nil
 }
 func (f *fakeRuntime) Build(_ context.Context, _ runtime.BuildSpec) error       { return nil }
+func (f *fakeRuntime) Commit(_ context.Context, _ runtime.CommitSpec) (string, error) {
+	return "sha256:fakecommit1234", nil
+}
 func (f *fakeRuntime) RemoveImage(_ context.Context, _ string, _ bool) error    { return nil }
 
 func newTestManager(t *testing.T, env map[string]string) (*Manager, *fakeRuntime, string) {

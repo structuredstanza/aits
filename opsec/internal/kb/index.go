@@ -272,9 +272,19 @@ func LoadIndex(path string) (*Index, error) {
 		idx.techniques[id] = t
 	}
 	for _, r := range rules {
-		idx.upsertRule(r)
+		idx.upsertLoadedRule(r)
 	}
 	return idx, nil
+}
+
+func (idx *Index) upsertLoadedRule(r Rule) {
+	if strings.HasPrefix(r.Source, "tool-manifest:") {
+		norm := strings.ToLower(strings.TrimSpace(r.Tool))
+		if norm == "" || len(idx.byTool[norm]) > 0 {
+			return
+		}
+	}
+	idx.upsertRule(r)
 }
 
 // LoadDir loads custom/compiled JSON or YAML rule files from dir and merges them over DefaultIndex().
@@ -306,7 +316,7 @@ func LoadDir(dir string) (*Index, error) {
 				idx.techniques[id] = t
 			}
 			for _, r := range rules {
-				idx.upsertRule(r)
+				idx.upsertLoadedRule(r)
 			}
 		case ".yml", ".yaml":
 			rules, err := loadYAMLFile(path)
@@ -314,7 +324,7 @@ func LoadDir(dir string) (*Index, error) {
 				return fmt.Errorf("load %s: %w", path, err)
 			}
 			for _, r := range rules {
-				idx.upsertRule(r)
+				idx.upsertLoadedRule(r)
 			}
 		}
 		return nil
@@ -348,6 +358,11 @@ func loadJSONFile(path string) ([]Rule, map[string]MitreTechnique, error) {
 	var bundle Bundle
 	if err := json.Unmarshal(data, &bundle); err == nil && (len(bundle.Rules) > 0 || len(bundle.Techniques) > 0) {
 		return bundle.Rules, bundle.Techniques, nil
+	}
+
+	// Build-time ToolManifest object (`{"schema_version": 1, "tools": [...]}`).
+	if manifest, err := ParseToolManifest(data); err == nil {
+		return ManifestToolRules(manifest), nil, nil
 	}
 
 	// Single Rule object.

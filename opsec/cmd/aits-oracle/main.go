@@ -134,11 +134,55 @@ func defaultHistoryPath() string {
 	return ".aits-history.json"
 }
 
-func loadKB(dir string) (*kb.Index, error) {
-	if strings.TrimSpace(dir) == "" {
-		return kb.DefaultIndex(), nil
+func resolveAITSHome() string {
+	if h := strings.TrimSpace(os.Getenv("AITS_HOME")); h != "" {
+		return h
 	}
-	return kb.LoadIndex(dir)
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".aits")
+}
+
+func loadKB(dir string) (*kb.Index, error) {
+	return loadKBWithManifest(dir, "")
+}
+
+func loadKBWithManifest(dir, manifestPath string) (*kb.Index, error) {
+	var idx *kb.Index
+	var err error
+	if strings.TrimSpace(dir) == "" {
+		idx = kb.DefaultIndex()
+	} else {
+		idx, err = kb.LoadIndex(dir)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	if _, err := idx.MergeToolManifestFile(kb.DefaultContainerToolManifestPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("container tool manifest %s: %w", kb.DefaultContainerToolManifestPath, err)
+	}
+
+	if aitsHome := resolveAITSHome(); aitsHome != "" {
+		manifestsDir := filepath.Join(aitsHome, "tool-manifests")
+		if _, err := idx.MergeToolManifestDir(manifestsDir); err != nil {
+			return nil, fmt.Errorf("tool manifests dir %s: %w", manifestsDir, err)
+		}
+	}
+
+	explicit := strings.TrimSpace(manifestPath)
+	if explicit == "" {
+		explicit = strings.TrimSpace(os.Getenv("AITS_TOOL_MANIFEST"))
+	}
+	if explicit != "" {
+		if _, err := idx.MergeToolManifestFile(explicit); err != nil {
+			return nil, fmt.Errorf("tool manifest %s: %w", explicit, err)
+		}
+	}
+
+	return idx, nil
 }
 
 func judgeConfigFromRoE(r *roe.RoE) judge.Config {
@@ -169,6 +213,7 @@ func cmdServe(args []string) int {
 	mapPath := fs.String("map", "", "Path to 0600 pseudonymization map (.aits-oracle-map.json)")
 	histPath := fs.String("history", defaultHistoryPath(), "Path to optional aits-hist .aits-history.json")
 	kbDir := fs.String("kb-dir", "", "Optional directory or compiled JSON bundle of OPSEC KB rules")
+	toolManifest := fs.String("tool-manifest", "", "Optional build-time tool manifest JSON path")
 	auditLog := fs.String("audit-log", defaultAuditLogPath(), "JSONL/NDJSON audit log path for signed decision receipts")
 	judgeSock := fs.String("judge-socket", judge.DefaultSocketPath(), "Tier-2 UDS judge socket path (0600)")
 	judgeEnabled := fs.Bool("judge-enabled", false, "Enable Tier-2 UDS HALO Judge")
@@ -184,7 +229,7 @@ func cmdServe(args []string) int {
 		visited[f.Name] = true
 	})
 
-	idx, err := loadKB(*kbDir)
+	idx, err := loadKBWithManifest(*kbDir, *toolManifest)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error loading KB: %v\n", err)
 		return 1
@@ -273,6 +318,7 @@ func cmdEvaluate(args []string) int {
 	roePath := fs.String("roe", "", "Path to roe.yml for direct local evaluation")
 	sock := fs.String("socket", "", "Unix domain socket path to query a running daemon")
 	kbDir := fs.String("kb-dir", "", "Optional KB directory (direct mode)")
+	toolManifest := fs.String("tool-manifest", "", "Optional build-time tool manifest JSON path (direct mode)")
 	auditLog := fs.String("audit-log", "", "Optional JSONL audit log path (direct mode)")
 	interactive := fs.Bool("interactive", false, "Prompt interactively on ASK verdict for human callers")
 	nonInteractive := fs.Bool("non-interactive", false, "Strictly fail-closed on ASK verdict without prompting")
@@ -317,13 +363,10 @@ func cmdEvaluate(args []string) int {
 		if rp == "" {
 			rp = defaultRoEPath()
 		}
-		idx, err := loadKB(*kbDir)
+		idx, err := loadKBWithManifest(*kbDir, *toolManifest)
 		if err != nil {
-			if strings.TrimSpace(*kbDir) != "" {
-				fmt.Fprintf(os.Stderr, "error loading KB: %v\n", err)
-				return 1
-			}
-			idx = kb.DefaultIndex()
+			fmt.Fprintf(os.Stderr, "error loading KB: %v\n", err)
+			return 1
 		}
 		r, roeErr := roe.LoadFile(rp)
 		ev := eval.NewEvaluator(r, roeErr, idx)
@@ -704,12 +747,13 @@ func cmdInitRoE(args []string) int {
 
 func cmdKB(args []string) int {
 	if len(args) == 0 || args[0] != "search" {
-		fmt.Fprintln(os.Stderr, "usage: aits-oracle kb search [--limit N] [--kb-dir DIR] [--socket SOCK] [--json] <query>")
+		fmt.Fprintln(os.Stderr, "usage: aits-oracle kb search [--limit N] [--kb-dir DIR] [--tool-manifest FILE] [--socket SOCK] [--json] <query>")
 		return 1
 	}
 	fs := flag.NewFlagSet("kb search", flag.ContinueOnError)
 	limit := fs.Int("limit", 10, "Maximum matches to return")
 	kbDir := fs.String("kb-dir", "", "Optional KB directory")
+	toolManifest := fs.String("tool-manifest", "", "Optional build-time tool manifest JSON path")
 	sock := fs.String("socket", "", "Optional UDS daemon socket")
 	asJSON := fs.Bool("json", false, "Output JSON")
 	if err := fs.Parse(args[1:]); err != nil {
@@ -729,7 +773,7 @@ func cmdKB(args []string) int {
 		matches, err = client.KBSearch(context.Background(), query, *limit)
 	} else {
 		var idx *kb.Index
-		idx, err = loadKB(*kbDir)
+		idx, err = loadKBWithManifest(*kbDir, *toolManifest)
 		if err == nil {
 			matches = idx.Search(query, *limit)
 		}
