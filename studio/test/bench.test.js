@@ -102,16 +102,21 @@ test('listProviderModels probes Anthropic, OpenAI, Gemini, and Ollama and handle
 
   const gemRes = await listProviderModels('gemini', {
     apiKey: 'AIza-test',
-    fetchImpl: async () => /** @type {any} */ ({
-      ok: true,
-      status: 200,
-      json: async () => ({
-        models: [
-          { name: 'models/gemini-2.5-pro', supportedGenerationMethods: ['generateContent'] },
-          { name: 'models/embedding-001', supportedGenerationMethods: ['embedContent'] }
-        ]
-      })
-    })
+    fetchImpl: async (url, init) => {
+      assert.ok(!String(url).includes('key='), 'Gemini API key must never be passed in query string');
+      assert.match(String(url), /\/v1beta\/models$/);
+      assert.equal(init.headers['x-goog-api-key'], 'AIza-test');
+      return /** @type {any} */ ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          models: [
+            { name: 'models/gemini-2.5-pro', supportedGenerationMethods: ['generateContent'] },
+            { name: 'models/embedding-001', supportedGenerationMethods: ['embedContent'] }
+          ]
+        })
+      });
+    }
   });
   assert.equal(gemRes.live, true);
   assert.deepEqual(gemRes.models, ['gemini-2.5-pro']);
@@ -397,7 +402,7 @@ test('BenchController handles deleteRoom, deleteSession, saveApiKey + probeModel
 /**
  * Helper to issue raw HTTP requests against a local test server.
  * @param {{ port: number, method: string, path: string, headers?: Record<string, string>, body?: string }} reqOpts
- * @returns {Promise<{ status: number, body: string }>}
+ * @returns {Promise<{ status: number, headers: http.IncomingHttpHeaders, body: string }>}
  */
 function rawHttpRequest(reqOpts) {
   return new Promise((resolve, reject) => {
@@ -413,7 +418,11 @@ function rawHttpRequest(reqOpts) {
       (res) => {
         const chunks = [];
         res.on('data', (c) => chunks.push(c));
-        res.on('end', () => resolve({ status: res.statusCode || 0, body: Buffer.concat(chunks).toString('utf8') }));
+        res.on('end', () => resolve({
+          status: res.statusCode || 0,
+          headers: res.headers,
+          body: Buffer.concat(chunks).toString('utf8')
+        }));
       }
     );
     req.on('error', reject);
@@ -472,6 +481,30 @@ test('createStandaloneServer enforces HTTP hardening, Oracle toggles, masked cre
     });
     assert.equal(badUrl.status, 400);
 
+    // 2b. GET / returns security headers and injects per-start 64-hex session token
+    const indexRes = await rawHttpRequest({
+      port,
+      method: 'GET',
+      path: '/',
+      headers: { Host: hostHeader }
+    });
+    assert.equal(indexRes.status, 200);
+    assert.equal(indexRes.headers['x-frame-options'], 'DENY');
+    assert.equal(indexRes.headers['x-content-type-options'], 'nosniff');
+    assert.match(String(indexRes.headers['content-security-policy'] || ''), /frame-ancestors 'none'/);
+    const tokenMatch = indexRes.body.match(/<meta name="aits-bench-token" content="([0-9a-f]{64})">/);
+    assert.ok(tokenMatch, 'Served HTML must include 32-byte hex session token meta tag');
+    const sessionToken = tokenMatch[1];
+
+    const cssRes = await rawHttpRequest({
+      port,
+      method: 'GET',
+      path: '/media/bench.css',
+      headers: { Host: hostHeader }
+    });
+    assert.equal(cssRes.status, 200);
+    assert.equal(cssRes.headers['x-content-type-options'], 'nosniff');
+
     // 3. CSRF wrong Origin on POST /api/message -> 403
     const badOrigin = await rawHttpRequest({
       port,
@@ -480,11 +513,40 @@ test('createStandaloneServer enforces HTTP hardening, Oracle toggles, masked cre
       headers: {
         Host: hostHeader,
         Origin: 'https://evil.example',
+        'X-AITS-Token': sessionToken,
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({ type: 'ready' })
     });
     assert.equal(badOrigin.status, 403);
+
+    // 3b. Missing or invalid X-AITS-Token -> 401
+    const missingToken = await rawHttpRequest({
+      port,
+      method: 'POST',
+      path: '/api/message',
+      headers: {
+        Host: hostHeader,
+        Origin: `http://${hostHeader}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ type: 'ready' })
+    });
+    assert.equal(missingToken.status, 401);
+
+    const wrongToken = await rawHttpRequest({
+      port,
+      method: 'POST',
+      path: '/api/message',
+      headers: {
+        Host: hostHeader,
+        Origin: `http://${hostHeader}`,
+        'X-AITS-Token': '0'.repeat(64),
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ type: 'ready' })
+    });
+    assert.equal(wrongToken.status, 401);
 
     // 4. Non-JSON Content-Type -> 415
     const badCt = await rawHttpRequest({
@@ -494,6 +556,7 @@ test('createStandaloneServer enforces HTTP hardening, Oracle toggles, masked cre
       headers: {
         Host: hostHeader,
         Origin: `http://${hostHeader}`,
+        'X-AITS-Token': sessionToken,
         'Content-Type': 'text/plain'
       },
       body: 'hello'
@@ -509,6 +572,7 @@ test('createStandaloneServer enforces HTTP hardening, Oracle toggles, masked cre
       headers: {
         Host: hostHeader,
         Origin: `http://${hostHeader}`,
+        'X-AITS-Token': sessionToken,
         'Content-Type': 'application/json',
         'Content-Length': String(Buffer.byteLength(hugeBody))
       },
@@ -526,6 +590,7 @@ test('createStandaloneServer enforces HTTP hardening, Oracle toggles, masked cre
         headers: {
           Host: hostHeader,
           Origin: `http://${hostHeader}`,
+          'X-AITS-Token': sessionToken,
           'Content-Type': 'application/json',
           'Content-Length': String(Buffer.byteLength(body))
         },

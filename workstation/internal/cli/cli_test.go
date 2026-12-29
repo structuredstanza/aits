@@ -847,8 +847,21 @@ func TestCLI_CommitCleanAndGuards(t *testing.T) {
 		t.Fatalf("expected 1 cleanup exec on aits-acme, got %+v", rt.execSpecs)
 	}
 	cleanCmd := strings.Join(rt.execSpecs[0].Command, " ")
-	if strings.Contains(cleanCmd, "/workspace") || !strings.Contains(cleanCmd, "/var/log/aits/sentinel/*") {
-		t.Errorf("unexpected cleanup command: %q", cleanCmd)
+	if strings.Contains(cleanCmd, "/workspace") {
+		t.Errorf("cleanup command must never touch /workspace: %q", cleanCmd)
+	}
+	for _, want := range []string{
+		"/var/log/aits/sentinel/*",
+		"/var/run/aits/wg0.conf",
+		"/tmp/.[!.]*",
+		"/var/log/aits/vpn.log",
+		"/var/log/aits/setup.log",
+		"/var/log/aits/desktop.log",
+		"/var/lib/aits/.setup-done",
+	} {
+		if !strings.Contains(cleanCmd, want) {
+			t.Errorf("cleanup command missing %q: %q", want, cleanCmd)
+		}
 	}
 	if len(rt.commits) != 1 || rt.commits[0].Container != "aits-acme" || rt.commits[0].Image != "aits/acme-snap:v1" || rt.commits[0].Message != "after setup" {
 		t.Fatalf("unexpected commit spec: %+v", rt.commits)
@@ -900,5 +913,140 @@ func TestCLI_CommitCleanAndGuards(t *testing.T) {
 	}
 	if !strings.Contains(errBuf3.String(), "refusing to commit non-AITS container") {
 		t.Errorf("expected refusal message, got: %s", errBuf3.String())
+	}
+}
+
+func TestCLI_DetectCWDContextWireGuardValidation(t *testing.T) {
+	// 1. Unrelated nginx.conf / tmux.conf must NOT trigger VPN auto-context.
+	dir1 := filepath.Join(t.TempDir(), "web-app")
+	if err := os.MkdirAll(dir1, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir1, "nginx.conf"), []byte("server { listen 80; }\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if name, vpn, ok := detectCWDContext(dir1); ok || vpn != "" || name != "" {
+		t.Fatalf("expected nginx.conf ignored, got name=%q vpn=%q ok=%v", name, vpn, ok)
+	}
+
+	// 2. roe.yml + unrelated tmux.conf triggers CWD context but leaves vpnPath empty.
+	dir2 := filepath.Join(t.TempDir(), "eng-tmux")
+	if err := os.MkdirAll(dir2, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(dir2, "roe.yml"), []byte("engagement_name: eng-tmux\n"), 0o600)
+	_ = os.WriteFile(filepath.Join(dir2, "tmux.conf"), []byte("set -g mouse on\n"), 0o600)
+	name, vpn, ok := detectCWDContext(dir2)
+	if !ok || name != "eng-tmux" || vpn != "" {
+		t.Fatalf("expected roe.yml context with empty vpn, got name=%q vpn=%q ok=%v", name, vpn, ok)
+	}
+
+	// 3. Valid WireGuard .conf containing [Interface] and [Peer] is detected.
+	dir3 := filepath.Join(t.TempDir(), "eng-wg")
+	if err := os.MkdirAll(dir3, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	wgFile := filepath.Join(dir3, "wg0.conf")
+	_ = os.WriteFile(wgFile, []byte("[Interface]\nPrivateKey = abc\n[Peer]\nPublicKey = def\n"), 0o600)
+	name, vpn, ok = detectCWDContext(dir3)
+	if !ok || name != "eng-wg" || vpn != wgFile {
+		t.Fatalf("expected wg0.conf detected, got name=%q vpn=%q ok=%v", name, vpn, ok)
+	}
+}
+
+func TestCLI_UIRawModeRestoreEnterAutoStartAndPolish(t *testing.T) {
+	rt := &stubRuntime{
+		listResult: []runtime.ContainerInfo{
+			{
+				ID:     "cid-stop",
+				Name:   "aits-stopped-box",
+				Image:  "ghcr.io/structuredstanza/aits-ad:latest",
+				State:  "stopped",
+				Status: "Exited (0)",
+				Labels: map[string]string{
+					container.LabelName:      "stopped-box",
+					container.LabelShell:     "/bin/zsh",
+					container.LabelWorkspace: "/very/long/path/to/workspace/for/engagement",
+				},
+			},
+			{
+				ID:     "cid-run",
+				Name:   "aits-run-box",
+				Image:  "localhost/aits/web:latest",
+				State:  "running",
+				Status: "Up 5m",
+				Labels: map[string]string{container.LabelName: "run-box"},
+			},
+		},
+	}
+	app, _, _, _ := newTestApp(t, rt)
+	mgr, _, err := app.newManager()
+	if err != nil {
+		t.Fatalf("newManager: %v", err)
+	}
+
+	restore1Calls, restore2Calls, makeRawCalls := 0, 0, 0
+	restore1 := func() { restore1Calls++ }
+	makeRaw := func() (func(), error) {
+		makeRawCalls++
+		return func() { restore2Calls++ }, nil
+	}
+
+	// Enter on stopped container auto-starts it, attaches via InteractiveShellCommand,
+	// re-enters raw mode, and uppercase 'Q' exits restoring the NEW raw-mode session.
+	var out bytes.Buffer
+	err = runUIWithIO(
+		context.Background(),
+		mgr,
+		strings.NewReader("\rQ"),
+		&out,
+		tui.NewTheme(true, true),
+		true,
+		100,
+		24,
+		time.Hour,
+		nil,
+		make(chan struct{}),
+		restore1,
+		makeRaw,
+	)
+	if err != nil {
+		t.Fatalf("runUIWithIO error: %v", err)
+	}
+	if restore1Calls != 1 || makeRawCalls != 1 || restore2Calls != 1 {
+		t.Fatalf("raw mode restore leak: restore1=%d makeRaw=%d restore2=%d", restore1Calls, makeRawCalls, restore2Calls)
+	}
+	if len(rt.started) != 1 || rt.started[0] != "aits-stopped-box" {
+		t.Fatalf("expected stopped container auto-started on Enter, got %v", rt.started)
+	}
+	if len(rt.execSpecs) != 1 || rt.execSpecs[0].Container != "aits-stopped-box" {
+		t.Fatalf("expected exec on aits-stopped-box, got %+v", rt.execSpecs)
+	}
+	execCmd := strings.Join(rt.execSpecs[0].Command, " ")
+	if !strings.Contains(execCmd, "tmux new-session -A -s aits") || !strings.Contains(execCmd, "/bin/zsh") {
+		t.Errorf("expected Enter to use InteractiveShellCommand with tmux + /bin/zsh, got %q", execCmd)
+	}
+
+	// Verify polish: shortened image prefixes, active-row Surface highlight, statusMsg before ws:..., and no 12-row cap.
+	offset := 0
+	lines := buildUILinesWithStatus(rt.listResult, UIStatus{}, 0, &offset, false, "started ok", 70, 24, tui.NewTheme(true, true))
+	joined := strings.Join(lines, "\n")
+	stripped := tui.StripANSI(joined)
+	if strings.Contains(stripped, "ghcr.io/structuredstanza/aits-") || strings.Contains(stripped, "localhost/aits/") {
+		t.Errorf("expected shortened image names, got:\n%s", stripped)
+	}
+	if !strings.Contains(stripped, "ad:latest") || !strings.Contains(stripped, "web:latest") {
+		t.Errorf("expected ad:latest and web:latest in IMAGE column:\n%s", stripped)
+	}
+	if !strings.Contains(joined, "\x1b[48;2;16;16;16;") {
+		t.Errorf("expected active row th.Surface highlight in color UI output")
+	}
+	footer := tui.StripANSI(lines[len(lines)-1])
+	if !strings.HasPrefix(footer, "[started ok]") {
+		t.Errorf("expected statusMsg before ws:... in footer, got %q", footer)
+	}
+
+	if gotMax := uiMaxRows(40, false, false); gotMax <= 12 {
+		t.Errorf("expected hardcoded 12-row cap removed on tall terminal (rows=40), got %d", gotMax)
 	}
 }

@@ -621,7 +621,8 @@ async function listProviderModels(provider, opts = {}) {
       url = `${baseUrl}/v1/models`;
       headers.authorization = `Bearer ${apiKey}`;
     } else if (provider === 'gemini') {
-      url = `${baseUrl}/v1beta/models?key=${encodeURIComponent(apiKey)}`;
+      url = `${baseUrl}/v1beta/models`;
+      headers['x-goog-api-key'] = apiKey;
     } else if (provider === 'ollama') {
       url = `${baseUrl}/api/tags`;
     } else if (provider === 'lmstudio') {

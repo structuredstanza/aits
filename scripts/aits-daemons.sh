@@ -194,17 +194,40 @@ start_bench() {
   wait_for probe_bench 20 || { echo "error: bench failed to start (see $RUN_DIR/bench.log)" >&2; return 1; }
 }
 
+daemon_pattern() {
+  case "$1" in
+    sidecar) echo "server.py" ;;
+    oracle)  echo "aits-oracle" ;;
+    mcp)     echo "aits-mcp" ;;
+    bench)   echo "aits-bench-web" ;;
+    *)       return 1 ;;
+  esac
+}
+
+pid_matches_daemon() {
+  local pid="$1" name="$2" pat cmdline
+  pat="$(daemon_pattern "$name")" || return 1
+  [[ -r "/proc/${pid}/cmdline" ]] || return 1
+  cmdline="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)"
+  [[ "$cmdline" == *"$pat"* ]]
+}
+
 stop_daemon() {
   local name="$1" pid_file="$RUN_DIR/${1}.pid"
   if is_pid_alive "$pid_file"; then
     local pid i
     pid="$(cat "$pid_file")"
+    if ! pid_matches_daemon "$pid" "$name"; then
+      echo "warn: stale pidfile $pid_file (pid $pid does not match $name); skipping kill" >&2
+      rm -f "$pid_file"
+      return 0
+    fi
     kill -TERM "$pid" 2>/dev/null || true
     for ((i = 0; i < 20; i++)); do
       kill -0 "$pid" 2>/dev/null || break
       sleep 0.1
     done
-    if kill -0 "$pid" 2>/dev/null; then
+    if kill -0 "$pid" 2>/dev/null && pid_matches_daemon "$pid" "$name"; then
       kill -KILL "$pid" 2>/dev/null || true
     fi
   fi

@@ -39,7 +39,11 @@ func (a *App) cmdUI(ctx context.Context, args []string) error {
 			return err
 		}
 		restore = r
-		defer restore()
+		defer func() {
+			if restore != nil {
+				restore()
+			}
+		}()
 	}
 
 	resizeCh, stopResize := tui.WatchResize()
@@ -50,7 +54,11 @@ func (a *App) cmdUI(ctx context.Context, args []string) error {
 
 	makeRaw := func() (func(), error) {
 		if inIsFile && tui.IsTTY(inFile) {
-			return tui.MakeRaw(inFile.Fd())
+			r, err := tui.MakeRaw(inFile.Fd())
+			if err == nil {
+				restore = r
+			}
+			return r, err
 		}
 		return func() {}, nil
 	}
@@ -130,6 +138,13 @@ func runUIWithDeps(
 	if refreshInterval <= 0 {
 		refreshInterval = 2 * time.Second
 	}
+
+	activeRestore := restore
+	defer func() {
+		if activeRestore != nil {
+			activeRestore()
+		}
+	}()
 
 	region := tui.NewInlineRegion(out, th, isTTY)
 	defer region.Clear()
@@ -382,7 +397,7 @@ func runUIWithDeps(
 
 			default: // uiModeNormal
 				switch {
-				case k.Kind == tui.KeyRune && k.Rune == 'q':
+				case k.Kind == tui.KeyRune && (k.Rune == 'q' || k.Rune == 'Q'):
 					return nil
 
 				case k.Kind == tui.KeyEsc:
@@ -502,14 +517,31 @@ func runUIWithDeps(
 					if len(vis) > 0 && st.cursor < len(vis) {
 						sel := vis[st.cursor]
 						engName := engagementName(sel)
-						region.Clear()
-						if restore != nil {
-							restore()
+						ctrName := sel.Name
+						if ctrName == "" {
+							ctrName = container.ContainerName(engName)
 						}
-						execErr := mgr.Exec(ctx, engName, nil)
+						if !strings.EqualFold(sel.State, "running") {
+							if startErr := mgr.Runtime.Start(ctx, ctrName); startErr != nil {
+								st.statusMsg = fmt.Sprintf("start %s: %v", engName, startErr)
+								refresh()
+								render()
+								break
+							}
+						}
+						shell := sel.Labels[container.LabelShell]
+						if shell == "" {
+							shell = mgr.Config.Shell
+						}
+						region.Clear()
+						if activeRestore != nil {
+							activeRestore()
+							activeRestore = nil
+						}
+						execErr := mgr.Exec(ctx, engName, container.InteractiveShellCommand(shell, true))
 						if makeRaw != nil {
 							if newRestore, err := makeRaw(); err == nil {
-								restore = newRestore
+								activeRestore = newRestore
 							}
 						}
 						if execErr != nil {
@@ -537,9 +569,6 @@ func uiMaxRows(rows int, showInfo, hasFilterBar bool) int {
 		reserved += 6
 	}
 	maxRows := rows - reserved
-	if maxRows > 12 {
-		maxRows = 12
-	}
 	if maxRows < 1 {
 		maxRows = 1
 	}
@@ -685,7 +714,7 @@ func buildUILinesWithState(
 			tableRows[i] = []string{
 				th.Primary(engName),
 				styleState(th, c.State),
-				th.Muted(c.Image),
+				th.Muted(shortImageName(c.Image)),
 				th.Muted(profStr),
 				th.Muted(featStr),
 				th.Muted(ipStr),
@@ -726,6 +755,7 @@ func buildUILinesWithState(
 				prefix = "› "
 				if th.Color() {
 					prefix = th.Accent("› ")
+					rowLine = th.Surface(tui.StripANSI(rowLine))
 				}
 			}
 			lines = append(lines, tui.Truncate(prefix+rowLine, cols))
@@ -780,9 +810,12 @@ func buildUILinesWithState(
 			detail = fmt.Sprintf("[%d-%d/%d]  %s", st.offset+1, end, len(list), detail)
 		}
 		if st.statusMsg != "" {
-			detail += "  [" + st.statusMsg + "]"
-		}
-		if th.Color() {
+			if th.Color() {
+				detail = th.Accent("["+st.statusMsg+"]") + "  " + th.Dim(detail)
+			} else {
+				detail = "[" + st.statusMsg + "]  " + detail
+			}
+		} else if th.Color() {
 			detail = th.Dim(detail)
 		}
 	}
@@ -821,6 +854,15 @@ func buildUILinesWithState(
 	}
 
 	return lines
+}
+
+func shortImageName(img string) string {
+	for _, prefix := range []string{"ghcr.io/structuredstanza/aits-", "localhost/aits/"} {
+		if strings.HasPrefix(img, prefix) {
+			return strings.TrimPrefix(img, prefix)
+		}
+	}
+	return img
 }
 
 func containerFeatures(c runtime.ContainerInfo) string {

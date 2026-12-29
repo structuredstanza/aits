@@ -147,6 +147,9 @@ class SidecarServerTests(unittest.TestCase):
         status, data = self._request("GET", "/v1/health")
         self.assertEqual(status, 200)
         self.assertEqual(data["status"], "ok")
+        self.assertTrue(data["ready"])
+        self.assertEqual(data["model"], f"mock-{server.HEAD_INDIRECT_PI}.onnx")
+        self.assertEqual(data["backend"], "mockclassifierbackend")
         self.assertEqual(data["socket"], self.sock_path)
         self.assertEqual(
             data["loaded_heads"],
@@ -154,6 +157,33 @@ class SidecarServerTests(unittest.TestCase):
         )
         self.assertIn(server.HEAD_INDIRECT_PI, data["models"])
         self.assertGreater(data["rss_mb"], 0.0)
+
+    def test_health_endpoint_not_ready_when_no_heads_loaded(self) -> None:
+        empty_sock = os.path.join(self.tmpdir.name, "empty-judge.sock")
+        empty_srv = server.ThreadingUnixHTTPServer(
+            socket_path=empty_sock,
+            backend=MockClassifierBackend(enabled_heads=[]),
+            verbose=False,
+        )
+        t = threading.Thread(
+            target=empty_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True
+        )
+        t.start()
+        try:
+            conn = UnixHTTPConnection(empty_sock)
+            try:
+                conn.request("GET", "/v1/health")
+                resp = conn.getresponse()
+                data = json.loads(resp.read().decode("utf-8"))
+            finally:
+                conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertFalse(data["ready"])
+            self.assertEqual(data["model"], "")
+        finally:
+            empty_srv.shutdown()
+            empty_srv.server_close()
+            t.join(timeout=2.0)
 
     def test_classify_allow_ask_deny_calibrated_pi(self) -> None:
         # ALLOW
@@ -258,14 +288,22 @@ class SidecarServerTests(unittest.TestCase):
         self.assertEqual(len(chunks), 1)
         self.assertEqual(chunks[0][0], short)
 
-        # Very long sequence covers leading windows plus the final tail window
-        long_ids = list(range(1800))
-        long_mask = [1] * 1800
+        # Very long sequence covers leading windows plus the final tail window,
+        # preserving [CLS] at token 0 and [SEP] at end on EVERY chunk 0..N-1.
+        long_ids = [101] + list(range(1000, 2798)) + [102]
+        long_mask = [1] * len(long_ids)
         chunks = server.chunk_token_ids(long_ids, long_mask, chunk_size=384, stride=256, max_chunks=4)
         self.assertEqual(len(chunks), 4)
-        self.assertEqual(chunks[0][0][0], 0)
-        self.assertEqual(chunks[-1][0][-1], 1799)
-        self.assertEqual(len(chunks[-1][0]), 384)
+        for idx, (c_ids, c_mask) in enumerate(chunks):
+            self.assertEqual(len(c_ids), 384, f"chunk {idx} length mismatch")
+            self.assertEqual(len(c_mask), 384, f"chunk {idx} mask length mismatch")
+            self.assertEqual(c_ids[0], 101, f"chunk {idx} missing [CLS] at position 0")
+            self.assertEqual(c_ids[-1], 102, f"chunk {idx} missing [SEP] at final position")
+            self.assertEqual(c_mask[0], 1)
+            self.assertEqual(c_mask[-1], 1)
+        # First chunk starts with first interior token; last chunk ends with last interior token
+        self.assertEqual(chunks[0][0][1], 1000)
+        self.assertEqual(chunks[-1][0][-2], 2797)
 
 
 if __name__ == "__main__":

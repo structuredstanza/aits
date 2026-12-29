@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 )
@@ -74,6 +75,18 @@ func (rb *RingBuffer) ReadFrom(offset int64) (data string, nextOffset int64, tru
 	}
 	start := int(offset - rb.baseOff)
 	return string(rb.buf[start:]), rb.total, truncated
+}
+
+// JobSummary describes a background job returned by ListJobs.
+type JobSummary struct {
+	JobID     string   `json:"job_id"`
+	Container string   `json:"container"`
+	Command   string   `json:"command"`
+	State     JobState `json:"state"`
+	ExitCode  int      `json:"exit_code"`
+	ElapsedMs int64    `json:"elapsed_ms"`
+	StartedAt string   `json:"started_at"`
+	EndedAt   string   `json:"ended_at,omitempty"`
 }
 
 // JobPollResult is returned by PollJob.
@@ -149,7 +162,11 @@ func (jm *JobManager) StartJob(ctx context.Context, req ExecRequest) (string, er
 	}
 
 	timeout := jm.pool.ClampTimeout(req.Timeout)
-	jobCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	hostTimeout := timeout
+	if timeout > 0 {
+		hostTimeout = timeout + hostTimeoutGrace
+	}
+	jobCtx, cancel := context.WithTimeout(context.Background(), hostTimeout)
 
 	args := buildExecArgs(req.Container, req.WorkingDir, req.Command, timeout, req.Env...)
 
@@ -187,9 +204,11 @@ func (jm *JobManager) StartJob(ctx context.Context, req ExecRequest) (string, er
 		job.mu.Lock()
 		job.exitCode = exitCode
 		job.endedAt = time.Now().UTC()
+		elapsed := time.Since(job.startedAt)
 		if job.killed {
 			job.state = JobKilled
-		} else if errors.Is(jobCtx.Err(), context.DeadlineExceeded) {
+		} else if errors.Is(jobCtx.Err(), context.DeadlineExceeded) ||
+			(timeout > 0 && (exitCode == 124 || (exitCode == 137 && elapsed >= timeout))) {
 			job.state = JobTimedOut
 		} else if waitErr != nil || exitCode != 0 {
 			job.state = JobFailed
@@ -248,6 +267,50 @@ func (jm *JobManager) PollJob(jobID string, stdoutOffset, stderrOffset int64) (*
 		res.EndedAt = job.endedAt.Format(time.RFC3339)
 	}
 	return res, nil
+}
+
+// ListJobs returns a snapshot of all tracked background jobs ordered by start time.
+func (jm *JobManager) ListJobs() []JobSummary {
+	jm.mu.RLock()
+	jobs := make([]*backgroundJob, 0, len(jm.jobs))
+	for _, j := range jm.jobs {
+		jobs = append(jobs, j)
+	}
+	jm.mu.RUnlock()
+
+	now := time.Now().UTC()
+	out := make([]JobSummary, 0, len(jobs))
+	for _, j := range jobs {
+		j.mu.RLock()
+		end := now
+		endedAt := ""
+		if !j.endedAt.IsZero() {
+			end = j.endedAt
+			endedAt = j.endedAt.Format(time.RFC3339)
+		}
+		elapsed := end.Sub(j.startedAt).Milliseconds()
+		if elapsed < 0 {
+			elapsed = 0
+		}
+		out = append(out, JobSummary{
+			JobID:     j.id,
+			Container: j.container,
+			Command:   j.command,
+			State:     j.state,
+			ExitCode:  j.exitCode,
+			ElapsedMs: elapsed,
+			StartedAt: j.startedAt.Format(time.RFC3339),
+			EndedAt:   endedAt,
+		})
+		j.mu.RUnlock()
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].StartedAt != out[j].StartedAt {
+			return out[i].StartedAt < out[j].StartedAt
+		}
+		return out[i].JobID < out[j].JobID
+	})
+	return out
 }
 
 // KillJob terminates a running background job and its process group.

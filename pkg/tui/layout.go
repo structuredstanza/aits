@@ -56,18 +56,29 @@ func skipEscape(s string, i int) int {
 	}
 }
 
-// VisibleWidth returns the number of UTF-8 runes in s after stripping ANSI escapes.
-func VisibleWidth(s string) int {
-	return utf8.RuneCountInString(StripANSI(s))
+const tabExpansion = "    "
+
+func normalizeTabs(s string) string {
+	if !strings.ContainsRune(s, '\t') {
+		return s
+	}
+	return strings.ReplaceAll(s, "\t", tabExpansion)
 }
 
-// Truncate clamps s to at most maxCols visible runes, appending "…" if truncated,
-// while preserving ANSI sequences before the cutoff and emitting "\x1b[0m" if
-// any ANSI sequence was present so terminal styling never leaks.
+// VisibleWidth returns the number of visible columns in s after stripping ANSI
+// escapes and expanding tabs to spaces so inline region line math stays accurate.
+func VisibleWidth(s string) int {
+	return utf8.RuneCountInString(normalizeTabs(StripANSI(s)))
+}
+
+// Truncate clamps s to at most maxCols visible columns (expanding tabs to spaces),
+// appending "…" if truncated, while preserving ANSI sequences before the cutoff
+// and emitting "\x1b[0m" if any ANSI sequence was present so terminal styling never leaks.
 func Truncate(s string, maxCols int) string {
 	if maxCols <= 0 {
 		return ""
 	}
+	s = normalizeTabs(s)
 	if VisibleWidth(s) <= maxCols {
 		return s
 	}

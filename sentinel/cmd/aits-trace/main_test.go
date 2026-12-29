@@ -363,8 +363,11 @@ func TestVerifyOutputAndJSONPreservation(t *testing.T) {
 	if !strings.Contains(out.String(), "FAIL  1 events checked (1 hash-chained), ") {
 		t.Errorf("unexpected verify FAIL output: %q", out.String())
 	}
-	if !strings.Contains(errBuf.String(), "  - ") {
-		t.Errorf("expected indented error details on stderr, got %q", errBuf.String())
+	if !strings.Contains(out.String(), "  - ") {
+		t.Errorf("expected indented error details on stdout, got %q", out.String())
+	}
+	if errBuf.Len() != 0 {
+		t.Errorf("expected empty stderr on verify FAIL details, got %q", errBuf.String())
 	}
 }
 
@@ -422,12 +425,18 @@ func TestTUINonTTYDegradationAndState(t *testing.T) {
 		}
 	}
 
-	// Quit keys.
+	// Quit keys: Esc clears active filter first before quitting on next Esc.
 	if !st.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'q'}, 10) {
 		t.Error("expected 'q' to quit")
 	}
+	if st.handleKey(tui.Key{Kind: tui.KeyEsc}, 10) {
+		t.Error("expected first Esc with active filter to clear filter, not quit")
+	}
+	if st.filter != "" || len(st.events) != 2 {
+		t.Fatalf("expected active filter cleared and all 2 events restored, got filter=%q events=%d", st.filter, len(st.events))
+	}
 	if !st.handleKey(tui.Key{Kind: tui.KeyEsc}, 10) {
-		t.Error("expected Esc to quit")
+		t.Error("expected second Esc after filter cleared to quit")
 	}
 	if !st.handleKey(tui.Key{Kind: tui.KeyCtrlC}, 10) {
 		t.Error("expected Ctrl-C to quit")
@@ -835,5 +844,105 @@ func TestCLIRecordVerifyQueryAndTUIAgentID(t *testing.T) {
 	detailView := strings.Join(st.renderLines(120, 24, tui.PlainTheme()), "\n")
 	if !strings.Contains(detailView, "Agent") || !strings.Contains(detailView, "agent-recon-1") {
 		t.Errorf("expected Agent in TUI detail view, got:\n%s", detailView)
+	}
+}
+
+func TestTUINewlineSanitizationRowCapHeaderAgentFlagAndErrorBanner(t *testing.T) {
+	tmp := t.TempDir()
+	logPath := filepath.Join(tmp, "logs.json")
+
+	var out, errBuf bytes.Buffer
+	for i := 0; i < 20; i++ {
+		rawCmd := "echo cmd-" + strings.Repeat("x", i%3+1)
+		agent := "agent-a"
+		if i == 19 {
+			rawCmd = "echo line1\nline2\r\n\tline3"
+			agent = "agent-b"
+		}
+		if code := run([]string{
+			"record",
+			"--raw", rawCmd,
+			"--container", "box1",
+			"--agent-id", agent,
+			"--opsec-noise-score", "55",
+			"--log-file", logPath,
+			"--hash-chain",
+		}, &out, &errBuf); code != 0 {
+			t.Fatalf("record %d failed", i)
+		}
+	}
+
+	// 1. tui --agent-id filters non-TTY output and renderQueryTable includes NOISE + AGENT columns at width 120.
+	t.Setenv("COLUMNS", "120")
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"tui", "--log-file", logPath, "--agent-id", "agent-b"}, &out, &errBuf); code != 0 {
+		t.Fatalf("tui --agent-id failed: code=%d err=%q", code, errBuf.String())
+	}
+	tableOut := out.String()
+	for _, want := range []string{"NOISE", "AGENT", "agent-b", "N:55", "echo line1 line2  line3"} {
+		if !strings.Contains(tableOut, want) {
+			t.Errorf("expected %q in tui --agent-id query table, got:\n%s", want, tableOut)
+		}
+	}
+
+	// 2. Interactive TUI: no hardcoded 12-row cap on tall terminal, column header present, zero raw \n/\r/\t in rendered lines.
+	st := &tuiState{logFile: logPath, followTail: true, showDetail: true}
+	st.reload(true)
+	if maxR := st.maxVisibleRows(40); maxR <= 12 {
+		t.Fatalf("expected maxVisibleRows(40) > 12 without hardcoded cap, got %d", maxR)
+	}
+	lines := st.renderLines(120, 40, tui.PlainTheme())
+	joined := strings.Join(lines, "\n")
+	for _, hdr := range []string{"TIME", "EXIT", "NOISE", "CONTAINER", "COMMAND", "ARTIFACT"} {
+		if !strings.Contains(lines[2], hdr) {
+			t.Errorf("expected column header %q in line 2 %q", hdr, lines[2])
+		}
+	}
+	if !strings.Contains(joined, "[1-20/20]") {
+		t.Errorf("expected all 20 rows visible on 40-row terminal, got:\n%s", joined)
+	}
+	for i, line := range lines {
+		if strings.ContainsAny(line, "\r\n\t") {
+			t.Errorf("line %d contains unsanitized control char: %q", i, line)
+		}
+		if vw := tui.VisibleWidth(line); vw > 120 {
+			t.Errorf("line %d exceeds width 120 (%d): %q", i, vw, line)
+		}
+	}
+
+	// 3. 'g' jumps to top, 'G' jumps to tail, 'c' clears active filter.
+	st.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'g'}, 20)
+	if st.cursor != 0 || st.followTail {
+		t.Fatalf("expected 'g' to jump to top (cursor=0, followTail=false), got cursor=%d follow=%v", st.cursor, st.followTail)
+	}
+	st.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'G'}, 20)
+	if st.cursor != 19 || !st.followTail {
+		t.Fatalf("expected 'G' to jump to tail (cursor=19, followTail=true), got cursor=%d follow=%v", st.cursor, st.followTail)
+	}
+	st.agentID = "agent-b"
+	st.reload(false)
+	if len(st.events) != 1 {
+		t.Fatalf("expected 1 event for agent-b, got %d", len(st.events))
+	}
+	st.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'c'}, 20)
+	if st.agentID != "" || len(st.events) != 20 {
+		t.Fatalf("expected 'c' to clear filter and restore 20 events, got agentID=%q len=%d", st.agentID, len(st.events))
+	}
+
+	// 4. Corrupt log line displays reload/parse error in status bar.
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o640)
+	if err != nil {
+		t.Fatalf("open log for corruption test: %v", err)
+	}
+	_, _ = f.WriteString("{not valid json\n")
+	_ = f.Close()
+	st.reload(false)
+	if st.loadErr == nil {
+		t.Fatal("expected loadErr on corrupt NDJSON line")
+	}
+	errView := strings.Join(st.renderLines(120, 24, tui.PlainTheme()), "\n")
+	if !strings.Contains(errView, "ERR:") {
+		t.Errorf("expected visible ERR: status bar on parse error, got:\n%s", errView)
 	}
 }

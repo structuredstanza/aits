@@ -144,11 +144,35 @@ function buildAllowedHosts(configuredHost, port) {
  * @param {Record<string, string>} [extraHeaders]
  */
 function sendJson(res, status, payload, extraHeaders) {
-  res.writeHead(status, Object.assign({ 'Content-Type': 'application/json; charset=utf-8' }, extraHeaders));
+  res.writeHead(
+    status,
+    Object.assign(
+      {
+        'Content-Type': 'application/json; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff'
+      },
+      extraHeaders
+    )
+  );
   res.end(JSON.stringify(payload));
 }
 
+/**
+ * Constant-time session token verification for POST /api/message.
+ * @param {string} expected
+ * @param {string | string[] | undefined} provided
+ * @returns {boolean}
+ */
+function verifySessionToken(expected, provided) {
+  if (typeof provided !== 'string' || !provided) return false;
+  const a = Buffer.from(expected, 'utf8');
+  const b = Buffer.from(provided, 'utf8');
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
 function createStandaloneServer(opts) {
+  const sessionToken = crypto.randomBytes(32).toString('hex');
   const aitsHome = opts.aitsHome || path.join(os.homedir(), '.aits');
   const secretStore = new FileSecretStore(path.join(aitsHome, 'bench-keys.json'));
   const core = new BenchCore({
@@ -197,10 +221,21 @@ function createStandaloneServer(opts) {
           "default-src 'none'; connect-src 'self';"
         )
         .replace(
+          '<title>AITS Bench Cockpit</title>',
+          `<meta name="aits-bench-token" content="${sessionToken}">\n  <title>AITS Bench Cockpit</title>`
+        )
+        .replace(
           `<script nonce="${nonce}" src="/media/bench.js"></script>`,
           `<script nonce="${nonce}" src="/media/web-bridge.js"></script>\n  <script nonce="${nonce}" src="/media/bench.js"></script>`
         );
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      const httpCsp = `default-src 'none'; connect-src 'self'; style-src 'self'; script-src 'nonce-${nonce}'; img-src 'self' data:; frame-ancestors 'none';`;
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Frame-Options': 'DENY',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': httpCsp
+      });
       res.end(standaloneHtml);
       return;
     }
@@ -210,11 +245,14 @@ function createStandaloneServer(opts) {
       const filePath = path.join(studioRoot, 'media', rel);
       if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
         const ext = path.extname(filePath);
-        res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+        res.writeHead(200, {
+          'Content-Type': MIME[ext] || 'application/octet-stream',
+          'X-Content-Type-Options': 'nosniff'
+        });
         res.end(fs.readFileSync(filePath));
         return;
       }
-      res.writeHead(404);
+      res.writeHead(404, { 'X-Content-Type-Options': 'nosniff' });
       res.end('Not found');
       return;
     }
@@ -227,6 +265,11 @@ function createStandaloneServer(opts) {
           sendJson(res, 403, { error: 'Forbidden origin' });
           return;
         }
+      }
+
+      if (!verifySessionToken(sessionToken, req.headers['x-aits-token'])) {
+        sendJson(res, 401, { error: 'Missing or invalid session token' });
+        return;
       }
 
       const contentType = String(req.headers['content-type'] || '').trim().toLowerCase();

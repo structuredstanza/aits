@@ -169,7 +169,7 @@ func (c *Collector) PollOnce(ctx context.Context) {
 				ipStr := s.RemoteIP.String()
 				st.destIPs[ipStr] = now
 				st.destPorts[s.RemotePort] = now
-				connKey := fmt.Sprintf("%s:%s:%d", s.Proto, ipStr, s.RemotePort)
+				connKey := fmt.Sprintf("%s:%d->%s:%d#%s", s.Proto, s.LocalPort, ipStr, s.RemotePort, s.Inode)
 				st.conns[connKey] = now
 				if SensitivePorts[s.RemotePort] {
 					st.sensConns[connKey] = now

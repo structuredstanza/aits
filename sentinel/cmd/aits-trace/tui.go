@@ -64,6 +64,15 @@ func formatDuration(ms int64) string {
 	return d.String()
 }
 
+var singleLineReplacer = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ", "\t", " ")
+
+func sanitizeSingleLine(s string) string {
+	if !strings.ContainsAny(s, "\r\n\t") {
+		return s
+	}
+	return singleLineReplacer.Replace(s)
+}
+
 func renderQueryTable(events []event.Event, width int, theme tui.Theme) string {
 	if width <= 0 {
 		width = 80
@@ -77,9 +86,11 @@ func renderQueryTable(events []event.Event, width int, theme tui.Theme) string {
 	cols := []tui.Column{
 		{Header: "TIME", Priority: tui.P0, MinWidth: timeMin},
 		{Header: "EXIT", Priority: tui.P0, MinWidth: 4, RightAlign: true},
-		{Header: "CONTAINER", Priority: tui.P1, MinWidth: 9, MaxWidth: 18},
+		{Header: "NOISE", Priority: tui.P1, MinWidth: 5, MaxWidth: 5},
+		{Header: "CONTAINER", Priority: tui.P1, MinWidth: 9, MaxWidth: 16},
+		{Header: "AGENT", Priority: tui.P2, MinWidth: 5, MaxWidth: 14},
 		{Header: "DUR", Priority: tui.P2, MinWidth: 5, MaxWidth: 10, RightAlign: true},
-		{Header: "COMMAND", Priority: tui.P0, MinWidth: 36},
+		{Header: "COMMAND", Priority: tui.P0, MinWidth: 24},
 		{Header: "ARTIFACT", Priority: tui.P1, MinWidth: 8, MaxWidth: 16},
 	}
 
@@ -92,17 +103,25 @@ func renderQueryTable(events []event.Event, width int, theme tui.Theme) string {
 			exitStr = theme.Err(exitStr)
 		}
 
-		cont := ev.ContainerName
+		_, noiseStr := formatNoiseBadge(ev.OpsecNoiseScore, theme)
+
+		cont := sanitizeSingleLine(ev.ContainerName)
 		if cont == "" {
 			cont = "-"
+		}
+
+		agent := sanitizeSingleLine(ev.AgentID)
+		if agent == "" {
+			agent = "-"
 		}
 
 		cmd := ev.RawCommand
 		if cmd == "" {
 			cmd = ev.ResolvedCommand
 		}
+		cmd = sanitizeSingleLine(cmd)
 
-		art := ev.ArtifactID
+		art := sanitizeSingleLine(ev.ArtifactID)
 		if art == "" {
 			art = "-"
 		}
@@ -110,7 +129,9 @@ func renderQueryTable(events []event.Event, width int, theme tui.Theme) string {
 		rows = append(rows, []string{
 			formatEventTime(ev.TimestampStart, compact),
 			exitStr,
+			noiseStr,
 			cont,
+			agent,
 			formatDuration(ev.DurationMS),
 			cmd,
 			art,
@@ -131,6 +152,7 @@ type tuiState struct {
 	logFile       string
 	filter        string
 	container     string
+	agentID       string
 	exitCode      *int
 	nonZeroOnly   bool
 	artifactsOnly bool
@@ -143,6 +165,7 @@ type tuiState struct {
 	filterBuf []rune
 
 	events    []event.Event
+	loadErr   error
 	verifyRes *event.VerifyResult
 	verifyErr error
 
@@ -198,6 +221,7 @@ func (s *tuiState) reload(reverify bool) {
 	f := event.Filter{
 		Query:         s.filter,
 		Container:     s.container,
+		AgentID:       s.agentID,
 		ArtifactsOnly: s.artifactsOnly,
 	}
 	if !s.nonZeroOnly && s.exitCode != nil {
@@ -206,6 +230,7 @@ func (s *tuiState) reload(reverify bool) {
 	}
 
 	events, err := event.Query(s.logFile, f)
+	s.loadErr = err
 	if err == nil {
 		if s.nonZeroOnly {
 			filtered := make([]event.Event, 0, len(events))
@@ -235,6 +260,10 @@ func (s *tuiState) reload(reverify bool) {
 func (s *tuiState) reloadIfChanged() bool {
 	info, err := os.Stat(s.logFile)
 	if err != nil {
+		if s.loadErr == nil || s.loadErr.Error() != err.Error() {
+			s.loadErr = err
+			return true
+		}
 		return false
 	}
 	if s.hasStat && info.Size() == s.lastSize && info.ModTime().Equal(s.lastModTime) {
@@ -245,18 +274,36 @@ func (s *tuiState) reloadIfChanged() bool {
 }
 
 func (s *tuiState) maxVisibleRows(termRows int) int {
-	overhead := 4
+	overhead := 5 // title + top rule + column header + bottom rule + footer
 	if s.showDetail {
 		overhead += 6
 	}
-	n := termRows - overhead
-	if n > 12 {
-		n = 12
+	if s.filtering {
+		overhead++
 	}
+	if s.loadErr != nil {
+		overhead++
+	}
+	n := termRows - overhead
 	if n < 4 {
 		n = 4
 	}
 	return n
+}
+
+func (s *tuiState) hasActiveFilters() bool {
+	return s.filter != "" || s.nonZeroOnly || s.artifactsOnly || s.container != "" || s.agentID != "" || s.exitCode != nil
+}
+
+func (s *tuiState) clearFilters(maxRows int) {
+	s.filter = ""
+	s.nonZeroOnly = false
+	s.artifactsOnly = false
+	s.container = ""
+	s.agentID = ""
+	s.exitCode = nil
+	s.reload(false)
+	s.syncViewport(maxRows)
 }
 
 func (s *tuiState) moveCursor(delta int, maxRows int) {
@@ -317,6 +364,10 @@ func (s *tuiState) handleKey(k tui.Key, maxRows int) (quit bool) {
 			s.showDetail = false
 			return false
 		}
+		if s.hasActiveFilters() {
+			s.clearFilters(maxRows)
+			return false
+		}
 		return true
 	case tui.KeyEnter:
 		s.showDetail = !s.showDetail
@@ -346,12 +397,20 @@ func (s *tuiState) handleKey(k tui.Key, maxRows int) (quit bool) {
 			s.moveCursor(-1, maxRows)
 		case 'j':
 			s.moveCursor(1, maxRows)
+		case 'g':
+			s.followTail = false
+			s.cursor = 0
+			s.syncViewport(maxRows)
 		case 'G':
 			s.followTail = true
 			if len(s.events) > 0 {
 				s.cursor = len(s.events) - 1
 			}
 			s.syncViewport(maxRows)
+		case 'c':
+			if s.hasActiveFilters() {
+				s.clearFilters(maxRows)
+			}
 		case 'i':
 			s.showDetail = !s.showDetail
 		case '/':
@@ -427,7 +486,10 @@ func (s *tuiState) renderLines(cols, rows int, theme tui.Theme) []string {
 	var parts []string
 	parts = append(parts, theme.Bold("aits-trace tui"), chainStr)
 	if !compact || s.filter != "" {
-		parts = append(parts, fmt.Sprintf("filter:%q", s.filter))
+		parts = append(parts, fmt.Sprintf("filter:%q", sanitizeSingleLine(s.filter)))
+	}
+	if s.agentID != "" {
+		parts = append(parts, theme.Accent("agent:"+sanitizeSingleLine(s.agentID)))
 	}
 	if s.nonZeroOnly {
 		parts = append(parts, theme.Warn("[exit!=0]"))
@@ -436,9 +498,29 @@ func (s *tuiState) renderLines(cols, rows int, theme tui.Theme) []string {
 		parts = append(parts, theme.Accent("[artifacts]"))
 	}
 
+	artColWidth := 14
+	if compact {
+		artColWidth = 10
+	}
+	fixedCols := 2 + 9 + 2 + 4 + 2 + 5 + 2 + 12 + 2 + 2 + artColWidth
+	cmdWidth := cols - fixedCols
+	if cmdWidth < 10 {
+		cmdWidth = 10
+	}
+
+	colHeader := fmt.Sprintf("  %s  %s  %s  %s  %s  %s",
+		tui.PadRight("TIME", 9),
+		tui.PadLeft("EXIT", 4),
+		tui.PadRight("NOISE", 5),
+		tui.PadRight("CONTAINER", 12),
+		tui.PadRight("COMMAND", cmdWidth),
+		"ARTIFACT",
+	)
+
 	lines := []string{
 		tui.Truncate(strings.Join(parts, "  "), cols),
 		tui.Rule(cols, theme),
+		tui.Truncate(theme.Dim(colHeader), cols),
 	}
 
 	maxRows := s.maxVisibleRows(rows)
@@ -462,9 +544,9 @@ func (s *tuiState) renderLines(cols, rows int, theme tui.Theme) []string {
 				prefix = theme.Accent("› ")
 			}
 
-			timeStr := formatEventTime(ev.TimestampStart, true)
+			timeStr := tui.PadRight(formatEventTime(ev.TimestampStart, true), 9)
 			exitRaw := strconv.Itoa(ev.ExitCode)
-			exitPadded := tui.PadLeft(exitRaw, 3)
+			exitPadded := tui.PadLeft(exitRaw, 4)
 			exitStr := exitPadded
 			if ev.ExitCode == 0 {
 				exitStr = theme.Ok(exitPadded)
@@ -473,8 +555,11 @@ func (s *tuiState) renderLines(cols, rows int, theme tui.Theme) []string {
 			}
 
 			noiseRaw, noiseStr := formatNoiseBadge(ev.OpsecNoiseScore, theme)
+			if pad := 5 - tui.VisibleWidth(noiseRaw); pad > 0 {
+				noiseStr += strings.Repeat(" ", pad)
+			}
 
-			cont := ev.ContainerName
+			cont := sanitizeSingleLine(ev.ContainerName)
 			if cont == "" {
 				cont = "-"
 			}
@@ -482,22 +567,18 @@ func (s *tuiState) renderLines(cols, rows int, theme tui.Theme) []string {
 
 			artRaw := "-"
 			if ev.ArtifactID != "" {
-				artRaw = "[" + tui.Truncate(ev.ArtifactID, 12) + "]"
+				artRaw = "[" + tui.Truncate(sanitizeSingleLine(ev.ArtifactID), artColWidth-2) + "]"
 			}
 			artStr := theme.Dim(artRaw)
 			if ev.ArtifactID != "" {
 				artStr = theme.Accent(artRaw)
 			}
 
-			fixed := 2 + tui.VisibleWidth(timeStr) + 2 + tui.VisibleWidth(exitPadded) + 2 + tui.VisibleWidth(noiseRaw) + 2 + 12 + 2 + 2 + tui.VisibleWidth(artRaw)
-			cmdWidth := cols - fixed
-			if cmdWidth < 10 {
-				cmdWidth = 10
-			}
 			cmd := ev.RawCommand
 			if cmd == "" {
 				cmd = ev.ResolvedCommand
 			}
+			cmd = sanitizeSingleLine(cmd)
 			cmdStr := tui.PadRight(tui.Truncate(cmd, cmdWidth), cmdWidth)
 			if selected {
 				cmdStr = theme.Primary(cmdStr)
@@ -520,20 +601,20 @@ func (s *tuiState) renderLines(cols, rows int, theme tui.Theme) []string {
 		if cmd == "" {
 			cmd = "-"
 		}
-		lines = append(lines, tui.KVLine("Command", cmd, 8, cols, theme))
+		lines = append(lines, tui.KVLine("Command", sanitizeSingleLine(cmd), 8, cols, theme))
 		if ev.ResolvedCommand != "" && ev.ResolvedCommand != ev.RawCommand {
-			lines = append(lines, tui.KVLine("Resolved", ev.ResolvedCommand, 8, cols, theme))
+			lines = append(lines, tui.KVLine("Resolved", sanitizeSingleLine(ev.ResolvedCommand), 8, cols, theme))
 		}
 
-		cont := ev.ContainerName
+		cont := sanitizeSingleLine(ev.ContainerName)
 		if cont == "" {
 			cont = "-"
 		}
-		shell := ev.ShellType
+		shell := sanitizeSingleLine(ev.ShellType)
 		if shell == "" {
 			shell = "-"
 		}
-		cwd := ev.CWD
+		cwd := sanitizeSingleLine(ev.CWD)
 		if cwd == "" {
 			cwd = "-"
 		}
@@ -544,7 +625,7 @@ func (s *tuiState) renderLines(cols, rows int, theme tui.Theme) []string {
 		if ev.OpsecDecisionID != "" || ev.OpsecNoiseScore > 0 {
 			var op []string
 			if ev.OpsecDecisionID != "" {
-				op = append(op, "decision="+ev.OpsecDecisionID)
+				op = append(op, "decision="+sanitizeSingleLine(ev.OpsecDecisionID))
 			}
 			if ev.OpsecNoiseScore > 0 || ev.OpsecDecisionID != "" {
 				op = append(op, fmt.Sprintf("noise=%d", ev.OpsecNoiseScore))
@@ -553,10 +634,10 @@ func (s *tuiState) renderLines(cols, rows int, theme tui.Theme) []string {
 		}
 
 		if ev.ArtifactID != "" {
-			lines = append(lines, tui.KVLine("Artifact", ev.ArtifactID, 8, cols, theme))
+			lines = append(lines, tui.KVLine("Artifact", sanitizeSingleLine(ev.ArtifactID), 8, cols, theme))
 		}
 		if ev.AgentID != "" {
-			lines = append(lines, tui.KVLine("Agent", ev.AgentID, 8, cols, theme))
+			lines = append(lines, tui.KVLine("Agent", sanitizeSingleLine(ev.AgentID), 8, cols, theme))
 		}
 
 		hashStr := fmt.Sprintf("event=%s  prev=%s", shortHash(ev.EventHash), shortHash(ev.PrevEventHash))
@@ -564,8 +645,13 @@ func (s *tuiState) renderLines(cols, rows int, theme tui.Theme) []string {
 	}
 
 	if s.filtering {
-		prompt := fmt.Sprintf("Filter> %s_  %s", string(s.filterBuf), theme.Dim("[Enter:apply  Esc:cancel]"))
+		prompt := fmt.Sprintf("Filter> %s_  %s", sanitizeSingleLine(string(s.filterBuf)), theme.Dim("[Enter:apply  Esc:cancel]"))
 		lines = append(lines, tui.Truncate(prompt, cols))
+	}
+
+	if s.loadErr != nil {
+		errLine := theme.Err("ERR: " + sanitizeSingleLine(s.loadErr.Error()))
+		lines = append(lines, tui.Truncate(errLine, cols))
 	}
 
 	rangeLabel := "[0-0/0]"
@@ -576,9 +662,9 @@ func (s *tuiState) renderLines(cols, rows int, theme tui.Theme) []string {
 	if s.followTail {
 		followBadge = theme.Ok("[FOLLOW]")
 	}
-	hints := "[Enter/i:detail  /:filter  e:err  a:art  v:verify  G:tail  r:refresh  q:quit]"
+	hints := "[Enter/i:detail  /:filter  c:clear  e:err  a:art  v:verify  g/G:top/tail  r:refresh  q:quit]"
 	if compact {
-		hints = "[i:detail /:filt e:err a:art v:ver G:tail r:ref q:quit]"
+		hints = "[i:det /:filt c:clr e:err a:art v:ver g/G q:quit]"
 	}
 	footer := fmt.Sprintf("%s  %s  %s", theme.Dim(rangeLabel), followBadge, theme.Dim(hints))
 	lines = append(lines, tui.Truncate(footer, cols))
@@ -593,6 +679,7 @@ func runTUI(args []string, stdout, stderr io.Writer) int {
 	logFile := fs.String("log-file", envOrDefault("AITS_SENTINEL_LOG", defaultLogFile), "path to NDJSON log file")
 	filterStr := fs.String("filter", "", "substring or regex filter")
 	container := fs.String("container", "", "filter by container name")
+	agentID := fs.String("agent-id", "", "filter by agent ID")
 	var exitCodeFlag optionalInt
 	fs.Var(&exitCodeFlag, "exit-code", "filter by exact exit code")
 	artifactsOnly := fs.Bool("artifacts-only", false, "only show events with an artifact_id")
@@ -605,6 +692,7 @@ func runTUI(args []string, stdout, stderr io.Writer) int {
 		logFile:       *logFile,
 		filter:        *filterStr,
 		container:     *container,
+		agentID:       *agentID,
 		artifactsOnly: *artifactsOnly,
 		followTail:    true,
 	}
@@ -618,6 +706,7 @@ func runTUI(args []string, stdout, stderr io.Writer) int {
 		f := event.Filter{
 			Query:         state.filter,
 			Container:     state.container,
+			AgentID:       state.agentID,
 			ArtifactsOnly: state.artifactsOnly,
 			ExitCode:      state.exitCode,
 		}

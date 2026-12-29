@@ -343,7 +343,7 @@ func TestStart_EphemeralAutoPullAndCleanup(t *testing.T) {
 func TestInteractiveShellCommand_SafeQuotingAndTmuxShell(t *testing.T) {
 	payload := "$(touch /tmp/pwn)"
 	for _, useTmux := range []bool{false, true} {
-		cmd := interactiveShellCommand(payload, useTmux)
+		cmd := InteractiveShellCommand(payload, useTmux)
 		if len(cmd) != 5 || cmd[0] != "/bin/sh" || cmd[1] != "-c" || cmd[3] != "_" || cmd[4] != payload {
 			t.Fatalf("useTmux=%v unexpected argv: %#v", useTmux, cmd)
 		}
@@ -352,7 +352,7 @@ func TestInteractiveShellCommand_SafeQuotingAndTmuxShell(t *testing.T) {
 		}
 	}
 
-	zshCmd := interactiveShellCommand("/bin/zsh", true)
+	zshCmd := InteractiveShellCommand("/bin/zsh", true)
 	if len(zshCmd) != 5 || zshCmd[4] != "/bin/zsh" {
 		t.Fatalf("unexpected zsh tmux argv: %#v", zshCmd)
 	}

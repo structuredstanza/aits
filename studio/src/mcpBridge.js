@@ -3,6 +3,9 @@
 
 const { spawn } = require('node:child_process');
 const { EventEmitter } = require('node:events');
+const { StringDecoder } = require('node:string_decoder');
+
+const DEFAULT_MAX_BUFFER_BYTES = 4 * 1024 * 1024;
 
 /**
  * @typedef {object} MCPTransportMock
@@ -40,6 +43,9 @@ class MCPBridge extends EventEmitter {
     this.env = opts.env;
     this.cwd = opts.cwd;
     this.timeoutMs = typeof opts.timeoutMs === 'number' && opts.timeoutMs > 0 ? opts.timeoutMs : 30000;
+    this.maxBufferBytes = typeof opts.maxBufferBytes === 'number' && opts.maxBufferBytes > 0
+      ? opts.maxBufferBytes
+      : DEFAULT_MAX_BUFFER_BYTES;
     this.transport = opts.transport || null;
 
     /** @type {import('node:child_process').ChildProcess | null} */
@@ -49,8 +55,12 @@ class MCPBridge extends EventEmitter {
     /** @type {import('node:stream').Readable | null} */
     this._stdout = null;
     this._started = false;
+    /** @type {Promise<any> | null} */
+    this._startPromise = null;
     this._nextId = 1;
     this._buffer = '';
+    /** @type {StringDecoder | null} */
+    this._decoder = null;
     /** @type {Map<number, { resolve: (val: any) => void, reject: (err: Error) => void, timer: NodeJS.Timeout }>} */
     this._pending = new Map();
   }
@@ -70,12 +80,32 @@ class MCPBridge extends EventEmitter {
     if (this._started) {
       return { alreadyStarted: true };
     }
+    if (this._startPromise) {
+      return this._startPromise;
+    }
 
+    this._startPromise = this._doStart()
+      .then((res) => {
+        this._started = true;
+        return res;
+      })
+      .catch((err) => {
+        this._started = false;
+        throw err;
+      })
+      .finally(() => {
+        this._startPromise = null;
+      });
+
+    return this._startPromise;
+  }
+
+  /** @returns {Promise<any>} */
+  async _doStart() {
     if (this.transport && typeof this.transport.send === 'function') {
       if (typeof this.transport.start === 'function') {
         await this.transport.start();
       }
-      this._started = true;
       return this._handshake();
     }
 
@@ -83,7 +113,6 @@ class MCPBridge extends EventEmitter {
       this._stdin = this.transport.stdin;
       this._stdout = this.transport.stdout;
       this._attachStdout(this._stdout);
-      this._started = true;
       return this._handshake();
     }
 
@@ -100,7 +129,10 @@ class MCPBridge extends EventEmitter {
     child.on('error', (err) => {
       this._rejectAllPending(new Error(`MCP process error: ${err.message}`));
       this._started = false;
-      this.emit('error', err);
+      this._proc = null;
+      if (this.listenerCount('error') > 0) {
+        this.emit('error', err);
+      }
     });
 
     child.on('exit', (code, signal) => {
@@ -120,7 +152,6 @@ class MCPBridge extends EventEmitter {
       this._attachStdout(this._stdout);
     }
 
-    this._started = true;
     return this._handshake();
   }
 
@@ -224,6 +255,8 @@ class MCPBridge extends EventEmitter {
     this._stdin = null;
     this._stdout = null;
     this._buffer = '';
+    this._decoder = null;
+    this._startPromise = null;
   }
 
   /**
@@ -317,7 +350,17 @@ class MCPBridge extends EventEmitter {
     if (!this._started) {
       await this.start();
     }
+    return this._sendRequest(method, params, timeoutMs);
+  }
 
+  /**
+   * Sends a JSON-RPC 2.0 request directly without triggering `start()`.
+   * @param {string} method
+   * @param {any} [params]
+   * @param {number} [timeoutMs]
+   * @returns {Promise<any>}
+   */
+  async _sendRequest(method, params, timeoutMs) {
     const id = this._nextId++;
     const payload = {
       jsonrpc: '2.0',
@@ -382,7 +425,7 @@ class MCPBridge extends EventEmitter {
    * @returns {Promise<any>}
    */
   async _handshake() {
-    const initResult = await this.request('initialize', {
+    const initResult = await this._sendRequest('initialize', {
       protocolVersion: '2024-11-05',
       capabilities: {},
       clientInfo: {
@@ -428,8 +471,15 @@ class MCPBridge extends EventEmitter {
    * @param {import('node:stream').Readable} stream
    */
   _attachStdout(stream) {
+    this._decoder = new StringDecoder('utf8');
     stream.on('data', (chunk) => {
-      this._buffer += chunk.toString('utf8');
+      const text = Buffer.isBuffer(chunk) ? this._decoder.write(chunk) : String(chunk);
+      if (this._buffer.length + text.length > this.maxBufferBytes) {
+        this._buffer = '';
+        this._rejectAllPending(new Error(`MCP stdout buffer exceeded ${this.maxBufferBytes} bytes`));
+        return;
+      }
+      this._buffer += text;
       let idx;
       while ((idx = this._buffer.indexOf('\n')) !== -1) {
         const line = this._buffer.slice(0, idx).trim();

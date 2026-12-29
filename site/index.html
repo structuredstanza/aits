@@ -18,8 +18,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@300;400;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="assets/style.css?v=20261228c">
-  <script src="assets/app.js?v=20261228c" defer></script>
+  <link rel="stylesheet" href="assets/style.css?v=20261228d">
+  <script src="assets/app.js?v=20261228d" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -78,12 +78,12 @@
           <div class="install-bar" aria-label="Quick install command">
             <div class="install-bar-head">
               <div class="install-tabs" role="tablist" aria-label="Install method">
-                <button type="button" class="tab-chip is-active" role="tab" aria-selected="true" data-install-mode="build">Build &amp; Install</button>
-                <button type="button" class="tab-chip" role="tab" aria-selected="false" data-install-mode="launch">First Engagement</button>
+                <button type="button" class="tab-chip is-active" id="install-tab-build" role="tab" aria-selected="true" aria-controls="hero-install-panel" tabindex="0" data-install-mode="build">Build &amp; Install</button>
+                <button type="button" class="tab-chip" id="install-tab-launch" role="tab" aria-selected="false" aria-controls="hero-install-panel" tabindex="-1" data-install-mode="launch">First Engagement</button>
               </div>
               <button type="button" class="copy-btn" id="hero-copy-btn" data-copy-target="hero-install-cmd">Copy</button>
             </div>
-            <pre class="install-code"><code id="hero-install-cmd">git clone https://github.com/structuredstanza/aits.git &amp;&amp; cd aits &amp;&amp; make build &amp;&amp; make install</code></pre>
+            <pre class="install-code" id="hero-install-panel" role="tabpanel" aria-labelledby="install-tab-build" tabindex="0"><code id="hero-install-cmd">git clone https://github.com/structuredstanza/aits.git &amp;&amp; cd aits &amp;&amp; make build &amp;&amp; make install</code></pre>
           </div>
         </div>
 
@@ -254,30 +254,30 @@
 
         <!-- Active Product Switcher -->
         <div class="product-switcher product-switcher-5" role="tablist" aria-label="Available AITS products">
-          <button type="button" class="product-tab is-active" role="tab" aria-selected="true" data-product-tab="core">
+          <button type="button" class="product-tab is-active" id="tab-product-core" role="tab" aria-selected="true" aria-controls="product-core" tabindex="0" data-product-tab="core">
             <span class="product-tab-name">AITS Core</span>
             <span class="product-tab-desc">CLI, <code>aits up/down</code>, Fish HUD &amp; <code>aits ui</code></span>
           </button>
-          <button type="button" class="product-tab" role="tab" aria-selected="false" data-product-tab="mcp">
+          <button type="button" class="product-tab" id="tab-product-mcp" role="tab" aria-selected="false" aria-controls="product-mcp" tabindex="-1" data-product-tab="mcp">
             <span class="product-tab-name">AITS MCP</span>
             <span class="product-tab-desc">Sandboxed MCP, auto <code>opsec.sock</code> &amp; CaMeL taint</span>
           </button>
-          <button type="button" class="product-tab" role="tab" aria-selected="false" data-product-tab="trace">
+          <button type="button" class="product-tab" id="tab-product-trace" role="tab" aria-selected="false" aria-controls="product-trace" tabindex="-1" data-product-tab="trace">
             <span class="product-tab-name">AITS Trace</span>
             <span class="product-tab-desc">Sub-10ms NDJSON auditing, <code>aits-trace tui</code> &amp; SIEM</span>
           </button>
-          <button type="button" class="product-tab" role="tab" aria-selected="false" data-product-tab="bench">
+          <button type="button" class="product-tab" id="tab-product-bench" role="tab" aria-selected="false" aria-controls="product-bench" tabindex="-1" data-product-tab="bench">
             <span class="product-tab-name">AITS Bench</span>
             <span class="product-tab-desc"><code>.vsix</code> &amp; <code>aits-bench-web</code>, Rooms &amp; Target Map</span>
           </button>
-          <button type="button" class="product-tab" role="tab" aria-selected="false" data-product-tab="oracle">
+          <button type="button" class="product-tab" id="tab-product-oracle" role="tab" aria-selected="false" aria-controls="product-oracle" tabindex="-1" data-product-tab="oracle">
             <span class="product-tab-name">AITS Oracle</span>
             <span class="product-tab-desc">4,945-rule CLI KB, RE2 scrub &amp; ModernBERT ONNX</span>
           </button>
         </div>
 
         <!-- Panel 1: AITS Core -->
-        <article class="product-stage is-active" id="product-core" data-product-panel="core">
+        <article class="product-stage is-active" id="product-core" role="tabpanel" aria-labelledby="tab-product-core" data-product-panel="core">
           <div class="stage-grid">
             <div class="stage-col">
               <h3 class="stage-title">Layered Image Profiles</h3>
@@ -314,13 +314,13 @@
               <div class="stage-col-head">
                 <h3 class="stage-title">CLI Reference</h3>
                 <div class="cli-tabs" role="tablist" aria-label="CLI reference category">
-                  <button type="button" class="cli-tab is-active" role="tab" aria-selected="true" data-cli-tab="lifecycle">Lifecycle</button>
-                  <button type="button" class="cli-tab" role="tab" aria-selected="false" data-cli-tab="history">History (aih)</button>
-                  <button type="button" class="cli-tab" role="tab" aria-selected="false" data-cli-tab="profiles">Profiles</button>
+                  <button type="button" class="cli-tab is-active" id="tab-cli-lifecycle" role="tab" aria-selected="true" aria-controls="cli-panel-lifecycle" tabindex="0" data-cli-tab="lifecycle">Lifecycle</button>
+                  <button type="button" class="cli-tab" id="tab-cli-history" role="tab" aria-selected="false" aria-controls="cli-panel-history" tabindex="-1" data-cli-tab="history">History (aih)</button>
+                  <button type="button" class="cli-tab" id="tab-cli-profiles" role="tab" aria-selected="false" aria-controls="cli-panel-profiles" tabindex="-1" data-cli-tab="profiles">Profiles</button>
                 </div>
               </div>
 
-              <div class="cli-panel is-active" data-cli-panel="lifecycle">
+              <div class="cli-panel is-active" id="cli-panel-lifecycle" role="tabpanel" aria-labelledby="tab-cli-lifecycle" data-cli-panel="lifecycle">
                 <ul class="cmd-list">
                   <li><code>make up</code> / <code>make status</code> / <code>make down</code><span>Unified daemon stack (Oracle, MCP &amp; Bench Web)</span></li>
                   <li><code>aits up [name] [alias]</code> / <code>aits down [name] [--wipe]</code><span>Idempotent create/attach or clean stop + remove</span></li>
@@ -330,7 +330,7 @@
                 </ul>
               </div>
 
-              <div class="cli-panel" data-cli-panel="history">
+              <div class="cli-panel" id="cli-panel-history" role="tabpanel" aria-labelledby="tab-cli-history" data-cli-panel="history" hidden>
                 <ul class="cmd-list">
                   <li><code>aih add hosts --ip 10.10.10.10 -n dc01.acme.local -r dc</code><span>Record target host in 0600 workspace store</span></li>
                   <li><code>aih add creds -u jdoe -p 'Winter2026!' -d acme.local</code><span>Store engagement credential (flock-safe)</span></li>
@@ -340,7 +340,7 @@
                 </ul>
               </div>
 
-              <div class="cli-panel" data-cli-panel="profiles">
+              <div class="cli-panel" id="cli-panel-profiles" role="tabpanel" aria-labelledby="tab-cli-profiles" data-cli-panel="profiles" hidden>
                 <ul class="cmd-list">
                   <li><code>aits profile init internal-ad --source team</code><span>Scaffold a declarative engagement profile</span></li>
                   <li><code>aits profile validate team/internal-ad</code><span>Enforce schema &amp; reject inline secrets</span></li>
@@ -354,7 +354,7 @@
         </article>
 
         <!-- Panel 2: AITS MCP -->
-        <article class="product-stage" id="product-mcp" data-product-panel="mcp">
+        <article class="product-stage" id="product-mcp" role="tabpanel" aria-labelledby="tab-product-mcp" data-product-panel="mcp" hidden>
           <div class="stage-grid">
             <div class="stage-col">
               <h3 class="stage-title">Security Guardrails, Workflows &amp; Parsers</h3>
@@ -370,7 +370,7 @@
                 </div>
                 <div class="spec-row">
                   <code class="spec-key">CaMeL Taint</code>
-                  <span class="spec-val">Indirect prompt-injection quarantine with Haul 3 taint stamping (<code>taint_id</code>, <code>screen_status</code>, <code>get_taint_status</code>), per-agent <code>agent_id</code> tracking, and single-use <code>approval_id</code> gating</span>
+                  <span class="spec-val">Indirect prompt-injection quarantine with CaMeL taint separation &amp; stamping (<code>taint_id</code>, <code>screen_status</code>, <code>get_taint_status</code>), per-agent <code>agent_id</code> tracking, and single-use <code>approval_id</code> gating</span>
                 </div>
                 <div class="spec-row">
                   <code class="spec-key">Execution</code>
@@ -416,7 +416,7 @@
         </article>
 
         <!-- Panel 3: AITS Trace -->
-        <article class="product-stage" id="product-trace" data-product-panel="trace">
+        <article class="product-stage" id="product-trace" role="tabpanel" aria-labelledby="tab-product-trace" data-product-panel="trace" hidden>
           <div class="stage-grid">
             <div class="stage-col">
               <h3 class="stage-title">Command Auditing, Triggers &amp; SIEM Streaming</h3>
@@ -474,7 +474,7 @@
         </article>
 
         <!-- Panel 4: AITS Bench -->
-        <article class="product-stage" id="product-bench" data-product-panel="bench">
+        <article class="product-stage" id="product-bench" role="tabpanel" aria-labelledby="tab-product-bench" data-product-panel="bench" hidden>
           <div class="stage-grid">
             <div class="stage-col">
               <h3 class="stage-title">Integrated Hacking Environment (<code>.vsix</code> &amp; Standalone Web)</h3>
@@ -490,7 +490,7 @@
                 </div>
                 <div class="spec-row">
                   <code class="spec-key">Telemetry</code>
-                  <span class="spec-val">Haul 2 live runtime telemetry alerts (<code>RT:&lt;n&gt;!</code>) and Haul 3 multi-agent approval queue banner (<code>ASK:&lt;n&gt;</code>) for single-use tainted execution review</span>
+                  <span class="spec-val">Rootless runtime behavioral telemetry alerts (<code>RT:&lt;n&gt;!</code>) and multi-agent approval queue banner (<code>ASK:&lt;n&gt;</code>) for single-use tainted execution review</span>
                 </div>
                 <div class="spec-row">
                   <code class="spec-key">LLM OpSec</code>
@@ -518,6 +518,7 @@
               </p>
               <pre class="code-box"><code id="bench-config-snippet">{
   "aitsBench.mcpBinaryPath": "aits-mcp",
+  "aitsBench.opsecSocket": "~/.aits/opsec.sock",
   "aitsBench.defaultProvider": "ollama",
   "aitsBench.defaultModel": "qwen2.5-coder:14b",
   "aitsBench.ollamaUrl": "http://127.0.0.1:11434",
@@ -529,7 +530,7 @@
         </article>
 
         <!-- Panel 5: AITS Oracle -->
-        <article class="product-stage" id="product-oracle" data-product-panel="oracle">
+        <article class="product-stage" id="product-oracle" role="tabpanel" aria-labelledby="tab-product-oracle" data-product-panel="oracle" hidden>
           <div class="stage-grid">
             <div class="stage-col">
               <h3 class="stage-title">Fail-Closed OPSEC &amp; Cloud LLM Safety Layer</h3>
@@ -558,11 +559,11 @@
                 </div>
                 <div class="spec-row">
                   <code class="spec-key">Telemetry</code>
-                  <span class="spec-val">Haul 2 rootless container runtime telemetry via <code>/proc/&lt;pid&gt;/net/*</code> polling, <code>aits-oracle telemetry</code>, and live <code>RT:&lt;n&gt;!</code> alerts</span>
+                  <span class="spec-val">Rootless runtime behavioral telemetry via <code>/proc/&lt;pid&gt;/net/*</code> polling, <code>aits-oracle telemetry</code>, and live <code>RT:&lt;n&gt;!</code> alerts</span>
                 </div>
                 <div class="spec-row">
                   <code class="spec-key">CaMeL Policy</code>
-                  <span class="spec-val">Haul 3 CaMeL taint policy &amp; single-use approvals via <code>aits-oracle approvals [ls|approve|deny]</code>, <code>a</code>/<code>x</code> TUI hotkeys, and <code>ASK:&lt;n&gt;</code> HUD badge</span>
+                  <span class="spec-val">CaMeL taint separation &amp; single-use approvals via <code>aits-oracle approvals [ls|approve|deny]</code>, <code>a</code>/<code>x</code> TUI hotkeys, and <code>ASK:&lt;n&gt;</code> HUD badge</span>
                 </div>
               </div>
             </div>
@@ -640,7 +641,7 @@ network: bridge
 vpn_path: ~/vpns/lab-internal.ovpn
 gui: false
 desktop: false
-shell: /usr/bin/zsh
+shell: /usr/bin/fish
 log: true
 log_method: asciinema
 timezone: UTC

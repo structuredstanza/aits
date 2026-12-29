@@ -250,7 +250,7 @@ func runVerify(args []string, stdout, stderr io.Writer) int {
 			fmt.Fprintf(stdout, "%s  %d events checked (%d hash-chained), %d error(s)  %s\n",
 				theme.Badge("FAIL", "fail"), res.TotalEvents, res.HashChained, len(res.Errors), *logFile)
 			for _, e := range res.Errors {
-				fmt.Fprintf(stderr, "  - %s\n", e)
+				fmt.Fprintf(stdout, "  - %s\n", e)
 			}
 		}
 	}

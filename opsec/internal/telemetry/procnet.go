@@ -18,9 +18,11 @@ const (
 // SocketEntry is one parsed remote socket from /proc/<pid>/net/{tcp,tcp6,udp,udp6}.
 type SocketEntry struct {
 	Proto      string
+	LocalPort  uint16
 	RemoteIP   net.IP
 	RemotePort uint16
 	State      uint8
+	Inode      string
 }
 
 // ReadProcNetSockets reads non-loopback, non-listening remote sockets from a container PID's network namespace.
@@ -91,11 +93,18 @@ func parseProcNetTable(content, proto string, ipv6, isTCP bool) []SocketEntry {
 		if !ok || port == 0 || isIgnoredIP(ip) {
 			continue
 		}
+		_, localPort, _ := parseProcHexAddr(fields[1], ipv6)
+		inode := ""
+		if len(fields) >= 10 {
+			inode = fields[9]
+		}
 		out = append(out, SocketEntry{
 			Proto:      proto,
+			LocalPort:  localPort,
 			RemoteIP:   ip,
 			RemotePort: port,
 			State:      state,
+			Inode:      inode,
 		})
 	}
 	return out
@@ -148,9 +157,14 @@ func parseProcHexAddr(raw string, ipv6 bool) (net.IP, uint16, bool) {
 	return ip, uint16(portVal), true
 }
 
+var cloudIMDSIP = net.IPv4(169, 254, 169, 254)
+
 func isIgnoredIP(ip net.IP) bool {
 	if ip == nil {
 		return true
+	}
+	if ip.Equal(cloudIMDSIP) {
+		return false
 	}
 	return ip.IsLoopback() || ip.IsUnspecified() || ip.IsMulticast() || ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast()
 }

@@ -230,7 +230,8 @@ class BenchController extends BenchCore {
       defaultModel: config.get('defaultModel', 'llama3.1'),
       ollamaUrl: config.get('ollamaUrl', 'http://127.0.0.1:11434'),
       lmStudioUrl: config.get('lmStudioUrl', 'http://127.0.0.1:1234'),
-      redactCloud: config.get('redactCloudOutput', true)
+      redactCloud: config.get('redactCloudOutput', true),
+      refreshContainersOnReady: true
     });
 
     this.context = context;
@@ -256,6 +257,29 @@ class BenchController extends BenchCore {
     this.containersTree.refresh();
     this.projectsTree.refresh();
     this.killChainTree.refresh();
+  }
+
+  /**
+   * Applies live `aitsBench.*` workspace configuration updates without reloading the extension.
+   */
+  async applyConfiguration() {
+    const config = vscode.workspace.getConfiguration('aitsBench');
+    this.config = config;
+    this.defaultProvider = config.get('defaultProvider', 'ollama');
+    this.defaultModel = config.get('defaultModel', 'llama3.1');
+    if (!this.deps.mcpBridge && this.mcpBridge) {
+      this.mcpBridge.binaryPath = config.get('mcpBinaryPath', 'aits-mcp');
+    }
+    if (!this.deps.opsecClient && this.opsecClient && typeof this.opsecClient.setSocketPath === 'function') {
+      this.opsecClient.setSocketPath(config.get('opsecSocket', ''));
+    }
+    if (this.llmRouter) {
+      this.llmRouter.ollamaUrl = config.get('ollamaUrl', 'http://127.0.0.1:11434');
+      this.llmRouter.lmStudioUrl = config.get('lmStudioUrl', 'http://127.0.0.1:1234');
+      this.llmRouter.redactCloud = Boolean(config.get('redactCloudOutput', true));
+    }
+    await this.syncOracleStatus();
+    this.postState();
   }
 
   /** @param {{ projectId?: string, roomId?: string }} [focus] */
@@ -416,6 +440,16 @@ function activate(context, deps) {
     vscode.commands.registerCommand('aitsBench.setApiKey', (provider) => controller.setApiKeyCommand(provider)),
     vscode.commands.registerCommand('aitsBench.refresh', () => controller.refreshAll())
   );
+
+  if (vscode.workspace && typeof vscode.workspace.onDidChangeConfiguration === 'function') {
+    subscriptions.push(
+      vscode.workspace.onDidChangeConfiguration((e) => {
+        if (!e || typeof e.affectsConfiguration !== 'function' || e.affectsConfiguration('aitsBench')) {
+          controller.applyConfiguration().catch(() => {});
+        }
+      })
+    );
+  }
 
   return controller;
 }

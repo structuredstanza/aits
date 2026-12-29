@@ -124,6 +124,10 @@ func main() {
 	pool := exec.NewPool(*maxConcurrency, time.Duration(defaultTimeout), time.Duration(maxTimeout))
 	jobs := exec.NewJobManager(rt, pool, 256*1024)
 
+	transportMode := strings.ToLower(strings.TrimSpace(*transport))
+	// shortcut: HTTP mode isolates taint by agent_id across multi-client requests; upgrade to server-issued session tokens if untrusted multi-tenant HTTP clients share one server.
+	singleSession := transportMode == "stdio"
+
 	srv := server.New(server.Options{
 		Runtime:        rt,
 		Pool:           pool,
@@ -134,13 +138,14 @@ func main() {
 		Opsec:          opsecClient,
 		Workflows:      wfs,
 		MaxOutputBytes: *maxOutputBytes,
+		SingleSession:  singleSession,
 	})
 	defer srv.Close()
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	switch strings.ToLower(strings.TrimSpace(*transport)) {
+	switch transportMode {
 	case "stdio":
 		if err := protocol.ServeStdio(ctx, os.Stdin, os.Stdout, srv.Dispatcher()); err != nil && ctx.Err() == nil {
 			logger.Fatalf("stdio transport error: %v", err)

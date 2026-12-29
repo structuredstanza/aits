@@ -289,6 +289,9 @@ func TestWorkspaceOperationsAndTraversalRejection(t *testing.T) {
 			if len(args) >= 3 && args[2] == "ls" {
 				return []byte("total 4\n-rw-r--r-- 1 root root 11 notes.txt\n"), nil, 0, nil
 			}
+			if len(args) >= 6 && args[0] == "exec" && args[1] == "-i" && args[3] == "sh" {
+				return []byte(args[len(args)-1] + "\n"), nil, 0, nil
+			}
 			return nil, nil, 0, nil
 		},
 	}
@@ -336,11 +339,13 @@ func TestWorkspaceSymlinkEscapeRejection(t *testing.T) {
 				switch target {
 				case "/workspace/escape_read":
 					return []byte("/etc/passwd\n"), nil, 0, nil
-				case "/workspace/escape_write":
-					return []byte("/etc/cron.d/pwn\n"), nil, 0, nil
 				case "/workspace/escape_list":
 					return []byte("/etc\n"), nil, 0, nil
 				}
+			}
+			if len(args) >= 6 && args[0] == "exec" && args[1] == "-i" && args[3] == "sh" {
+				// Simulate atomic in-container write script rejecting a symlink escape outside /workspace.
+				return nil, []byte("workspace path resolves outside /workspace (/etc/cron.d/pwn)\n"), 1, errors.New("exit status 1")
 			}
 			ranAction = true
 			return nil, nil, 0, nil
@@ -359,6 +364,91 @@ func TestWorkspaceSymlinkEscapeRejection(t *testing.T) {
 	}
 	if ranAction {
 		t.Fatal("file operation should never execute after realpath escape detection")
+	}
+}
+
+func TestWorkspaceWriteAtomicSingleExecAndTrailingSpacePreserved(t *testing.T) {
+	fr := &fakeRunner{
+		runFn: func(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, []byte, int, error) {
+			if len(args) >= 3 && args[2] == "realpath" {
+				return []byte("/workspace/trailing \n"), nil, 0, nil
+			}
+			if len(args) >= 6 && args[0] == "exec" && args[1] == "-i" && args[3] == "sh" {
+				return []byte("/workspace/sub/file \r\n"), nil, 0, nil
+			}
+			return nil, nil, 0, nil
+		},
+	}
+	rt := NewRuntime("docker", fr)
+
+	// resolveWorkspacePath must trim only trailing CR/LF, preserving trailing space in filenames.
+	got, err := rt.resolveWorkspacePath(context.Background(), "aits-acme", "/workspace/trailing", true)
+	if err != nil || got != "/workspace/trailing " {
+		t.Fatalf("expected trailing space preserved, got %q err=%v", got, err)
+	}
+
+	// WorkspaceWrite must collapse into a single container exec invocation.
+	before := len(fr.calls)
+	written, err := rt.WorkspaceWrite(context.Background(), "aits-acme", "sub/file", "payload")
+	if err != nil || written != "/workspace/sub/file " {
+		t.Fatalf("unexpected atomic WorkspaceWrite result: %q err=%v", written, err)
+	}
+	if delta := len(fr.calls) - before; delta != 1 {
+		t.Fatalf("expected exactly 1 container exec for atomic WorkspaceWrite, got %d (%v)", delta, fr.calls[before:])
+	}
+	if len(fr.stdinLog) != 1 || fr.stdinLog[0] != "payload" {
+		t.Fatalf("expected stdin payload passed to atomic WorkspaceWrite, got %v", fr.stdinLog)
+	}
+}
+
+func TestExecAndStartJobHostTimeoutGraceAndListJobs(t *testing.T) {
+	var runRemaining, startRemaining time.Duration
+	fr := &fakeRunner{
+		runFn: func(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, []byte, int, error) {
+			if dl, ok := ctx.Deadline(); ok {
+				runRemaining = time.Until(dl)
+			}
+			// Simulate in-container `timeout -k 5` exiting 124 with partial output.
+			return []byte("partial-scan-line\n"), []byte(""), 124, errors.New("exit status 124")
+		},
+		startFn: func(ctx context.Context, stdout, stderr io.Writer, name string, args ...string) (Process, error) {
+			if dl, ok := ctx.Deadline(); ok {
+				startRemaining = time.Until(dl)
+			}
+			return &mockProcess{stdout: stdout, stderr: stderr, done: make(chan struct{})}, nil
+		},
+	}
+	rt := NewRuntime("docker", fr)
+	res, err := rt.Exec(context.Background(), ExecRequest{
+		Container: "aits-acme",
+		Command:   "nmap -p- 10.0.0.1",
+		Timeout:   10 * time.Second,
+	})
+	if err == nil || res == nil || !res.TimedOut || res.Stdout != "partial-scan-line\n" {
+		t.Fatalf("expected exit 124 to mark TimedOut with partial stdout, got res=%+v err=%v", res, err)
+	}
+	if runRemaining < 17*time.Second || runRemaining > 19*time.Second {
+		t.Fatalf("expected Exec host ctx deadline ~18s (10s + 8s grace), got %v", runRemaining)
+	}
+
+	pool := NewPool(2, 10*time.Second, 30*time.Second)
+	jm := NewJobManager(rt, pool, 1024)
+	defer jm.Close()
+	jobID, err := jm.StartJob(context.Background(), ExecRequest{
+		Container: "aits-acme",
+		Command:   "sleep 60",
+		Timeout:   10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("StartJob: %v", err)
+	}
+	if startRemaining < 17*time.Second || startRemaining > 19*time.Second {
+		t.Fatalf("expected StartJob host ctx deadline ~18s (10s + 8s grace), got %v", startRemaining)
+	}
+
+	jobs := jm.ListJobs()
+	if len(jobs) != 1 || jobs[0].JobID != jobID || jobs[0].Container != "aits-acme" || jobs[0].State != JobRunning {
+		t.Fatalf("unexpected ListJobs output: %+v", jobs)
 	}
 }
 

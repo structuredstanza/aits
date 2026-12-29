@@ -427,6 +427,9 @@ func detectCWDContext(wd string) (name string, vpnPath string, ok bool) {
 		matches, _ := filepath.Glob(filepath.Join(wd, pat))
 		for _, m := range matches {
 			if fi, err := os.Stat(m); err == nil && !fi.IsDir() {
+				if pat == "*.conf" && !isWireGuardConfigFile(m) {
+					continue
+				}
 				vpnFiles = append(vpnFiles, m)
 			}
 		}
@@ -439,6 +442,32 @@ func detectCWDContext(wd string) (name string, vpnPath string, ok bool) {
 		return "", "", false
 	}
 	return sanitizeEngagementName(filepath.Base(wd)), vpnPath, true
+}
+
+func isWireGuardConfigFile(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(io.LimitReader(f, 64*1024))
+	hasInterface, hasPeer := false, false
+	for sc.Scan() {
+		line := sc.Text()
+		if idx := strings.IndexByte(line, '#'); idx >= 0 {
+			line = line[:idx]
+		}
+		switch strings.TrimSpace(line) {
+		case "[Interface]":
+			hasInterface = true
+		case "[Peer]":
+			hasPeer = true
+		}
+		if hasInterface && hasPeer {
+			return true
+		}
+	}
+	return false
 }
 
 func sanitizeEngagementName(raw string) string {
@@ -813,7 +842,7 @@ func (a *App) cmdCommit(ctx context.Context, st Styler, args []string) error {
 			Command: []string{
 				"/bin/sh",
 				"-c",
-				"rm -rf /tmp/* /var/tmp/* /root/.bash_history /root/.zsh_history /root/.local/share/fish/fish_history /var/log/aits/sentinel/* 2>/dev/null || true",
+				"rm -rf /tmp/* /tmp/.[!.]* /tmp/..?* /var/tmp/* /var/run/aits/wg0.conf /var/log/aits/vpn.log /var/log/aits/setup.log /var/log/aits/desktop.log /var/lib/aits/.setup-done /root/.bash_history /root/.zsh_history /root/.local/share/fish/fish_history /var/log/aits/sentinel/* 2>/dev/null || true",
 			},
 		}); err != nil {
 			return fmt.Errorf("clean container %s before commit: %w", engName, err)

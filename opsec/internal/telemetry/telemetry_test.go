@@ -198,3 +198,77 @@ func TestCollector_ScanAndADPortBursts(t *testing.T) {
 		}
 	}
 }
+
+func makeProcLineDetailed(idx int, localPort uint16, remHex string, remPort uint16, state uint8, inode int) string {
+	return fmt.Sprintf("%4d: 0100007F:%04X %s:%04X %02X 00000000:00000000 00:00000000 00000000 1000 0 %d", idx, localPort, remHex, remPort, state, inode)
+}
+
+func TestReadProcNetSockets_IMDSNotIgnored(t *testing.T) {
+	procRoot := t.TempDir()
+	tcpLines := []string{
+		makeProcLineDetailed(0, 41000, ipv4ToProcHex("169.254.169.254"), 80, 0x01, 5001), // Cloud IMDS -> MUST be detected
+		makeProcLineDetailed(1, 41001, ipv4ToProcHex("169.254.1.2"), 80, 0x01, 5002),     // ordinary link-local -> ignored
+	}
+	writeProcNetFixture(t, procRoot, 3003, tcpLines, nil, nil, 0, 0)
+
+	got, err := ReadProcNetSockets(procRoot, 3003)
+	if err != nil {
+		t.Fatalf("ReadProcNetSockets: %v", err)
+	}
+	if len(got) != 1 || got[0].RemoteIP.String() != "169.254.169.254" || got[0].LocalPort != 41000 || got[0].Inode != "5001" {
+		t.Fatalf("expected cloud IMDS socket only, got %+v", got)
+	}
+
+	r, err := roe.Parse([]byte("engagement_name: imds-test\nposture: loud\nin_scope: [10.10.20.0/24]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	col := NewCollector(Config{
+		ProcRoot: procRoot,
+		RoE:      r,
+		ListContainers: func(context.Context) ([]ContainerTarget, error) {
+			return []ContainerTarget{{Name: "aits-imds", PID: 3003}}, nil
+		},
+	})
+	col.PollOnce(context.Background())
+	score, _, oos := col.ContainerNoise("aits-imds")
+	if score < 95 || len(oos) != 1 || oos[0] != "169.254.169.254" {
+		t.Fatalf("expected IMDS out-of-scope alert score>=95, got score=%d oos=%v", score, oos)
+	}
+}
+
+func TestCollector_RapidSameDCSensitiveBurstNotCollapsed(t *testing.T) {
+	procRoot := t.TempDir()
+	now := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	col := NewCollector(Config{
+		ProcRoot: procRoot,
+		Now:      func() time.Time { return now },
+		ListContainers: func(context.Context) ([]ContainerTarget, error) {
+			return []ContainerTarget{{Name: "aits-dc", PID: 4004}}, nil
+		},
+	})
+
+	// 8 distinct ephemeral sockets to the SAME DC IP:445 must NOT collapse into 1 hit.
+	var lines []string
+	for i := 0; i < 8; i++ {
+		lines = append(lines, makeProcLineDetailed(i, uint16(45000+i), ipv4ToProcHex("10.10.20.14"), 445, 0x01, 9000+i))
+	}
+	writeProcNetFixture(t, procRoot, 4004, lines, nil, nil, 0, 0)
+	col.PollOnce(context.Background())
+
+	snap := col.Snapshot()
+	if len(snap) != 1 || snap[0].SensitivePortHits60s != 8 || snap[0].NewConns60s != 8 {
+		t.Fatalf("expected 8 distinct sensitive connections to same DC, got %+v", snap)
+	}
+	if !strings.Contains(strings.Join(snap[0].Alerts, " "), "AD/lateral port burst") {
+		t.Fatalf("expected AD/lateral port burst alert, got %+v", snap[0].Alerts)
+	}
+
+	// Re-polling the exact same sockets (same localPort + inode) must NOT double-count.
+	now = now.Add(2 * time.Second)
+	col.PollOnce(context.Background())
+	snap2 := col.Snapshot()
+	if snap2[0].SensitivePortHits60s != 8 || snap2[0].NewConns60s != 8 {
+		t.Fatalf("re-polling identical sockets should stay at 8, got %+v", snap2)
+	}
+}

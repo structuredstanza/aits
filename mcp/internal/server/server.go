@@ -1,11 +1,13 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -30,6 +32,7 @@ type Options struct {
 	Opsec          *guard.OpsecClient
 	Workflows      []workflow.Workflow
 	MaxOutputBytes int
+	SingleSession  bool // When true (stdio), propagate taint across the whole server session regardless of self-reported agent_id.
 }
 
 // Server wires MCP protocol handlers to AITS container execution, guardrails, workflows, and parsers.
@@ -43,6 +46,7 @@ type Server struct {
 	audit          *guard.AuditLogger
 	opsec          *guard.OpsecClient
 	taint          *guard.TaintTracker
+	singleSession  bool
 	workflows      map[string]workflow.Workflow
 	workflowList   []workflow.Workflow
 	maxOutputBytes int
@@ -89,6 +93,7 @@ func New(opts Options) *Server {
 		audit:          opts.Audit,
 		opsec:          opts.Opsec,
 		taint:          guard.NewTaintTracker(),
+		singleSession:  opts.SingleSession,
 		workflows:      wfMap,
 		workflowList:   opts.Workflows,
 		maxOutputBytes: maxOut,
@@ -132,37 +137,97 @@ func (s *Server) authorizeContainer(ctx context.Context, tool, containerName str
 	return detail, nil
 }
 
+func marshalJSONNoEscape(v any) (string, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(v); err != nil {
+		return "", err
+	}
+	return strings.TrimSuffix(buf.String(), "\n"), nil
+}
+
+func structuredErrorString(payload map[string]any, fallback string) string {
+	if s, err := marshalJSONNoEscape(payload); err == nil {
+		return s
+	}
+	return fallback
+}
+
 func (s *Server) jsonResult(v any) (protocol.ToolCallResult, error) {
-	b, err := json.MarshalIndent(v, "", "  ")
+	text, err := marshalJSONNoEscape(v)
 	if err != nil {
 		return protocol.ToolCallResult{}, err
 	}
-	return protocol.TextResult(s.redactor.Redact(string(b))), nil
+	return protocol.TextResult(s.redactor.Redact(text)), nil
 }
 
 func traceEnv(agentID, decisionID string) []string {
-	var env []string
-	if id := strings.TrimSpace(agentID); id != "" {
-		env = append(env, "AITS_AGENT_ID="+id)
-	}
+	env := []string{"AITS_AGENT_ID=" + guard.NormalizeAgentID(agentID)}
 	if decisionID != "" {
 		env = append(env, "AITS_OPSEC_DECISION_ID="+decisionID)
 	}
 	return env
 }
 
+func opsecCommandWithWorkDir(workDir, command string) string {
+	if workDir != "" && workDir != guard.WorkspaceRoot {
+		return fmt.Sprintf("cd %s && %s", workDir, command)
+	}
+	return command
+}
+
+func (s *Server) taintIDsFor(agentID string) []string {
+	agentIDs := s.taint.TaintIDs(agentID)
+	if !s.singleSession {
+		return agentIDs
+	}
+	sessionIDs := s.taint.SessionTaintIDs()
+	if len(sessionIDs) == 0 {
+		return agentIDs
+	}
+	seen := make(map[string]struct{}, len(agentIDs)+len(sessionIDs))
+	out := make([]string, 0, len(agentIDs)+len(sessionIDs))
+	for _, id := range agentIDs {
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	for _, id := range sessionIDs {
+		if _, ok := seen[id]; !ok {
+			seen[id] = struct{}{}
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func (s *Server) taintRecordsFor(agentID string) []guard.TaintRecord {
+	if !s.singleSession {
+		return s.taint.Records(agentID)
+	}
+	recs := s.taint.Records(agentID)
+	if len(recs) > 0 {
+		return recs
+	}
+	return s.taint.SessionRecords()
+}
+
 func (s *Server) preFlightOpsec(ctx context.Context, tool, container, command, agentID, approvalID string) (string, error) {
 	if s.opsec == nil {
 		return "", nil
 	}
-	taintIDs := s.taint.TaintIDs(agentID)
+	normAgent := guard.NormalizeAgentID(agentID)
+	taintIDs := s.taintIDsFor(normAgent)
 	resp, err := s.opsec.Evaluate(ctx, guard.EvalRequest{
 		Caller:     "aits-mcp",
 		Container:  container,
 		Command:    command,
 		Tool:       tool,
 		Mode:       "strict",
-		AgentID:    agentID,
+		AgentID:    normAgent,
 		TaintIDs:   taintIDs,
 		ApprovalID: approvalID,
 	})
@@ -175,13 +240,19 @@ func (s *Server) preFlightOpsec(ctx context.Context, tool, container, command, a
 			Blocked:       true,
 			BlockedReason: msg,
 		})
-		return "", fmt.Errorf("%s", msg)
+		return "", fmt.Errorf("%s", structuredErrorString(map[string]any{
+			"error":   "opsec_unreachable",
+			"verdict": guard.VerdictDeny,
+			"reason":  err.Error(),
+			"message": msg,
+		}, msg))
 	}
 	switch resp.Verdict {
 	case guard.VerdictAllow:
 		return resp.DecisionID, nil
 	case guard.VerdictAsk:
 		msg := fmt.Sprintf("OPSEC ASK BLOCKED (AI/MCP): operator approval required [decision_id=%s] reason=%s", resp.DecisionID, resp.Reason)
+		hint := fmt.Sprintf("Have operator run: aits-oracle approvals approve %s, then retry with approval_id=%s", resp.DecisionID, resp.DecisionID)
 		s.audit.Log(guard.AuditEvent{
 			Tool:          tool,
 			Container:     container,
@@ -189,16 +260,34 @@ func (s *Server) preFlightOpsec(ctx context.Context, tool, container, command, a
 			Blocked:       true,
 			BlockedReason: msg,
 		})
-		return "", fmt.Errorf("%s", msg)
+		errObj := map[string]any{
+			"error":       "opsec_ask_blocked",
+			"verdict":     guard.VerdictAsk,
+			"decision_id": resp.DecisionID,
+			"noise_score": resp.NoiseScore,
+			"reason":      resp.Reason,
+			"hint":        hint,
+			"message":     msg,
+		}
+		if len(resp.MitreIDs) > 0 {
+			errObj["mitre_ids"] = resp.MitreIDs
+		}
+		if len(resp.SaferAlternatives) > 0 {
+			errObj["safer_alternatives"] = resp.SaferAlternatives
+		}
+		return "", fmt.Errorf("%s", structuredErrorString(errObj, msg))
 	default:
-		msg := fmt.Sprintf(
-			"OPSEC DENY: %s [decision_id=%s noise_score=%d mitre_ids=%s safer_alternatives=%s]",
-			resp.Reason,
-			resp.DecisionID,
-			resp.NoiseScore,
-			strings.Join(resp.MitreIDs, ","),
-			strings.Join(resp.SaferAlternatives, "; "),
-		)
+		details := []string{
+			fmt.Sprintf("decision_id=%s", resp.DecisionID),
+			fmt.Sprintf("noise_score=%d", resp.NoiseScore),
+		}
+		if len(resp.MitreIDs) > 0 {
+			details = append(details, "mitre_ids="+strings.Join(resp.MitreIDs, ","))
+		}
+		if len(resp.SaferAlternatives) > 0 {
+			details = append(details, "safer_alternatives="+strings.Join(resp.SaferAlternatives, "; "))
+		}
+		msg := fmt.Sprintf("OPSEC DENY: %s [%s]", resp.Reason, strings.Join(details, " "))
 		s.audit.Log(guard.AuditEvent{
 			Tool:          tool,
 			Container:     container,
@@ -206,46 +295,214 @@ func (s *Server) preFlightOpsec(ctx context.Context, tool, container, command, a
 			Blocked:       true,
 			BlockedReason: msg,
 		})
-		return "", fmt.Errorf("%s", msg)
+		errObj := map[string]any{
+			"error":       "opsec_deny",
+			"verdict":     guard.VerdictDeny,
+			"decision_id": resp.DecisionID,
+			"noise_score": resp.NoiseScore,
+			"reason":      resp.Reason,
+			"message":     msg,
+		}
+		if len(resp.MitreIDs) > 0 {
+			errObj["mitre_ids"] = resp.MitreIDs
+		}
+		if len(resp.SaferAlternatives) > 0 {
+			errObj["safer_alternatives"] = resp.SaferAlternatives
+		}
+		return "", fmt.Errorf("%s", structuredErrorString(errObj, msg))
 	}
 }
 
+type stringSlot struct {
+	get func() string
+	set func(string)
+}
+
+func collectStringSlots(val any, out *[]stringSlot) {
+	switch cur := val.(type) {
+	case map[string]any:
+		keys := make([]string, 0, len(cur))
+		for k := range cur {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			kCopy := k
+			if s, ok := cur[kCopy].(string); ok {
+				if s != "" {
+					*out = append(*out, stringSlot{
+						get: func() string { v, _ := cur[kCopy].(string); return v },
+						set: func(nv string) { cur[kCopy] = nv },
+					})
+				}
+				continue
+			}
+			collectStringSlots(cur[kCopy], out)
+		}
+	case []any:
+		for i := range cur {
+			idx := i
+			if s, ok := cur[idx].(string); ok {
+				if s != "" {
+					*out = append(*out, stringSlot{
+						get: func() string { v, _ := cur[idx].(string); return v },
+						set: func(nv string) { cur[idx] = nv },
+					})
+				}
+				continue
+			}
+			collectStringSlots(cur[idx], out)
+		}
+	}
+}
+
+func joinSlots(slots []stringSlot, sep string) string {
+	parts := make([]string, len(slots))
+	for i, sl := range slots {
+		parts[i] = sl.get()
+	}
+	return strings.Join(parts, sep)
+}
+
 func (s *Server) postUntrustedJSONResult(ctx context.Context, agentID, container, tool string, v any) (protocol.ToolCallResult, error) {
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
+	normAgent := guard.NormalizeAgentID(agentID)
+
+	var rawBuf bytes.Buffer
+	enc := json.NewEncoder(&rawBuf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
 		return protocol.ToolCallResult{}, err
 	}
-	text := s.redactor.Redact(string(b))
-	if s.opsec != nil {
-		scrubResp, err := s.opsec.Scrub(ctx, text)
-		if err != nil || scrubResp.Blocked {
-			reason := scrubResp.Reason
-			if err != nil {
-				reason = err.Error()
-			}
-			return protocol.ErrorResult(fmt.Sprintf("[AITS ORACLE BLOCKED] Output blocked by OPSEC scrubber (fail-closed): %s", reason)), nil
-		}
-		text = scrubResp.Scrubbed
+	dec := json.NewDecoder(&rawBuf)
+	dec.UseNumber()
+	var obj map[string]any
+	if err := dec.Decode(&obj); err != nil || obj == nil {
+		return protocol.ToolCallResult{}, fmt.Errorf("encode untrusted result: %w", err)
+	}
 
-		screenResp, err := s.opsec.Screen(ctx, "indirect_prompt_injection", text)
+	var slots []stringSlot
+	collectStringSlots(obj, &slots)
+	for _, sl := range slots {
+		sl.set(s.redactor.Redact(sl.get()))
+	}
+
+	if s.opsec != nil {
+		// Scrub raw unescaped string fields so /v1/scrub never corrupts the outer JSON envelope.
+		if len(slots) > 0 {
+			sep := "\n===AITS_FIELD_SEP_" + shortRandHex() + shortRandHex() + "===\n"
+			scrubResp, err := s.opsec.Scrub(ctx, joinSlots(slots, sep))
+			if err != nil || scrubResp.Blocked {
+				reason := scrubResp.Reason
+				if err != nil {
+					reason = err.Error()
+				}
+				msg := fmt.Sprintf("[AITS ORACLE BLOCKED] Output blocked by OPSEC scrubber (fail-closed): %s", reason)
+				s.audit.Log(guard.AuditEvent{
+					Tool:          tool,
+					Container:     container,
+					Blocked:       true,
+					BlockedReason: msg,
+				})
+				return protocol.ErrorResult(structuredErrorString(map[string]any{
+					"error":   "opsec_scrub_blocked",
+					"reason":  reason,
+					"message": msg,
+				}, msg)), nil
+			}
+			parts := strings.Split(scrubResp.Scrubbed, sep)
+			if len(parts) == len(slots) {
+				for i, sl := range slots {
+					sl.set(parts[i])
+				}
+			} else {
+				for _, sl := range slots {
+					resp, fErr := s.opsec.Scrub(ctx, sl.get())
+					if fErr != nil || resp.Blocked {
+						reason := resp.Reason
+						if fErr != nil {
+							reason = fErr.Error()
+						}
+						msg := fmt.Sprintf("[AITS ORACLE BLOCKED] Output blocked by OPSEC scrubber (fail-closed): %s", reason)
+						s.audit.Log(guard.AuditEvent{
+							Tool:          tool,
+							Container:     container,
+							Blocked:       true,
+							BlockedReason: msg,
+						})
+						return protocol.ErrorResult(structuredErrorString(map[string]any{
+							"error":   "opsec_scrub_blocked",
+							"reason":  reason,
+							"message": msg,
+						}, msg)), nil
+					}
+					sl.set(resp.Scrubbed)
+				}
+			}
+		}
+
+		// Screen raw unescaped field text BEFORE JSON marshaling so <system>/<|im_start|>/newlines are intact.
+		rawText := joinSlots(slots, "\n")
+		screenResp, err := s.opsec.Screen(ctx, "indirect_prompt_injection", rawText)
 		if err != nil {
-			rec := s.taint.Record(agentID, container, tool, text, "quarantined")
-			return protocol.ErrorResult(fmt.Sprintf("[AITS ORACLE QUARANTINE] Indirect prompt injection screening failed (fail-closed) [taint_id=%s screen_status=quarantined]: %v", rec.TaintID, err)), nil
+			rec := s.taint.Record(normAgent, container, tool, rawText, "quarantined")
+			msg := fmt.Sprintf("[AITS ORACLE QUARANTINE] Indirect prompt injection screening failed (fail-closed) [taint_id=%s screen_status=quarantined]: %v", rec.TaintID, err)
+			s.audit.Log(guard.AuditEvent{
+				Tool:          tool,
+				Container:     container,
+				Blocked:       true,
+				BlockedReason: msg,
+			})
+			errObj := map[string]any{
+				"error":         "opsec_quarantine",
+				"taint_id":      rec.TaintID,
+				"screen_status": "quarantined",
+				"reason":        err.Error(),
+				"message":       msg,
+			}
+			if off, ok := obj["next_offset"]; ok {
+				errObj["next_offset"] = off
+			}
+			if off, ok := obj["stderr_offset"]; ok {
+				errObj["stderr_offset"] = off
+			}
+			return protocol.ErrorResult(structuredErrorString(errObj, msg)), nil
 		}
 		if screenResp.Blocked || screenResp.Verdict != guard.VerdictAllow {
-			rec := s.taint.Record(agentID, container, tool, text, "quarantined")
-			return protocol.ErrorResult(fmt.Sprintf("[AITS ORACLE QUARANTINE] Indirect prompt injection detected in target output [decision_id=%s] reason=%s [taint_id=%s screen_status=quarantined]", screenResp.DecisionID, screenResp.Reason, rec.TaintID)), nil
+			rec := s.taint.Record(normAgent, container, tool, rawText, "quarantined")
+			msg := fmt.Sprintf("[AITS ORACLE QUARANTINE] Indirect prompt injection detected in target output [decision_id=%s] reason=%s [taint_id=%s screen_status=quarantined]", screenResp.DecisionID, screenResp.Reason, rec.TaintID)
+			s.audit.Log(guard.AuditEvent{
+				Tool:          tool,
+				Container:     container,
+				Blocked:       true,
+				BlockedReason: msg,
+			})
+			errObj := map[string]any{
+				"error":         "opsec_quarantine",
+				"taint_id":      rec.TaintID,
+				"screen_status": "quarantined",
+				"reason":        screenResp.Reason,
+				"message":       msg,
+			}
+			if screenResp.DecisionID != "" {
+				errObj["decision_id"] = screenResp.DecisionID
+			}
+			if off, ok := obj["next_offset"]; ok {
+				errObj["next_offset"] = off
+			}
+			if off, ok := obj["stderr_offset"]; ok {
+				errObj["stderr_offset"] = off
+			}
+			return protocol.ErrorResult(structuredErrorString(errObj, msg)), nil
 		}
 	}
 
-	rec := s.taint.Record(agentID, container, tool, text, "clean")
-	var obj map[string]any
-	if err := json.Unmarshal([]byte(text), &obj); err == nil && obj != nil {
-		obj["taint_id"] = rec.TaintID
-		obj["screen_status"] = rec.ScreenStatus
-		if tagged, err := json.MarshalIndent(obj, "", "  "); err == nil {
-			text = string(tagged)
-		}
+	rawText := joinSlots(slots, "\n")
+	rec := s.taint.Record(normAgent, container, tool, rawText, "clean")
+	obj["taint_id"] = rec.TaintID
+	obj["screen_status"] = rec.ScreenStatus
+	text, err := marshalJSONNoEscape(obj)
+	if err != nil {
+		return protocol.ToolCallResult{}, err
 	}
 	return protocol.TextResult(text), nil
 }
@@ -372,6 +629,17 @@ func (s *Server) registerTools() {
 	}, s.toolKillJob)
 
 	s.dispatcher.RegisterTool(protocol.Tool{
+		Name:        "list_jobs",
+		Description: "List active and recently completed background jobs (read-only).",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"state": map[string]any{"type": "string", "description": "Optional state filter (running, completed, failed, killed, timed_out)."},
+			},
+		},
+	}, s.toolListJobs)
+
+	s.dispatcher.RegisterTool(protocol.Tool{
 		Name:        "workspace_read",
 		Description: "Read a file scoped strictly inside /workspace of an allowed AITS container.",
 		InputSchema: map[string]any{
@@ -455,7 +723,11 @@ func (s *Server) toolListContainers(ctx context.Context, raw json.RawMessage) (p
 	args := struct {
 		All *bool `json:"all"`
 	}{}
-	_ = json.Unmarshal(raw, &args)
+	if len(raw) > 0 && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return protocol.ToolCallResult{}, err
+		}
+	}
 	all := true
 	if args.All != nil {
 		all = *args.All
@@ -576,11 +848,24 @@ func (s *Server) toolExecCommand(ctx context.Context, raw json.RawMessage) (prot
 		})
 		return protocol.ToolCallResult{}, err
 	}
+	workDir, err := guard.ValidateWorkspacePath(args.WorkingDir)
+	if err != nil {
+		s.audit.Log(guard.AuditEvent{
+			Tool:          "exec_command",
+			Container:     args.ContainerName,
+			Command:       args.Command,
+			Blocked:       true,
+			BlockedReason: err.Error(),
+		})
+		return protocol.ToolCallResult{}, err
+	}
 	detail, err := s.authorizeContainer(ctx, "exec_command", args.ContainerName)
 	if err != nil {
 		return protocol.ToolCallResult{}, err
 	}
-	decisionID, err := s.preFlightOpsec(ctx, "exec_command", detail.Name, args.Command, args.AgentID, args.ApprovalID)
+	normAgent := guard.NormalizeAgentID(args.AgentID)
+	opsecCmd := opsecCommandWithWorkDir(workDir, args.Command)
+	decisionID, err := s.preFlightOpsec(ctx, "exec_command", detail.Name, opsecCmd, normAgent, args.ApprovalID)
 	if err != nil {
 		return protocol.ToolCallResult{}, err
 	}
@@ -592,31 +877,29 @@ func (s *Server) toolExecCommand(ctx context.Context, raw json.RawMessage) (prot
 	defer release()
 
 	timeout := s.pool.ClampTimeout(time.Duration(args.TimeoutSec) * time.Second)
-	workDir := args.WorkingDir
-	if workDir == "" {
-		workDir = guard.WorkspaceRoot
-	}
 
-	res, err := s.rt.Exec(ctx, exec.ExecRequest{
+	res, execErr := s.rt.Exec(ctx, exec.ExecRequest{
 		Container:  detail.Name,
 		Command:    args.Command,
 		WorkingDir: workDir,
 		Timeout:    timeout,
-		Env:        traceEnv(args.AgentID, decisionID),
+		Env:        traceEnv(normAgent, decisionID),
 	})
-	if err != nil {
+	if execErr != nil {
 		ev := guard.AuditEvent{
 			Tool:      "exec_command",
 			Container: detail.Name,
 			Command:   args.Command,
-			Error:     err.Error(),
+			Error:     execErr.Error(),
 		}
 		if res != nil {
 			ev.DurationMs = res.DurationMs
 			ev.ExitCode = res.ExitCode
 		}
 		s.audit.Log(ev)
-		return protocol.ToolCallResult{}, err
+		if res == nil || !res.TimedOut {
+			return protocol.ToolCallResult{}, execErr
+		}
 	}
 
 	maxBytes := args.MaxOutputBytes
@@ -638,13 +921,15 @@ func (s *Server) toolExecCommand(ctx context.Context, raw json.RawMessage) (prot
 
 	stderrSummary := parser.Summarize("raw", res.Stderr, maxBytes/4+1024)
 
-	s.audit.Log(guard.AuditEvent{
-		Tool:       "exec_command",
-		Container:  detail.Name,
-		Command:    args.Command,
-		DurationMs: res.DurationMs,
-		ExitCode:   res.ExitCode,
-	})
+	if execErr == nil {
+		s.audit.Log(guard.AuditEvent{
+			Tool:       "exec_command",
+			Container:  detail.Name,
+			Command:    args.Command,
+			DurationMs: res.DurationMs,
+			ExitCode:   res.ExitCode,
+		})
+	}
 
 	payload := map[string]any{
 		"container":   detail.Name,
@@ -653,8 +938,14 @@ func (s *Server) toolExecCommand(ctx context.Context, raw json.RawMessage) (prot
 		"format":      summary.Format,
 		"truncated":   summary.Truncated,
 		"raw_bytes":   summary.RawBytes,
-		"output":      s.redactor.Redact(summary.Text),
-		"stderr":      s.redactor.Redact(stderrSummary.Text),
+		"output":      summary.Text,
+		"stderr":      stderrSummary.Text,
+	}
+	if res.TimedOut {
+		payload["timed_out"] = true
+		if execErr != nil {
+			payload["error"] = execErr.Error()
+		}
 	}
 	if len(summary.Metadata) > 0 {
 		payload["metadata"] = summary.Metadata
@@ -662,7 +953,14 @@ func (s *Server) toolExecCommand(ctx context.Context, raw json.RawMessage) (prot
 	if logPath != "" {
 		payload["raw_log_path"] = logPath
 	}
-	return s.postUntrustedJSONResult(ctx, args.AgentID, detail.Name, "exec_command", payload)
+	toolRes, err := s.postUntrustedJSONResult(ctx, normAgent, detail.Name, "exec_command", payload)
+	if err != nil {
+		return protocol.ToolCallResult{}, err
+	}
+	if res.TimedOut {
+		toolRes.IsError = true
+	}
+	return toolRes, nil
 }
 
 func (s *Server) toolStartJob(ctx context.Context, raw json.RawMessage) (protocol.ToolCallResult, error) {
@@ -687,25 +985,34 @@ func (s *Server) toolStartJob(ctx context.Context, raw json.RawMessage) (protoco
 		})
 		return protocol.ToolCallResult{}, err
 	}
+	workDir, err := guard.ValidateWorkspacePath(args.WorkingDir)
+	if err != nil {
+		s.audit.Log(guard.AuditEvent{
+			Tool:          "start_job",
+			Container:     args.ContainerName,
+			Command:       args.Command,
+			Blocked:       true,
+			BlockedReason: err.Error(),
+		})
+		return protocol.ToolCallResult{}, err
+	}
 	detail, err := s.authorizeContainer(ctx, "start_job", args.ContainerName)
 	if err != nil {
 		return protocol.ToolCallResult{}, err
 	}
-	decisionID, err := s.preFlightOpsec(ctx, "start_job", detail.Name, args.Command, args.AgentID, args.ApprovalID)
+	normAgent := guard.NormalizeAgentID(args.AgentID)
+	opsecCmd := opsecCommandWithWorkDir(workDir, args.Command)
+	decisionID, err := s.preFlightOpsec(ctx, "start_job", detail.Name, opsecCmd, normAgent, args.ApprovalID)
 	if err != nil {
 		return protocol.ToolCallResult{}, err
 	}
 
-	workDir := args.WorkingDir
-	if workDir == "" {
-		workDir = guard.WorkspaceRoot
-	}
 	jobID, err := s.jobs.StartJob(ctx, exec.ExecRequest{
 		Container:  detail.Name,
 		Command:    args.Command,
 		WorkingDir: workDir,
 		Timeout:    time.Duration(args.TimeoutSec) * time.Second,
-		Env:        traceEnv(args.AgentID, decisionID),
+		Env:        traceEnv(normAgent, decisionID),
 	})
 	if err != nil {
 		s.audit.Log(guard.AuditEvent{Tool: "start_job", Container: detail.Name, Command: args.Command, Error: err.Error()})
@@ -748,6 +1055,28 @@ func (s *Server) toolKillJob(_ context.Context, raw json.RawMessage) (protocol.T
 	return s.jsonResult(map[string]any{"job_id": args.JobID, "status": "killed"})
 }
 
+func (s *Server) toolListJobs(_ context.Context, raw json.RawMessage) (protocol.ToolCallResult, error) {
+	start := time.Now()
+	var args struct {
+		State string `json:"state"`
+	}
+	if len(raw) > 0 && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return protocol.ToolCallResult{}, err
+		}
+	}
+	filterState := strings.ToLower(strings.TrimSpace(args.State))
+	all := s.jobs.ListJobs()
+	items := make([]exec.JobSummary, 0, len(all))
+	for _, j := range all {
+		if filterState == "" || string(j.State) == filterState {
+			items = append(items, j)
+		}
+	}
+	s.audit.Log(guard.AuditEvent{Tool: "list_jobs", DurationMs: time.Since(start).Milliseconds()})
+	return s.jsonResult(map[string]any{"jobs": items, "count": len(items)})
+}
+
 func (s *Server) toolWorkspaceRead(ctx context.Context, raw json.RawMessage) (protocol.ToolCallResult, error) {
 	var args struct {
 		ContainerName string `json:"container_name"`
@@ -779,7 +1108,7 @@ func (s *Server) toolWorkspaceRead(ctx context.Context, raw json.RawMessage) (pr
 		"container": detail.Name,
 		"path":      args.Path,
 		"truncated": truncated,
-		"content":   s.redactor.Redact(content),
+		"content":   content,
 	})
 }
 
@@ -841,7 +1170,7 @@ func (s *Server) toolWorkspaceList(ctx context.Context, raw json.RawMessage) (pr
 	s.audit.Log(guard.AuditEvent{Tool: "workspace_list", Container: detail.Name, Command: args.Path})
 	return s.postUntrustedJSONResult(ctx, args.AgentID, detail.Name, "workspace_list", map[string]any{
 		"container": detail.Name,
-		"listing":   s.redactor.Redact(listing),
+		"listing":   listing,
 	})
 }
 
@@ -974,17 +1303,21 @@ func (s *Server) toolGetTaintStatus(_ context.Context, raw json.RawMessage) (pro
 	var args struct {
 		AgentID string `json:"agent_id"`
 	}
-	if len(raw) > 0 {
+	if len(raw) > 0 && string(raw) != "null" {
 		if err := json.Unmarshal(raw, &args); err != nil {
 			return protocol.ToolCallResult{}, err
 		}
 	}
 	agentID := guard.NormalizeAgentID(args.AgentID)
+	tainted := s.taint.IsTainted(agentID)
+	if s.singleSession {
+		tainted = tainted || s.taint.IsSessionTainted()
+	}
 	return s.jsonResult(map[string]any{
 		"agent_id":  agentID,
-		"tainted":   s.taint.IsTainted(agentID),
-		"taint_ids": s.taint.TaintIDs(agentID),
-		"records":   s.taint.Records(agentID),
+		"tainted":   tainted,
+		"taint_ids": s.taintIDsFor(agentID),
+		"records":   s.taintRecordsFor(agentID),
 	})
 }
 

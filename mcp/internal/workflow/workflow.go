@@ -10,7 +10,9 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 
+	"github.com/aits/mcp/internal/guard"
 	"github.com/aits/mcp/internal/parser"
 )
 
@@ -110,10 +112,10 @@ func LoadDir(dir string) ([]Workflow, error) {
 
 var (
 	placeholderRegex = regexp.MustCompile(`\{\{\s*([a-zA-Z0-9_]+)\s*\}\}`)
-	shellMetaChars   = ";|&$`(){}<>\n\r\\'\"\x00"
+	shellMetaChars   = ";|&$`(){}<>\n\r\\'\"*?[\x00"
 )
 
-func resolveVariables(wf Workflow, provided map[string]string) (map[string]string, error) {
+func resolveVariables(wf Workflow, provided map[string]string) (map[string]string, map[string]bool, error) {
 	resolved := make(map[string]string, len(wf.Variables)+len(provided))
 	allowMeta := make(map[string]bool, len(wf.Variables))
 
@@ -124,11 +126,18 @@ func resolveVariables(wf Workflow, provided map[string]string) (map[string]strin
 			val = spec.Default
 		}
 		if spec.Required && strings.TrimSpace(val) == "" {
-			return nil, fmt.Errorf("missing required variable %q for workflow %q", spec.Name, wf.Name)
+			return nil, nil, fmt.Errorf("missing required variable %q for workflow %q", spec.Name, wf.Name)
 		}
 		if val != "" {
 			if err := validateVarValue(spec.Name, val, spec.AllowShellMeta); err != nil {
-				return nil, err
+				return nil, nil, err
+			}
+			if spec.Name == "out_dir" {
+				cleanDir, err := guard.ValidateWorkspacePath(val)
+				if err != nil {
+					return nil, nil, fmt.Errorf("variable %q must stay under %s: %w", spec.Name, guard.WorkspaceRoot, err)
+				}
+				val = cleanDir
 			}
 			resolved[spec.Name] = val
 		} else {
@@ -142,12 +151,19 @@ func resolveVariables(wf Workflow, provided map[string]string) (map[string]strin
 			continue
 		}
 		if err := validateVarValue(k, v, allowMeta[k]); err != nil {
-			return nil, err
+			return nil, nil, err
+		}
+		if k == "out_dir" && v != "" {
+			cleanDir, err := guard.ValidateWorkspacePath(v)
+			if err != nil {
+				return nil, nil, fmt.Errorf("variable %q must stay under %s: %w", k, guard.WorkspaceRoot, err)
+			}
+			v = cleanDir
 		}
 		resolved[k] = v
 	}
 
-	return resolved, nil
+	return resolved, allowMeta, nil
 }
 
 func validateVarValue(name, val string, allowShellMeta bool) error {
@@ -157,31 +173,85 @@ func validateVarValue(name, val string, allowShellMeta bool) error {
 	if allowShellMeta {
 		return nil
 	}
+	if strings.HasPrefix(val, "-") {
+		return fmt.Errorf("variable %q must not start with '-' (CLI flag injection)", name)
+	}
+	for _, r := range val {
+		if unicode.IsSpace(r) {
+			return fmt.Errorf("variable %q contains disallowed whitespace %q", name, r)
+		}
+	}
 	if idx := strings.IndexAny(val, shellMetaChars); idx >= 0 {
 		return fmt.Errorf("variable %q contains disallowed shell metacharacter %q", name, val[idx])
 	}
 	return nil
 }
 
-func renderTemplate(tmpl string, vars map[string]string) (string, error) {
-	var missing []string
-	out := placeholderRegex.ReplaceAllStringFunc(tmpl, func(match string) string {
-		sub := placeholderRegex.FindStringSubmatch(match)
-		if len(sub) < 2 {
-			return match
+func isInsideSingleQuotes(tmpl string, pos int) bool {
+	inSingle := false
+	inDouble := false
+	escaped := false
+	for i := 0; i < pos && i < len(tmpl); i++ {
+		ch := tmpl[i]
+		if inSingle {
+			if ch == '\'' {
+				inSingle = false
+			}
+			continue
 		}
-		key := sub[1]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if ch == '\\' {
+			escaped = true
+			continue
+		}
+		if inDouble {
+			if ch == '"' {
+				inDouble = false
+			}
+			continue
+		}
+		if ch == '\'' {
+			inSingle = true
+		} else if ch == '"' {
+			inDouble = true
+		}
+	}
+	return inSingle
+}
+
+func renderTemplate(tmpl string, vars map[string]string, allowMeta map[string]bool) (string, error) {
+	matches := placeholderRegex.FindAllStringSubmatchIndex(tmpl, -1)
+	if len(matches) == 0 {
+		return tmpl, nil
+	}
+	var (
+		b       strings.Builder
+		missing []string
+		last    int
+	)
+	for _, m := range matches {
+		b.WriteString(tmpl[last:m[0]])
+		key := tmpl[m[2]:m[3]]
 		val, ok := vars[key]
 		if !ok {
 			missing = append(missing, key)
-			return match
+			b.WriteString(tmpl[m[0]:m[1]])
+		} else {
+			if allowMeta[key] && isInsideSingleQuotes(tmpl, m[0]) {
+				val = strings.ReplaceAll(val, "'", `'\''`)
+			}
+			b.WriteString(val)
 		}
-		return val
-	})
+		last = m[1]
+	}
+	b.WriteString(tmpl[last:])
 	if len(missing) > 0 {
 		return "", fmt.Errorf("unresolved template variable(s): %s", strings.Join(missing, ", "))
 	}
-	return out, nil
+	return b.String(), nil
 }
 
 // Run executes wf using execFn, handling variable substitution, sequential/parallel step blocks,
@@ -194,7 +264,7 @@ func Run(ctx context.Context, wf Workflow, vars map[string]string, execFn StepEx
 		return nil, err
 	}
 
-	resolvedVars, err := resolveVariables(wf, vars)
+	resolvedVars, allowMeta, err := resolveVariables(wf, vars)
 	if err != nil {
 		return nil, err
 	}
@@ -203,17 +273,21 @@ func Run(ctx context.Context, wf Workflow, vars map[string]string, execFn StepEx
 	renderedCmds := make([]string, len(wf.Steps))
 	renderedArtifacts := make([]string, len(wf.Steps))
 	for i, st := range wf.Steps {
-		cmd, err := renderTemplate(st.Command, resolvedVars)
+		cmd, err := renderTemplate(st.Command, resolvedVars, allowMeta)
 		if err != nil {
 			return nil, fmt.Errorf("step %q command: %w", st.Name, err)
 		}
 		renderedCmds[i] = cmd
 		if st.SaveArtifact != "" {
-			art, err := renderTemplate(st.SaveArtifact, resolvedVars)
+			art, err := renderTemplate(st.SaveArtifact, resolvedVars, allowMeta)
 			if err != nil {
 				return nil, fmt.Errorf("step %q save_artifact: %w", st.Name, err)
 			}
-			renderedArtifacts[i] = art
+			cleanArt, err := guard.ValidateWorkspacePath(art)
+			if err != nil {
+				return nil, fmt.Errorf("step %q save_artifact must stay under %s: %w", st.Name, guard.WorkspaceRoot, err)
+			}
+			renderedArtifacts[i] = cleanArt
 		}
 	}
 

@@ -23,6 +23,7 @@
     killChain: [],
     targetMap: { subnets: [], hosts: [], edges: [], creds: [], stats: {} },
     pendingApprovals: {},
+    sessionTaints: {},
     oracleApprovals: [],
     customizations: { rules: 0, skills: 0, hasBrief: false, hooks: 0 },
     oracle: { configured: false, enabled: true, judgeEnabled: false, posture: 'STANDALONE', noiseScore: 0, coverageStatus: 'STANDALONE', pendingApprovals: 0 },
@@ -37,6 +38,10 @@
   let selectedTargetId = null;
   /** @type {Map<string, string>} */
   const revealedSecrets = new Map();
+  /** @type {Set<string>} */
+  const busySessions = new Set();
+  /** @type {(() => void) | null} */
+  let pendingConfirmAction = null;
 
   const els = {
     projectSelect: /** @type {HTMLSelectElement} */ (document.getElementById('project-select')),
@@ -79,7 +84,10 @@
     tmapInNotes: /** @type {HTMLInputElement} */ (document.getElementById('tmap-in-notes')),
     // Kill-Chain
     killChainList: /** @type {HTMLElement} */ (document.getElementById('killchain-list')),
+    kcForm: /** @type {HTMLFormElement | null} */ (document.getElementById('kc-form')),
     kcStage: /** @type {HTMLSelectElement} */ (document.getElementById('kc-stage')),
+    kcSeverity: /** @type {HTMLSelectElement | null} */ (document.getElementById('kc-severity')),
+    kcParent: /** @type {HTMLSelectElement | null} */ (document.getElementById('kc-parent')),
     kcTarget: /** @type {HTMLInputElement | null} */ (document.getElementById('kc-target')),
     kcTitle: /** @type {HTMLInputElement} */ (document.getElementById('kc-title')),
     kcDetail: /** @type {HTMLInputElement} */ (document.getElementById('kc-detail')),
@@ -98,7 +106,14 @@
     apikeyInput: /** @type {HTMLInputElement} */ (document.getElementById('apikey-input')),
     btnCloseApikey: /** @type {HTMLButtonElement} */ (document.getElementById('btn-close-apikey')),
     btnClearApikey: /** @type {HTMLButtonElement} */ (document.getElementById('btn-clear-apikey')),
-    btnCancelApikey: /** @type {HTMLButtonElement} */ (document.getElementById('btn-cancel-apikey'))
+    btnCancelApikey: /** @type {HTMLButtonElement} */ (document.getElementById('btn-cancel-apikey')),
+    // Confirm modal
+    confirmModal: /** @type {HTMLElement | null} */ (document.getElementById('confirm-modal')),
+    confirmModalTitle: /** @type {HTMLElement | null} */ (document.getElementById('confirm-modal-title')),
+    confirmModalMessage: /** @type {HTMLElement | null} */ (document.getElementById('confirm-modal-message')),
+    btnCloseConfirm: /** @type {HTMLButtonElement | null} */ (document.getElementById('btn-close-confirm')),
+    btnConfirmOk: /** @type {HTMLButtonElement | null} */ (document.getElementById('btn-confirm-ok')),
+    btnConfirmCancel: /** @type {HTMLButtonElement | null} */ (document.getElementById('btn-confirm-cancel'))
   };
 
   /**
@@ -170,7 +185,7 @@
   }
 
   function openApiKeyModal(preselectProvider) {
-    if (preselectProvider && els.apikeyProvider.querySelector(`option[value="${preselectProvider}"]`)) {
+    if (preselectProvider && Array.from(els.apikeyProvider.options).some((o) => o.value === preselectProvider)) {
       els.apikeyProvider.value = preselectProvider;
     }
     els.apikeyInput.value = '';
@@ -182,6 +197,29 @@
   function closeApiKeyModal() {
     els.apikeyModal.classList.add('hidden');
     els.apikeyInput.value = '';
+  }
+
+  /**
+   * Opens the accessible in-DOM confirm dialog (works in both VS Code Webview and standalone browser).
+   * @param {string} title
+   * @param {string} message
+   * @param {() => void} onConfirm
+   */
+  function requestConfirm(title, message, onConfirm) {
+    if (!els.confirmModal || !els.confirmModalTitle || !els.confirmModalMessage) {
+      onConfirm();
+      return;
+    }
+    pendingConfirmAction = onConfirm;
+    els.confirmModalTitle.textContent = title;
+    els.confirmModalMessage.textContent = message;
+    els.confirmModal.classList.remove('hidden');
+    if (els.btnConfirmOk) els.btnConfirmOk.focus();
+  }
+
+  function closeConfirmModal() {
+    pendingConfirmAction = null;
+    if (els.confirmModal) els.confirmModal.classList.add('hidden');
   }
 
   function renderApiKeyModal() {
@@ -231,7 +269,21 @@
       closeBtn.setAttribute('aria-label', `Close room ${room.name || room.id}`);
       closeBtn.addEventListener('click', (ev) => {
         ev.stopPropagation();
-        vscode.postMessage({ type: 'deleteRoom', projectId: project ? project.id : '', roomId: room.id });
+        const hasHistory = Array.isArray(room.sessions) && room.sessions.some(
+          (s) => Array.isArray(s.messages) && s.messages.length > 0
+        );
+        const doDelete = () => {
+          vscode.postMessage({ type: 'deleteRoom', projectId: project ? project.id : '', roomId: room.id });
+        };
+        if (hasHistory) {
+          requestConfirm(
+            'CLOSE ROOM',
+            `Close room "${room.name || room.id}" and discard its session history?`,
+            doDelete
+          );
+        } else {
+          doDelete();
+        }
       });
       wrap.appendChild(closeBtn);
       els.roomTabs.appendChild(wrap);
@@ -246,6 +298,10 @@
     const c = appState.customizations || { rules: 0, skills: 0, hasBrief: false, hooks: 0 };
     els.statusCustomizations.textContent = `RULES:${c.rules || 0} SKILLS:${c.skills || 0} HOOKS:${c.hooks || 0}`;
 
+    renderOracleStatus();
+  }
+
+  function renderOracleStatus() {
     const o = appState.oracle || {};
     const posture = o.configured ? (o.enabled === false ? 'OFF' : (o.posture || 'ACTIVE')) : 'STANDALONE';
     const noise = Math.max(0, Math.min(100, Number(o.noiseScore || 0)));
@@ -253,21 +309,26 @@
     const tier2On = Boolean(o.judgeEnabled);
 
     if (els.oraclePosture) {
-      const hasRtAlerts = o.configured && o.enabled !== false && Array.isArray(o.runtimeAlerts) && o.runtimeAlerts.length > 0;
-      const pendingAsk = o.configured && o.enabled !== false && Number(o.pendingApprovals || 0) > 0
-        ? ` · ASK:${Number(o.pendingApprovals)}`
-        : '';
+      const active = Boolean(o.configured && o.enabled !== false);
+      const hasRtAlerts = active && Array.isArray(o.runtimeAlerts) && o.runtimeAlerts.length > 0;
+      const pendingAskCount = active ? Number(o.pendingApprovals || 0) : 0;
+      const pendingAsk = pendingAskCount > 0 ? ` · ASK:${pendingAskCount}` : '';
       els.oraclePosture.textContent = `ORACLE: ${String(posture).toUpperCase()}${hasRtAlerts ? ` · RT:${o.runtimeAlerts.length}!` : ''}${pendingAsk}`;
       els.oraclePosture.title = hasRtAlerts
         ? o.runtimeAlerts.join('\n')
         : (o.runtimeContainers > 0 ? `Runtime containers: ${o.runtimeContainers} (noise=${o.runtimeNoiseScore || 0})` : '');
-      els.oraclePosture.className = 'status-pill ' + (o.configured && o.enabled !== false ? 'oracle-badge-on' : 'oracle-badge-off');
+      const badgeClass = hasRtAlerts
+        ? 'oracle-badge-danger'
+        : (pendingAskCount > 0 ? 'oracle-badge-warn' : (active ? 'oracle-badge-on' : 'oracle-badge-off'));
+      els.oraclePosture.className = `status-pill ${badgeClass}`;
     }
     if (els.oracleNoiseLabel) {
       els.oracleNoiseLabel.textContent = `NOISE: ${noise}`;
     }
     if (els.oracleNoiseBar) {
       els.oracleNoiseBar.value = noise;
+      const noiseLevelClass = noise >= 70 ? 'noise-high' : (noise >= 40 ? 'noise-mid' : 'noise-low');
+      els.oracleNoiseBar.className = `oracle-noise-bar ${noiseLevelClass}`;
     }
     if (els.oracleCoverage) {
       els.oracleCoverage.textContent = `COV: ${String(cov).toUpperCase()}`;
@@ -277,7 +338,9 @@
       els.oracleTier2.className = 'status-pill ' + (tier2On ? 'oracle-badge-on' : 'oracle-badge-off');
     }
 
-    els.statusNotice.textContent = appState.notice || 'READY · ZERO TELEMETRY';
+    const noticeText = appState.notice || 'READY · ZERO TELEMETRY';
+    els.statusNotice.textContent = noticeText;
+    els.statusNotice.title = noticeText;
   }
 
   function renderOracleApprovals() {
@@ -292,7 +355,7 @@
     }
 
     if (!banner) {
-      banner = createEl('div', 'approval-bar');
+      banner = createEl('div', 'oracle-approvals-banner');
       banner.id = 'oracle-approvals-banner';
       const statusStrip = document.querySelector('.status-strip');
       if (statusStrip && statusStrip.parentNode) {
@@ -308,7 +371,7 @@
     for (const appr of approvals) {
       if (!appr || typeof appr !== 'object') continue;
       const decisionId = String(appr.decision_id || '');
-      const item = createEl('div', 'approval-bar');
+      const item = createEl('div', 'oracle-approval-item');
       const head = createEl('div', 'approval-header');
       const source = [
         appr.caller || 'external-agent',
@@ -342,6 +405,115 @@
     }
   }
 
+  /**
+   * Renders a message body safely via DOM nodes (zero innerHTML), turning fenced code blocks
+   * in assistant responses into interactive Copy + Run blocks.
+   * @param {string} content
+   * @param {string} sessionId
+   * @param {string} role
+   * @returns {HTMLElement}
+   */
+  function renderMessageBody(content, sessionId, role) {
+    const body = createEl('div', 'msg-body');
+    const text = String(content || '');
+    if (role !== 'assistant' || !text.includes('```')) {
+      body.textContent = text;
+      return body;
+    }
+
+    const fenceRe = /```([a-zA-Z0-9_-]*)[ \t]*\r?\n([\s\S]*?)```/g;
+    let lastIdx = 0;
+    let match;
+    let foundFence = false;
+
+    while ((match = fenceRe.exec(text)) !== null) {
+      foundFence = true;
+      const before = text.slice(lastIdx, match.index);
+      if (before.trim()) {
+        body.appendChild(createEl('div', 'msg-text', before.replace(/^\n+|\n+$/g, '')));
+      }
+
+      const lang = (match[1] || '').trim().toLowerCase();
+      const code = match[2].replace(/\n$/, '');
+
+      const block = createEl('div', 'code-block');
+      const header = createEl('div', 'code-block-header');
+      header.appendChild(createEl('span', '', lang || 'code'));
+
+      const actions = createEl('div', 'code-block-actions');
+      const copyBtn = createEl('button', 'btn-compact', 'Copy');
+      copyBtn.setAttribute('type', 'button');
+      /** @type {any} */
+      let copyTimer = null;
+      copyBtn.addEventListener('click', () => {
+        const done = () => {
+          copyBtn.textContent = 'Copied';
+          if (copyTimer) clearTimeout(copyTimer);
+          copyTimer = setTimeout(() => {
+            copyBtn.textContent = 'Copy';
+            copyTimer = null;
+          }, 1200);
+        };
+        if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+          navigator.clipboard.writeText(code).then(done).catch(() => {});
+        } else {
+          done();
+        }
+      });
+      actions.appendChild(copyBtn);
+
+      const isShell = !lang || ['bash', 'sh', 'zsh', 'shell', 'cmd'].includes(lang);
+      if (isShell && code.trim()) {
+        const runBtn = createEl('button', 'btn-accent btn-compact', 'Run');
+        runBtn.setAttribute('type', 'button');
+        runBtn.setAttribute('title', 'Evaluate via Guardrails/Oracle and execute in session container');
+        runBtn.addEventListener('click', () => {
+          vscode.postMessage({ type: 'runCommand', sessionId, command: code });
+        });
+        actions.appendChild(runBtn);
+      }
+
+      header.appendChild(actions);
+      block.appendChild(header);
+      block.appendChild(createEl('pre', 'code-block-pre', code));
+      body.appendChild(block);
+
+      lastIdx = fenceRe.lastIndex;
+    }
+
+    if (!foundFence) {
+      body.textContent = text;
+      return body;
+    }
+
+    const tail = text.slice(lastIdx);
+    if (tail.trim()) {
+      body.appendChild(createEl('div', 'msg-text', tail.replace(/^\n+|\n+$/g, '')));
+    }
+    return body;
+  }
+
+  /**
+   * Returns normalized containers sorted with running containers first.
+   * @returns {Array<{ name: string, status: string, running: boolean }>}
+   */
+  function getSortedContainers() {
+    const raw = Array.isArray(appState.containers) ? appState.containers : [];
+    const list = raw
+      .map((c) => {
+        if (typeof c === 'string') return { name: c, status: '', running: false };
+        if (!c || typeof c !== 'object') return null;
+        const name = String(c.name || c.id || '').trim();
+        if (!name) return null;
+        const status = String(c.status || c.state || '');
+        const lower = status.toLowerCase();
+        return { name, status, running: lower.includes('running') || lower.startsWith('up') };
+      })
+      .filter(Boolean);
+    list.sort((a, b) => Number(b.running) - Number(a.running) || a.name.localeCompare(b.name));
+    return /** @type {Array<{ name: string, status: string, running: boolean }>} */ (list);
+  }
+
   function renderSessionGrid() {
     /** @type {Map<string, { value: string, selStart: number | null, selEnd: number | null, focused: boolean, scrollTop: number, atBottom: boolean }>} */
     const prevPanes = new Map();
@@ -368,8 +540,12 @@
     const sessions = room && Array.isArray(room.sessions) ? room.sessions : [];
 
     els.sessionGrid.className = 'session-grid';
-    const cols = Math.min(Math.max(sessions.length, 1), 4);
-    els.sessionGrid.classList.add(`cols-${cols}`);
+    if (sessions.length >= 5) {
+      els.sessionGrid.classList.add('cols-many');
+    } else {
+      const cols = Math.min(Math.max(sessions.length, 1), 4);
+      els.sessionGrid.classList.add(`cols-${cols}`);
+    }
 
     if (sessions.length === 0) {
       els.sessionGrid.appendChild(createEl('div', 'empty-state', 'No active sessions in this room. Click + SESSION to spawn a parallel operator pane.'));
@@ -379,6 +555,7 @@
     const providerKeys = Object.keys(appState.providers || {});
     const modes = Array.isArray(appState.modes) ? appState.modes : ['plan', 'ask', 'auto', 'bypass'];
     const personaKeys = Object.keys(appState.personas || { operator: {}, mentor: {}, stealth: {} });
+    const sortedContainers = getSortedContainers();
 
     for (const session of sessions) {
       const pane = createEl('section', 'session-pane');
@@ -402,6 +579,15 @@
         local ? 'LOCAL · AIR-GAP' : 'CLOUD · REDACTED'
       );
       badgeGroup.appendChild(opsecBadge);
+
+      const taintInfo = appState.sessionTaints && appState.sessionTaints[session.id];
+      if (taintInfo && Number(taintInfo.count || 0) > 0) {
+        const taintPill = createEl('span', 'opsec-badge taint-badge', `TAINTED:${taintInfo.count}`);
+        const idsPreview = Array.isArray(taintInfo.ids) ? taintInfo.ids.slice(-5).join(', ') : '';
+        taintPill.setAttribute('title', `CaMeL untrusted tool outputs tracked (${taintInfo.count}): ${idsPreview}`);
+        badgeGroup.appendChild(taintPill);
+      }
+
       badgeGroup.appendChild(createEl('span', 'mode-badge', (session.mode || 'ask').toUpperCase()));
 
       const closeSessBtn = createEl('button', 'btn-icon', '×');
@@ -409,7 +595,19 @@
       closeSessBtn.setAttribute('title', `Close session "${session.title || session.id}"`);
       closeSessBtn.setAttribute('aria-label', `Close session ${session.title || session.id}`);
       closeSessBtn.addEventListener('click', () => {
-        vscode.postMessage({ type: 'deleteSession', sessionId: session.id });
+        const hasHistory = Array.isArray(session.messages) && session.messages.length > 0;
+        const doDelete = () => {
+          vscode.postMessage({ type: 'deleteSession', sessionId: session.id });
+        };
+        if (hasHistory) {
+          requestConfirm(
+            'CLOSE SESSION',
+            `Close session "${session.title || session.id}" and discard ${session.messages.length} message(s)?`,
+            doDelete
+          );
+        } else {
+          doDelete();
+        }
       });
       badgeGroup.appendChild(closeSessBtn);
 
@@ -418,6 +616,46 @@
 
       // Per-session selectors row
       const controlsRow = createEl('div', 'session-controls');
+
+      // Per-session Container picker (running containers listed first)
+      const containerSel = /** @type {HTMLSelectElement} */ (createEl('select', 'session-select'));
+      containerSel.setAttribute('aria-label', 'Container');
+      containerSel.setAttribute('title', 'Target AITS execution container for this session');
+      const knownNames = new Set(sortedContainers.map((c) => c.name));
+      if (sortedContainers.length === 0 && !session.container) {
+        const emptyOpt = createEl('option', '', '(no container)');
+        emptyOpt.setAttribute('value', '');
+        containerSel.appendChild(emptyOpt);
+      } else {
+        if (!session.container) {
+          const defaultRunning = sortedContainers.find((c) => c.running) || sortedContainers[0];
+          const autoOpt = createEl('option', '', defaultRunning ? `auto (${defaultRunning.name})` : '(no container)');
+          autoOpt.setAttribute('value', '');
+          autoOpt.setAttribute('selected', 'selected');
+          containerSel.appendChild(autoOpt);
+        }
+        if (session.container && !knownNames.has(session.container)) {
+          const curOpt = createEl('option', '', session.container);
+          curOpt.setAttribute('value', session.container);
+          curOpt.setAttribute('selected', 'selected');
+          containerSel.appendChild(curOpt);
+        }
+        for (const c of sortedContainers) {
+          const label = c.running || !c.status ? c.name : `${c.name} (${c.status})`;
+          const opt = createEl('option', '', label);
+          opt.setAttribute('value', c.name);
+          if (c.name === session.container) opt.setAttribute('selected', 'selected');
+          containerSel.appendChild(opt);
+        }
+      }
+      containerSel.addEventListener('change', () => {
+        vscode.postMessage({
+          type: 'updateSessionSettings',
+          sessionId: session.id,
+          patch: { container: containerSel.value }
+        });
+      });
+      controlsRow.appendChild(containerSel);
 
       const providerSel = /** @type {HTMLSelectElement} */ (createEl('select', 'session-select'));
       providerSel.setAttribute('aria-label', 'LLM Provider');
@@ -572,44 +810,58 @@
             meta.appendChild(createEl('span', '', String(msg.timestamp).slice(11, 19)));
           }
           card.appendChild(meta);
-          card.appendChild(createEl('div', 'msg-body', msg.content || ''));
+          card.appendChild(renderMessageBody(msg.content || '', session.id, role));
           feed.appendChild(card);
         }
       }
+      if (busySessions.has(session.id)) {
+        feed.appendChild(createEl('div', 'session-busy', 'PROCESSING...'));
+      }
       pane.appendChild(feed);
 
-      // Pending approval bar for this session
-      const pending = appState.pendingApprovals && appState.pendingApprovals[session.id];
-      if (pending) {
-        const bar = createEl('div', 'approval-bar');
-        const barHead = createEl('div', 'approval-header');
-        barHead.appendChild(createEl('span', '', `APPROVAL REQUIRED · ${pending.container || 'container'}`));
-        barHead.appendChild(createEl('span', '', pending.mode ? pending.mode.toUpperCase() : 'ASK'));
-        bar.appendChild(barHead);
+      // Pending approval queue for this session (supports multiple queued commands)
+      const rawPending = appState.pendingApprovals && appState.pendingApprovals[session.id];
+      const pendingList = Array.isArray(rawPending) ? rawPending : (rawPending ? [rawPending] : []);
+      if (pendingList.length > 0) {
+        const stack = createEl('div', 'session-approvals-stack');
+        for (const pending of pendingList) {
+          const bar = createEl('div', 'approval-bar');
+          const barHead = createEl('div', 'approval-header');
+          const headLabel = pending.oracleAsk
+            ? `ORACLE ASK · ${pending.container || 'container'}`
+            : `APPROVAL REQUIRED · ${pending.container || 'container'}`;
+          barHead.appendChild(createEl('span', '', headLabel));
+          const rightTag = pending.oracleDecisionId
+            ? `${pending.mode ? pending.mode.toUpperCase() : 'ASK'} · ${pending.oracleDecisionId}`
+            : (pending.mode ? pending.mode.toUpperCase() : 'ASK');
+          barHead.appendChild(createEl('span', 'mono', rightTag));
+          bar.appendChild(barHead);
 
-        bar.appendChild(createEl('div', 'approval-command', pending.command || ''));
+          bar.appendChild(createEl('div', 'approval-command', pending.command || ''));
 
-        if (pending.outOfScope) {
-          bar.appendChild(createEl('div', 'approval-warning', `SCOPE WARNING: ${pending.reason || 'Target outside declared scope'}`));
-        } else if (pending.reason) {
-          bar.appendChild(createEl('div', 'kc-detail', pending.reason));
+          if (pending.outOfScope) {
+            bar.appendChild(createEl('div', 'approval-warning', `SCOPE WARNING: ${pending.reason || 'Target outside declared scope'}`));
+          } else if (pending.reason) {
+            bar.appendChild(createEl('div', 'kc-detail', pending.reason));
+          }
+
+          const actions = createEl('div', 'approval-actions');
+          const approveBtn = createEl('button', 'btn-accent btn-compact', 'Approve & Exec');
+          approveBtn.setAttribute('type', 'button');
+          approveBtn.addEventListener('click', () => {
+            vscode.postMessage({ type: 'approveCommand', approvalId: pending.id, sessionId: session.id });
+          });
+          const denyBtn = createEl('button', 'btn-danger btn-compact', 'Deny');
+          denyBtn.setAttribute('type', 'button');
+          denyBtn.addEventListener('click', () => {
+            vscode.postMessage({ type: 'denyCommand', approvalId: pending.id, sessionId: session.id });
+          });
+          actions.appendChild(approveBtn);
+          actions.appendChild(denyBtn);
+          bar.appendChild(actions);
+          stack.appendChild(bar);
         }
-
-        const actions = createEl('div', 'approval-actions');
-        const approveBtn = createEl('button', 'btn-accent btn-compact', 'Approve & Exec');
-        approveBtn.setAttribute('type', 'button');
-        approveBtn.addEventListener('click', () => {
-          vscode.postMessage({ type: 'approveCommand', approvalId: pending.id, sessionId: session.id });
-        });
-        const denyBtn = createEl('button', 'btn-danger btn-compact', 'Deny');
-        denyBtn.setAttribute('type', 'button');
-        denyBtn.addEventListener('click', () => {
-          vscode.postMessage({ type: 'denyCommand', approvalId: pending.id, sessionId: session.id });
-        });
-        actions.appendChild(approveBtn);
-        actions.appendChild(denyBtn);
-        bar.appendChild(actions);
-        pane.appendChild(bar);
+        pane.appendChild(stack);
       }
 
       // Prompt Composer
@@ -624,6 +876,15 @@
         const prompt = input.value.trim();
         if (!prompt) return;
         input.value = '';
+        // Optimistic user message render so standalone HTTP mode shows prompt immediately
+        if (!Array.isArray(session.messages)) session.messages = [];
+        session.messages.push({
+          role: 'user',
+          content: prompt,
+          timestamp: new Date().toISOString()
+        });
+        busySessions.add(session.id);
+        renderSessionGrid();
         vscode.postMessage({ type: 'sendPrompt', sessionId: session.id, prompt });
       });
 
@@ -783,8 +1044,9 @@
         if (edge.label) {
           svg.appendChild(createSvgEl('text', {
             class: 'svg-edge-label',
-            x: midX - 16,
-            y: Math.round((y1 + y2) / 2) - 4
+            x: midX,
+            y: Math.round((y1 + y2) / 2) - 4,
+            'text-anchor': 'middle'
           }, String(edge.label).slice(0, 14)));
         }
       }
@@ -864,8 +1126,9 @@
             : (noiseVal > 0 ? `N:${noiseVal}` : (h.status || 'TGT').slice(0, 6).toUpperCase());
           g.appendChild(createSvgEl('text', {
             class: `svg-node-meta ${noiseClass}`,
-            x: item.x + nodeW - 44,
-            y: item.y + 58
+            x: item.x + nodeW - 10,
+            y: item.y + 58,
+            'text-anchor': 'end'
           }, rightBadge));
 
           svg.appendChild(g);
@@ -974,17 +1237,42 @@
   function renderKillChain() {
     clearEl(els.killChainList);
     const nodes = Array.isArray(appState.killChain) ? appState.killChain : [];
+
+    if (els.kcParent) {
+      const prevParent = els.kcParent.value;
+      clearEl(els.kcParent);
+      const noneOpt = createEl('option', '', 'No parent node');
+      noneOpt.setAttribute('value', '');
+      els.kcParent.appendChild(noneOpt);
+      for (const n of nodes) {
+        const opt = createEl('option', '', `[${String(n.stage || 'recon').toUpperCase()}] ${n.title || n.id}`);
+        opt.setAttribute('value', n.id);
+        if (n.id === prevParent) opt.setAttribute('selected', 'selected');
+        els.kcParent.appendChild(opt);
+      }
+    }
+
     if (nodes.length === 0) {
       els.killChainList.appendChild(createEl('div', 'empty-state', 'No kill-chain nodes recorded yet.'));
       return;
     }
+    const byId = new Map(nodes.map((n) => [n.id, n]));
     for (const node of nodes) {
       const card = createEl('div', 'kc-node');
-      const stageLine = node.target
-        ? `${node.stage || 'recon'} · ${node.target}`
-        : (node.stage || 'recon');
-      card.appendChild(createEl('div', 'kc-stage', stageLine));
+      const stageParts = [node.stage || 'recon'];
+      if (node.severity) stageParts.push(String(node.severity).toUpperCase());
+      if (node.target) stageParts.push(node.target);
+      card.appendChild(createEl('div', 'kc-stage', stageParts.join(' · ')));
       card.appendChild(createEl('div', 'kc-title', node.title || node.host || node.id));
+      if (Array.isArray(node.parentIds) && node.parentIds.length > 0) {
+        const parentLabels = node.parentIds
+          .map((pid) => {
+            const p = byId.get(pid);
+            return p ? (p.title || p.id) : pid;
+          })
+          .join(', ');
+        card.appendChild(createEl('div', 'kc-detail', `Parent: ${parentLabels}`));
+      }
       if (node.detail || node.evidence) {
         card.appendChild(createEl('div', 'kc-detail', node.detail || node.evidence));
       }
@@ -1091,13 +1379,16 @@
     els.tmapInNotes.value = '';
   });
 
-  els.btnAddKc.addEventListener('click', () => {
+  function submitKillChainNode() {
     const title = els.kcTitle.value.trim();
     if (!title) return;
+    const parentId = els.kcParent ? els.kcParent.value.trim() : '';
     vscode.postMessage({
       type: 'addKillChainNode',
       node: {
         stage: els.kcStage.value,
+        severity: els.kcSeverity ? els.kcSeverity.value : 'info',
+        parentIds: parentId ? [parentId] : [],
         target: els.kcTarget ? els.kcTarget.value.trim() : '',
         title,
         detail: els.kcDetail.value.trim()
@@ -1106,7 +1397,16 @@
     if (els.kcTarget) els.kcTarget.value = '';
     els.kcTitle.value = '';
     els.kcDetail.value = '';
-  });
+  }
+
+  if (els.kcForm) {
+    els.kcForm.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      submitKillChainNode();
+    });
+  } else if (els.btnAddKc) {
+    els.btnAddKc.addEventListener('click', submitKillChainNode);
+  }
 
   function triggerAtlasSearch() {
     const query = els.atlasQuery.value.trim();
@@ -1146,14 +1446,46 @@
     els.apikeyInput.value = '';
   });
 
+  // Confirm Modal bindings
+  if (els.btnCloseConfirm) els.btnCloseConfirm.addEventListener('click', closeConfirmModal);
+  if (els.btnConfirmCancel) els.btnConfirmCancel.addEventListener('click', closeConfirmModal);
+  if (els.confirmModal) {
+    els.confirmModal.addEventListener('click', (ev) => {
+      if (ev.target === els.confirmModal) closeConfirmModal();
+    });
+  }
+  if (els.btnConfirmOk) {
+    els.btnConfirmOk.addEventListener('click', () => {
+      const action = pendingConfirmAction;
+      closeConfirmModal();
+      if (typeof action === 'function') action();
+    });
+  }
+  document.addEventListener('keydown', (ev) => {
+    if (ev.key === 'Escape') {
+      if (els.confirmModal && !els.confirmModal.classList.contains('hidden')) {
+        closeConfirmModal();
+      } else if (!els.apikeyModal.classList.contains('hidden')) {
+        closeApiKeyModal();
+      }
+    }
+  });
+
   window.addEventListener('message', (event) => {
     const msg = event.data;
     if (!msg || typeof msg !== 'object') return;
 
     switch (msg.type) {
       case 'stateUpdate':
+        busySessions.clear();
         appState = Object.assign({}, appState, msg.state || {});
         renderAll();
+        break;
+      case 'oracleUpdate':
+        if (msg.oracle) appState.oracle = msg.oracle;
+        if (Array.isArray(msg.oracleApprovals)) appState.oracleApprovals = msg.oracleApprovals;
+        renderOracleStatus();
+        renderOracleApprovals();
         break;
       case 'modelsProbed':
         if (msg.provider) {
@@ -1187,14 +1519,27 @@
         appState.atlasDocument = msg.document || null;
         renderAtlas();
         break;
+      case 'error':
+        busySessions.clear();
+        appState.notice = `ERROR: ${msg.error || 'Request failed'}`;
+        renderOracleStatus();
+        renderSessionGrid();
+        break;
       case 'notice':
         appState.notice = msg.text || '';
-        renderTopBar();
+        renderOracleStatus();
         break;
       default:
         break;
     }
   });
+
+  // Lightweight 3s background poll for Oracle telemetry & pending approvals when visible
+  setInterval(() => {
+    if (document.visibilityState === 'visible' && appState.oracle && appState.oracle.configured) {
+      vscode.postMessage({ type: 'refreshOracle' });
+    }
+  }, 3000);
 
   vscode.postMessage({ type: 'ready' });
 })();

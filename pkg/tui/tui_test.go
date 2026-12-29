@@ -182,13 +182,16 @@ func TestTableResponsiveWidths(t *testing.T) {
 func TestNoiseMeterAndKVLine(t *testing.T) {
 	plain := PlainTheme()
 	gotPlain := NoiseMeter(82, 75, 10, plain)
-	if gotPlain != "[########--] 82/75" {
-		t.Fatalf("plain NoiseMeter = %q, want [########--] 82/75", gotPlain)
+	if gotPlain != "[##########] 82/75" {
+		t.Fatalf("plain NoiseMeter = %q, want [##########] 82/75", gotPlain)
+	}
+	if gotHalf := NoiseMeter(20, 40, 10, plain); gotHalf != "[#####-----] 20/40" {
+		t.Fatalf("threshold-scaled NoiseMeter(20, 40) = %q, want [#####-----] 20/40", gotHalf)
 	}
 
 	tc := NewTheme(true, true)
 	gotErr := NoiseMeter(82, 75, 10, tc)
-	if StripANSI(gotErr) != "[████████░░] 82/75" {
+	if StripANSI(gotErr) != "[██████████] 82/75" {
 		t.Fatalf("color NoiseMeter stripped = %q", StripANSI(gotErr))
 	}
 	if !strings.Contains(gotErr, "212;138;138") {
@@ -205,9 +208,67 @@ func TestNoiseMeterAndKVLine(t *testing.T) {
 		t.Fatalf("expected warn color for 50/75, got %q", gotWarn)
 	}
 
+	gotZero := NoiseMeter(0, 0, 10, tc)
+	if strings.Contains(gotZero, "158;197;168") || !strings.Contains(gotZero, "168;168;168") {
+		t.Fatalf("expected muted color (not Ok) for 0/0, got %q", gotZero)
+	}
+	gotOverZero := NoiseMeter(5, 0, 10, tc)
+	if !strings.Contains(gotOverZero, "212;138;138") || StripANSI(gotOverZero) != "[██████████] 5/0" {
+		t.Fatalf("expected err full bar for 5/0, got %q", gotOverZero)
+	}
+
 	kv := KVLine("reason", "Noise score 82 exceeds standard threshold (75)", 10, 30, tc)
 	if VisibleWidth(kv) > 30 {
 		t.Fatalf("KVLine exceeded maxWidth=30: %d (%q)", VisibleWidth(kv), StripANSI(kv))
+	}
+}
+
+func TestTabNormalizationAndInlineRegion(t *testing.T) {
+	if got := VisibleWidth("a\tb"); got != 6 {
+		t.Fatalf("VisibleWidth(\"a\\tb\") = %d, want 6", got)
+	}
+	tr := Truncate("a\tb\tc", 8)
+	if strings.ContainsRune(tr, '\t') {
+		t.Fatalf("Truncate left raw tab: %q", tr)
+	}
+	if VisibleWidth(tr) > 8 {
+		t.Fatalf("Truncate width %d > 8: %q", VisibleWidth(tr), tr)
+	}
+
+	var buf bytes.Buffer
+	reg := NewInlineRegion(&buf, PlainTheme(), true)
+	reg.Render([]string{"col1\tcol2\tcol3"}, 12)
+	if strings.Contains(buf.String(), "\t") {
+		t.Fatalf("InlineRegion emitted raw tab: %q", buf.String())
+	}
+	line := strings.TrimPrefix(strings.TrimSuffix(buf.String(), "\r\n"), "\x1b[?25l")
+	if VisibleWidth(line) > 12 {
+		t.Fatalf("InlineRegion line exceeded 12 cols: %d (%q)", VisibleWidth(line), line)
+	}
+}
+
+func TestPickerFooterProtectsMetaOnLongPreview(t *testing.T) {
+	longPreview := "export USER='administrator' PASSWORD='********' NT_HASH='********' DOMAIN='CORP.LOCAL' AITS_CRED_ID='c01' EXTRA='very-long-value-here'"
+	p := NewPicker(PickerConfig{
+		Title:       "aih set creds",
+		AllowReveal: true,
+		Theme:       PlainTheme(),
+		Items: []PickerItem{
+			{
+				ID:            "c01",
+				Columns:       []string{"c01", "administrator"},
+				Preview:       longPreview,
+				MaskedPreview: longPreview,
+			},
+		},
+	})
+	lines := p.renderLines(p.cfg.Items, nil, 0, 0, 5, false, 60)
+	footer := lines[len(lines)-1]
+	if VisibleWidth(footer) > 60 {
+		t.Fatalf("footer exceeded width 60: %d (%q)", VisibleWidth(footer), footer)
+	}
+	if !strings.HasSuffix(footer, "[Tab:reveal] [1/1]") {
+		t.Fatalf("expected protected right-aligned meta in footer, got %q", footer)
 	}
 }
 

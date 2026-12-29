@@ -159,6 +159,34 @@ func TestClassifyHALOGateVerdicts(t *testing.T) {
 	}
 }
 
+func TestHealthDecodesSidecarSchema(t *testing.T) {
+	sock := startMockUDSServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status":       "ok",
+			"ready":        true,
+			"model":        "deberta-v3-base-pi-int8.onnx",
+			"backend":      "onnx",
+			"socket":       "/tmp/opsec-judge.sock",
+			"loaded_heads": []string{"indirect_prompt_injection", "command_noise_tier"},
+			"rss_mb":       128.4,
+		})
+	})
+	cfg := DefaultConfig()
+	cfg.Enabled = true
+	cfg.SocketPath = sock
+	client, err := NewClient(cfg)
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	hs, err := client.Health(context.Background())
+	if err != nil {
+		t.Fatalf("Health: %v", err)
+	}
+	if !hs.Ready || hs.Model != "deberta-v3-base-pi-int8.onnx" || hs.Backend != "onnx" || len(hs.LoadedHeads) != 2 {
+		t.Fatalf("unexpected decoded sidecar health: %+v", hs)
+	}
+}
+
 func TestClassifyHonorsSidecarPerHeadThresholds(t *testing.T) {
 	sock := startMockUDSServer(t, func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(classifyResponse{

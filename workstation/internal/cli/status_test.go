@@ -133,3 +133,45 @@ func TestFetchUIStatus_OfflineRoEFallback(t *testing.T) {
 		}
 	}
 }
+
+func TestFetchUIStatus_RuntimeAlertsAndPendingApprovals(t *testing.T) {
+	tmp := t.TempDir()
+	sockPath := filepath.Join(tmp, "opsec.sock")
+	t.Setenv("AITS_OPSEC_AUDIT_LOG", filepath.Join(tmp, "missing-audit.jsonl"))
+
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer ln.Close()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/status", func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(oracleWireStatus{
+			Status:            "ok",
+			RoELoaded:         true,
+			Posture:           "stealth",
+			OracleEnabled:     true,
+			RuntimeContainers: 2,
+			RuntimeNoiseScore: 55,
+			RuntimeAlerts:     []string{"burst-scan", "port-sweep"},
+			PendingApprovals:  3,
+		})
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	cfg := &config.Config{Paths: config.PathsConfig{BaseDir: tmp, Sentinel: filepath.Join(tmp, "sentinel")}}
+	st := FetchUIStatus(context.Background(), cfg, nil)
+	if st.Oracle.RuntimeContainers != 2 || st.Oracle.RuntimeNoiseScore != 55 || len(st.Oracle.RuntimeAlerts) != 2 || st.Oracle.PendingApprovals != 3 {
+		t.Fatalf("unexpected runtime oracle telemetry: %+v", st.Oracle)
+	}
+
+	strip := formatStatusStrip(st, nil, 140, tui.PlainTheme())
+	for _, want := range []string{"ORACLE:ON", "55/40", "RT:2!", "ASK:3"} {
+		if !strings.Contains(strip, want) {
+			t.Errorf("status strip missing %q: %q", want, strip)
+		}
+	}
+}

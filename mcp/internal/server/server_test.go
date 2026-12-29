@@ -39,11 +39,9 @@ func (m *mockRunner) RunWithStdin(ctx context.Context, stdin io.Reader, name str
 		b, _ := io.ReadAll(stdin)
 		stdinStr = string(b)
 	}
-	// Record workspace tee writes
-	for i, a := range args {
-		if a == "tee" && i+2 < len(args) {
-			m.written[args[i+2]] = stdinStr
-		}
+	// Record atomic workspace writes (`exec -i <container> sh -c <script> _ <path>`)
+	if len(args) >= 6 && args[0] == "exec" && args[1] == "-i" && args[3] == "sh" {
+		m.written[args[len(args)-1]] = stdinStr
 	}
 	m.mu.Unlock()
 	if m.runFn != nil {
@@ -98,7 +96,11 @@ func newMockServer(t *testing.T, redact bool) (*Server, *mockRunner, *bytes.Buff
 		case "images":
 			return []byte(`{"ID":"img1","Repository":"aits/web","Tag":"latest","Size":"1GB"}`), nil, 0, nil
 		case "exec":
-			// Handle realpath/head/ls/mkdir/tee
+			// Handle atomic workspace_write (`exec -i <container> sh -c <script> _ <path>`)
+			if len(args) >= 6 && args[1] == "-i" && args[3] == "sh" {
+				return []byte(args[len(args)-1] + "\n"), nil, 0, nil
+			}
+			// Handle realpath/head/ls
 			for _, a := range args {
 				if a == "realpath" {
 					return []byte(args[len(args)-1] + "\n"), nil, 0, nil
@@ -184,7 +186,7 @@ func TestServerAllToolsAndGuardrails(t *testing.T) {
 	defer srv.Close()
 	d := srv.Dispatcher()
 
-	// Verify all 15 tools are registered
+	// Verify all 16 tools are registered (including list_jobs)
 	resp := d.Handle(context.Background(), &protocol.Request{
 		JSONRPC: protocol.JSONRPCVersion,
 		ID:      json.RawMessage("1"),
@@ -193,8 +195,8 @@ func TestServerAllToolsAndGuardrails(t *testing.T) {
 	rb, _ := json.Marshal(resp.Result)
 	var tl protocol.ToolsListResult
 	_ = json.Unmarshal(rb, &tl)
-	if len(tl.Tools) != 15 {
-		t.Fatalf("expected 15 tools, got %d", len(tl.Tools))
+	if len(tl.Tools) != 16 {
+		t.Fatalf("expected 16 tools, got %d", len(tl.Tools))
 	}
 
 	// list_containers only returns allowed aits-acme
@@ -265,6 +267,10 @@ func TestServerAllToolsAndGuardrails(t *testing.T) {
 	res = callTool(t, d, "poll_job_output", map[string]any{"job_id": startOut.JobID})
 	if res.IsError || !strings.Contains(res.Content[0].Text, "bg-output") {
 		t.Fatalf("poll_job_output failed: %+v", res)
+	}
+	res = callTool(t, d, "list_jobs", map[string]any{"state": "running"})
+	if res.IsError || !strings.Contains(res.Content[0].Text, startOut.JobID) {
+		t.Fatalf("list_jobs failed: %+v", res)
 	}
 	res = callTool(t, d, "kill_job", map[string]any{"job_id": startOut.JobID})
 	if res.IsError {

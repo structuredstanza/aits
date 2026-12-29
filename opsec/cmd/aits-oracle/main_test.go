@@ -160,15 +160,42 @@ func TestCLI_FormatEvaluateTTY_80And120Cols_AndNoColor(t *testing.T) {
 				t.Fatalf("width %d: line visible width %d exceeds %d: %q", width, vw, width, line)
 			}
 		}
-		// Plain NoiseMeter uses '#' and '-'
-		if !strings.Contains(out, "[########--] 82/75") {
+		// Plain NoiseMeter uses '#' and '-' scaled against threshold (82/75 -> full bar)
+		if !strings.Contains(out, "[##########] 82/75") {
 			t.Fatalf("width %d: missing plain NoiseMeter in %q", width, out)
 		}
-		for _, want := range []string{"ASK", "aits-oracle", "posture=standard", "reason", "mitre", "T1046", "detections", "coverage", "unmatched_unknown_risk", "burst", "12/min", "safer", "receipt"} {
+		for _, want := range []string{"ASK", "aits-oracle", "posture=standard", "dec-7f2a9c10", "reason", "mitre", "T1046", "detections", "coverage", "unmatched_unknown_risk", "burst", "12/min", "safer", "aits-oracle approvals approve dec-7f2a9c10", "receipt"} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("width %d: missing %q in output:\n%s", width, want, out)
 			}
 		}
+	}
+
+	// Verify 20-char decision_id is NOT clipped at 80 cols, burst 1/min is not warned, and taint/judge fields render.
+	richResp := eval.Response{
+		Verdict:         eval.VerdictAsk,
+		DecisionID:      "dec-0123456789abcdef",
+		Posture:         "stealth",
+		NoiseScore:      20,
+		Threshold:       40,
+		BurstRate1m:     1,
+		Tainted:         true,
+		TaintIDs:        []string{"taint-web-1"},
+		JudgeVerdict:    "ASK",
+		JudgeLatencyMS:  19,
+		JudgeConfidence: 0.77,
+		Reason:          "CaMeL taint policy",
+	}
+	richPlain80 := formatEvaluateTTY(richResp, 80, tui.PlainTheme())
+	for _, want := range []string{"dec-0123456789abcdef", "taint-web-1", "ASK", "19ms", "conf=0.77", "aits-oracle approvals approve dec-0123456789abcdef"} {
+		if !strings.Contains(richPlain80, want) {
+			t.Fatalf("rich evaluate 80-col missing %q in:\n%s", want, richPlain80)
+		}
+	}
+	richColor := formatEvaluateTTY(richResp, 80, tui.NewTheme(true, true))
+	warn1m := tui.NewTheme(true, true).Warn("1/min")
+	if strings.Contains(richColor, warn1m) {
+		t.Fatalf("burst 1/min must NOT be colored with Warn: %q", richColor)
 	}
 
 	// TrueColor theme at 120 cols + NO_COLOR env check
@@ -176,7 +203,7 @@ func TestCLI_FormatEvaluateTTY_80And120Cols_AndNoColor(t *testing.T) {
 	if !strings.Contains(colorOut, "\x1b[") {
 		t.Fatalf("expected ANSI sequences in color mode, got %q", colorOut)
 	}
-	if !strings.Contains(colorOut, "████████░░") {
+	if !strings.Contains(colorOut, "██████████") {
 		t.Fatalf("expected Unicode NoiseMeter bar in color mode, got %q", colorOut)
 	}
 	for _, line := range strings.Split(strings.TrimSuffix(colorOut, "\n"), "\n") {
@@ -193,20 +220,24 @@ func TestCLI_FormatEvaluateTTY_80And120Cols_AndNoColor(t *testing.T) {
 
 func TestCLI_FormatStatusTTY(t *testing.T) {
 	st := server.StatusResponse{
-		Status:         "ok",
-		Version:        "0.1.0",
-		Socket:         "/home/user/.aits/opsec.sock",
-		RoELoaded:      true,
-		Engagement:     "acme-2026",
-		Posture:        "stealth",
-		RoEHash:        "sha256:deadbeef1234",
-		RequireVPN:     true,
-		VPNActiveIface: "tun0",
-		VPNOK:          true,
-		KBRuleCount:    42,
-		BurstRate1m:    5,
-		JudgeEnabled:   true,
-		CloudLLMPolicy: "pseudonymize",
+		Status:           "ok",
+		Version:          "0.1.0",
+		Socket:           "/home/user/.aits/opsec.sock",
+		RoELoaded:        true,
+		Engagement:       "acme-2026",
+		Posture:          "stealth",
+		RoEHash:          "sha256:deadbeef1234",
+		RequireVPN:       true,
+		VPNActiveIface:   "tun0",
+		VPNOK:            true,
+		KBRuleCount:      42,
+		BurstRate1m:      5,
+		OracleEnabled:    true,
+		JudgeEnabled:     true,
+		JudgeLatencyMS:   14,
+		JudgeConfidence:  0.93,
+		PendingApprovals: 3,
+		CloudLLMPolicy:   "pseudonymize",
 	}
 
 	for _, width := range []int{80, 120} {
@@ -216,11 +247,28 @@ func TestCLI_FormatStatusTTY(t *testing.T) {
 				t.Fatalf("status width %d: line visible width %d exceeds %d: %q", width, vw, width, line)
 			}
 		}
-		for _, want := range []string{"OK", "0600", "acme-2026", "stealth", "tun0", "42", "5", "on", "pseudonymize", "sha256:deadbeef1234"} {
+		for _, want := range []string{"OK", "oracle", "0600", "acme-2026", "stealth", "tun0", "42", "5", "pending_approvals", "3", "on (14ms, conf=0.93)", "pseudonymize", "sha256:deadbeef1234"} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("status width %d: missing %q in:\n%s", width, want, out)
 			}
 		}
+	}
+
+	// Oracle disabled -> top badge flips to OFF and oracle line shows off.
+	stOff := st
+	stOff.OracleEnabled = false
+	offOut := formatStatusTTY(stOff, 80, tui.PlainTheme())
+	if !strings.HasPrefix(offOut, "OFF ") || !strings.Contains(offOut, "off (bypassed)") {
+		t.Fatalf("expected OFF badge and oracle off line, got:\n%s", offOut)
+	}
+
+	// Missing RoE -> top badge flips to DEGRADED and roe_error renders.
+	stDeg := st
+	stDeg.RoELoaded = false
+	stDeg.RoEError = "roe.yml not found"
+	degOut := formatStatusTTY(stDeg, 80, tui.PlainTheme())
+	if !strings.HasPrefix(degOut, "DEGRADED ") || !strings.Contains(degOut, "roe_error") || !strings.Contains(degOut, "roe.yml not found") {
+		t.Fatalf("expected DEGRADED badge and roe_error line, got:\n%s", degOut)
 	}
 }
 
@@ -603,7 +651,7 @@ func TestCLI_OracleTUIState_NavigationAndDetail(t *testing.T) {
 	lines := s.render(120, 10, tui.PlainTheme()) // pageSize = 10 - 6 = 4
 	joined := strings.Join(lines, "\n")
 	for _, want := range []string{
-		"noise [#######---] 65/40",
+		"noise [##########] 65/40",
 		"oracle:on",
 		"roe:stealth",
 		"vpn:wg0",
@@ -871,11 +919,25 @@ func TestCLI_TelemetrySubcommandAndFormatTTY(t *testing.T) {
 				t.Fatalf("telemetry width %d: line visible width %d exceeds %d: %q", width, vw, width, line)
 			}
 		}
-		for _, want := range []string{"CONTAINER", "PID", "IPS", "PORTS", "SYN", "SENS", "TX/S", "RX/S", "NOISE", "ALERTS", "aits-op1", "4242", "2048", "4096", "85", "SYN scan burst"} {
+		for _, want := range []string{"CONTAINER", "PID", "IPS", "PORTS", "SYN", "SENS", "TX/S", "RX/S", "NOISE", "ALERTS", "aits-op1", "4242", "2.0KB/s", "4.0KB/s", "85", "SYN scan burst"} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("telemetry width %d: missing %q in:\n%s", width, want, out)
 			}
 		}
+	}
+	// Color mode highlights NOISE and ALERTS and formats MB/s.
+	sampleMB := []telemetry.ContainerMetrics{{
+		Container:         "aits-exfil",
+		PID:               5000,
+		TxBytesPerSec:     14 * 1024 * 1024,
+		RxBytesPerSec:     512,
+		RuntimeNoiseScore: 95,
+		OutOfScopeIPs:     []string{"1.1.1.1"},
+		Alerts:            []string{"out-of-scope live socket: 1.1.1.1"},
+	}}
+	colorTel := formatTelemetryTTY(sampleMB, 100, tui.NewTheme(true, true))
+	if !strings.Contains(colorTel, "14.0MB/s") || !strings.Contains(colorTel, "512B/s") || !strings.Contains(colorTel, "\x1b[") || !strings.Contains(colorTel, "1.1.1.1") {
+		t.Fatalf("unexpected colored telemetry output:\n%s", colorTel)
 	}
 
 	// 3. Live UDS round-trip via `aits-oracle telemetry --socket <sock> --json`
@@ -943,15 +1005,30 @@ func TestCLI_ApprovalsSubcommandAndTUIHotkeys(t *testing.T) {
 	if out := formatApprovalsTTY(nil, 80, tui.PlainTheme()); strings.TrimSpace(out) != "(no approval requests)" {
 		t.Fatalf("unexpected empty formatApprovalsTTY: %q", out)
 	}
+	origNow := presentationNow
+	presentationNow = func() time.Time { return time.Date(2026, 12, 29, 2, 15, 48, 0, time.UTC) }
+	t.Cleanup(func() { presentationNow = origNow })
+
 	sample := []eval.ApprovalRecord{
 		{
-			DecisionID: "dec-app-1",
+			DecisionID: "dec-0123456789abcdef",
 			Caller:     "mcp",
 			AgentID:    "agent-1",
+			Container:  "kali-1",
 			Command:    "curl -X POST http://10.10.20.14/api",
+			TaintIDs:   []string{"taint-1"},
 			Status:     eval.ApprovalPending,
 			Reason:     "CaMeL taint policy",
 			ExpiresAt:  "2026-12-29T02:20:00Z",
+		},
+		{
+			DecisionID: "dec-app-1",
+			Caller:     "mcp",
+			AgentID:    "agent-2",
+			Command:    "rm /tmp/old",
+			Status:     eval.ApprovalPending,
+			Reason:     "expired test",
+			ExpiresAt:  "2026-12-29T02:10:00Z",
 		},
 	}
 	for _, width := range []int{80, 120} {
@@ -964,7 +1041,7 @@ func TestCLI_ApprovalsSubcommandAndTUIHotkeys(t *testing.T) {
 				t.Fatalf("width %d: line visible width %d exceeds %d: %q", width, vw, width, line)
 			}
 		}
-		for _, want := range []string{"DECISION_ID", "STATUS", "dec-app-1", "PENDING", "agent-1"} {
+		for _, want := range []string{"DECISION_ID", "STATUS", "CONTAINER", "dec-0123456789abcdef", "dec-app-1", "PENDING", "agent-1", "kali-1", "taint:1", "in 4m12s", "expired"} {
 			if !strings.Contains(out, want) {
 				t.Fatalf("width %d: missing %q in:\n%s", width, want, out)
 			}
@@ -1081,6 +1158,77 @@ func TestCLI_ApprovalsSubcommandAndTUIHotkeys(t *testing.T) {
 	tuiState.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'x'}, 12)
 	if len(decidedCalls) != 2 || decidedCalls[0] != "dec-tui-1:approve" || decidedCalls[1] != "dec-tui-1:deny" {
 		t.Fatalf("unexpected TUI hotkey calls: %v", decidedCalls)
+	}
+
+	// 4. TUI 'p' Pending Approvals view, detail height clamp on small terminals, auto-follow, and Surface highlight.
+	tuiState.approvalsFn = func() ([]eval.ApprovalRecord, error) {
+		return []eval.ApprovalRecord{
+			{
+				DecisionID: "dec-pend-abcdef01234",
+				Caller:     "mcp",
+				AgentID:    "recon-1",
+				Container:  "kali-1",
+				Command:    "curl -X POST http://10.10.20.14/api",
+				TaintIDs:   []string{"taint-9"},
+				Reason:     "CaMeL taint policy",
+				Status:     eval.ApprovalPending,
+				ExpiresAt:  "2026-12-29T02:20:00Z",
+			},
+		}, nil
+	}
+	tuiState.refresh()
+	tuiState.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'p'}, 12)
+	if !tuiState.approvalsView {
+		t.Fatal("expected approvalsView=true after pressing p")
+	}
+	pendLines := tuiState.render(120, 12, tui.PlainTheme())
+	pendOut := strings.Join(pendLines, "\n")
+	for _, want := range []string{"[PENDING]", "dec-pend-abcdef01234", "curl -X POST http://10.10.20.14/api", "in 4m12s"} {
+		if !strings.Contains(pendOut, want) {
+			t.Fatalf("pending view missing %q in:\n%s", want, pendOut)
+		}
+	}
+	// Pressing 'a' in pending view approves the selected pending record.
+	tuiState.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'a'}, 12)
+	if len(decidedCalls) != 3 || decidedCalls[2] != "dec-pend-abcdef01234:approve" {
+		t.Fatalf("expected pending view 'a' to approve dec-pend-abcdef01234, got %v", decidedCalls)
+	}
+
+	// Detail panel clamped to maxRows (12 rows) — never overflows InlineRegion.
+	tuiState.showDetail = true
+	clampedLines := tuiState.render(80, 12, tui.PlainTheme())
+	if len(clampedLines) > 12 {
+		t.Fatalf("detail view overflowed maxRows=12: got %d lines", len(clampedLines))
+	}
+
+	// Color mode applies Surface highlight on selected row.
+	colorLines := tuiState.render(100, 12, tui.NewTheme(true, true))
+	if !strings.Contains(strings.Join(colorLines, "\n"), "\x1b[48;2;16;16;16;") {
+		t.Fatalf("expected Surface highlight on selected row in color mode, got:\n%s", strings.Join(colorLines, "\n"))
+	}
+
+	// Auto-follow when cursor is pinned at bottom during refresh().
+	logPath := filepath.Join(dir, "autofollow.ndjson")
+	r1, _ := json.Marshal(eval.DecisionReceipt{DecisionID: "dec-af-1", Verdict: eval.VerdictAllow})
+	if err := os.WriteFile(logPath, append(r1, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	afState := oracleTUIState{auditLog: logPath}
+	afState.refresh()
+	if afState.cursor != 0 {
+		t.Fatalf("expected cursor=0 on first receipt, got %d", afState.cursor)
+	}
+	r2, _ := json.Marshal(eval.DecisionReceipt{DecisionID: "dec-af-2", Verdict: eval.VerdictAsk})
+	f, err := os.OpenFile(logPath, os.O_WRONLY|os.O_APPEND, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.Write(append(r2, '\n'))
+	_ = f.Close()
+	afState.hasStat = false
+	afState.refresh()
+	if afState.cursor != 1 {
+		t.Fatalf("expected auto-follow cursor=1 when pinned at bottom, got %d", afState.cursor)
 	}
 }
 

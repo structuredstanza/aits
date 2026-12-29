@@ -529,13 +529,17 @@ func buildExecArgs(container, workingDir, command string, timeout time.Duration,
 	return append(args, container, "sh", "-c", command)
 }
 
+// hostTimeoutGrace gives the in-container `timeout -k 5 <sec>` wrapper room to deliver
+// SIGTERM, wait its 5s grace window, and SIGKILL before the host kills the container CLI.
+const hostTimeoutGrace = 8 * time.Second
+
 // Exec runs a command strictly inside the target container via `docker/podman exec`.
 // Zero host execution is ever performed.
 func (r *Runtime) Exec(ctx context.Context, req ExecRequest) (*ExecResult, error) {
 	execCtx := ctx
 	var cancel context.CancelFunc
 	if req.Timeout > 0 {
-		execCtx, cancel = context.WithTimeout(ctx, req.Timeout)
+		execCtx, cancel = context.WithTimeout(ctx, req.Timeout+hostTimeoutGrace)
 		defer cancel()
 	}
 
@@ -559,6 +563,11 @@ func (r *Runtime) Exec(ctx context.Context, req ExecRequest) (*ExecResult, error
 		}
 		if errors.Is(execCtx.Err(), context.Canceled) {
 			return res, context.Canceled
+		}
+		// In-container `timeout -k 5` exits 124 on SIGTERM timeout or 137 after -k SIGKILL.
+		if req.Timeout > 0 && (exitCode == 124 || (exitCode == 137 && dur >= req.Timeout.Milliseconds())) {
+			res.TimedOut = true
+			return res, fmt.Errorf("command timed out after %s", req.Timeout)
 		}
 		// Non-zero exit code from the in-container command is a normal execution result, not a transport error.
 		var exitErr *osexec.ExitError

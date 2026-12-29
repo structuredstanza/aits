@@ -44,6 +44,18 @@ function createVscodeMock() {
     }
   }
 
+  const configListeners = [];
+  const configValues = {
+    mcpBinaryPath: 'aits-mcp',
+    defaultProvider: 'ollama',
+    defaultModel: 'llama3.1',
+    ollamaUrl: 'http://127.0.0.1:11434',
+    lmStudioUrl: 'http://127.0.0.1:1234',
+    redactCloudOutput: true,
+    atlasDir: '',
+    opsecSocket: ''
+  };
+
   const vscodeMock = {
     EventEmitter,
     TreeItem,
@@ -66,19 +78,12 @@ function createVscodeMock() {
     workspace: {
       workspaceFolders: [],
       getConfiguration: () => ({
-        get: (key, defaultValue) => {
-          const defaults = {
-            mcpBinaryPath: 'aits-mcp',
-            defaultProvider: 'ollama',
-            defaultModel: 'llama3.1',
-            ollamaUrl: 'http://127.0.0.1:11434',
-            lmStudioUrl: 'http://127.0.0.1:1234',
-            redactCloudOutput: true,
-            atlasDir: ''
-          };
-          return key in defaults ? defaults[key] : defaultValue;
-        }
-      })
+        get: (key, defaultValue) => (key in configValues ? configValues[key] : defaultValue)
+      }),
+      onDidChangeConfiguration: (fn) => {
+        configListeners.push(fn);
+        return { dispose: () => {} };
+      }
     },
     window: {
       registerTreeDataProvider: (viewId, provider) => {
@@ -148,7 +153,13 @@ function createVscodeMock() {
       infoMessages,
       setQuickPick: (v) => { quickPickResponse = v; },
       pushInputBox: (...vals) => { inputBoxQueue.push(...vals); },
-      getLastPanel: () => lastCreatedPanel
+      getLastPanel: () => lastCreatedPanel,
+      setConfig: (patch) => {
+        Object.assign(configValues, patch);
+        for (const fn of configListeners) {
+          fn({ affectsConfiguration: (section) => section === 'aitsBench' });
+        }
+      }
     }
   };
 
@@ -229,6 +240,13 @@ test('webview.js generates strict nonce CSP with zero inline scripts or styles',
   const scriptTags = html.match(/<script\b[^>]*>[\s\S]*?<\/script>/gi) || [];
   assert.equal(scriptTags.length, 1, 'Should have exactly one external nonce script tag');
   assert.match(scriptTags[0], /^<script nonce="[0-9a-f]{32}" src="[^"]+"><\/script>$/);
+  assert.ok(html.includes('<form id="kc-form"'), 'Kill-Chain panel must use a real <form id="kc-form">');
+  assert.ok(html.includes('id="kc-severity"') && html.includes('id="kc-parent"'), 'Kill-Chain form must include severity and parent selectors');
+  assert.ok(html.includes('id="confirm-modal"'), 'Webview HTML must include accessible confirm modal');
+
+  // Verify media/bench.js uses zero innerHTML assignments
+  const benchJs = fs.readFileSync(path.resolve(__dirname, '../media/bench.js'), 'utf8');
+  assert.ok(!/\.innerHTML\b/.test(benchJs), 'bench.js must never use innerHTML');
 });
 
 test('extension activate/deactivate, SecretStorage, TreeDataProviders, guardrails, and Atlas search', async () => {
@@ -280,9 +298,19 @@ test('extension activate/deactivate, SecretStorage, TreeDataProviders, guardrail
       assert.ok(vscodeMock._state.registeredCommands.has(cmd), `Command ${cmd} should be registered`);
     }
 
-    // 2. Refresh containers and verify ContainersTreeProvider
+    // 2. Refresh containers on ready (refreshContainersOnReady: true) and verify live config updates
+    assert.equal(controller.refreshContainersOnReady, true);
+    await controller.handleWebviewMessage({ type: 'ready' });
+    let containerItems = vscodeMock._state.registeredTrees.get('aitsBench.containers').getChildren();
+    assert.equal(containerItems.length, 1);
+    assert.equal(containerItems[0].label, 'aits-client-acme');
+
+    vscodeMock._state.setConfig({ defaultProvider: 'anthropic', defaultModel: 'claude-sonnet-4-5', redactCloudOutput: false });
+    assert.equal(controller.defaultProvider, 'anthropic');
+    assert.equal(controller.defaultModel, 'claude-sonnet-4-5');
+
     await vscodeMock.commands.executeCommand('aitsBench.refresh');
-    const containerItems = vscodeMock._state.registeredTrees.get('aitsBench.containers').getChildren();
+    containerItems = vscodeMock._state.registeredTrees.get('aitsBench.containers').getChildren();
     assert.equal(containerItems.length, 1);
     assert.equal(containerItems[0].label, 'aits-client-acme');
 

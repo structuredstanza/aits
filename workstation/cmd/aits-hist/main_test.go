@@ -243,3 +243,67 @@ func TestCLI_FishSetAndUnset(t *testing.T) {
 		t.Errorf("unexpected fish unset output: %q", out.String())
 	}
 }
+
+func TestNTHashMaskedByDefault(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), ".aits-history.json")
+	const ntHash = "31d6cfe0d16ae931b73c59d7e0c089c0"
+	env := map[string]string{
+		history.EnvHistoryFile: storePath,
+		"USER":                 "svc_web",
+		"NT_HASH":              ntHash,
+	}
+	getenv := func(k string) string { return env[k] }
+	noSelect := func(tui.PickerConfig) (tui.PickerItem, error) { return tui.PickerItem{}, nil }
+
+	execCLI := func(args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		code := run(args, &out, &errBuf, getenv, noSelect)
+		return code, out.String(), errBuf.String()
+	}
+
+	if code, _, errOut := execCLI("add", "creds", "-u", "svc_web", "-H", ntHash, "-d", "CORP"); code != 0 {
+		t.Fatalf("add creds failed: %d %s", code, errOut)
+	}
+
+	// 1. ls creds table masks NTHash by default; --reveal shows it.
+	code, out, _ := execCLI("ls", "creds")
+	if code != 0 || strings.Contains(out, ntHash) || !strings.Contains(out, maskedSecret) {
+		t.Fatalf("ls creds leaked NT_HASH or missing mask: code=%d out=%q", code, out)
+	}
+	code, out, _ = execCLI("ls", "creds", "--reveal")
+	if code != 0 || !strings.Contains(out, ntHash) {
+		t.Fatalf("ls creds --reveal missing NT_HASH: code=%d out=%q", code, out)
+	}
+
+	// 2. ls creds --json masks NTHash by default; --reveal shows it.
+	code, out, _ = execCLI("ls", "creds", "--json")
+	if code != 0 || strings.Contains(out, ntHash) || !strings.Contains(out, maskedSecret) {
+		t.Fatalf("ls creds --json leaked NT_HASH: code=%d out=%q", code, out)
+	}
+	code, out, _ = execCLI("ls", "creds", "--json", "--reveal")
+	if code != 0 || !strings.Contains(out, ntHash) {
+		t.Fatalf("ls creds --json --reveal missing NT_HASH: code=%d out=%q", code, out)
+	}
+
+	// 3. Picker masks NTHash in Columns and MaskedPreview; Preview keeps plaintext for Tab reveal.
+	cfg := buildCredPickerConfig([]history.Credential{{ID: "c1", Username: "svc_web", NTHash: ntHash}})
+	if strings.Contains(strings.Join(cfg.Items[0].Columns, " "), ntHash[:8]) {
+		t.Fatalf("picker columns leaked NTHash prefix: %v", cfg.Items[0].Columns)
+	}
+	if strings.Contains(cfg.Items[0].MaskedPreview, ntHash) || !strings.Contains(cfg.Items[0].MaskedPreview, maskedSecret) {
+		t.Fatalf("picker MaskedPreview leaked NTHash: %q", cfg.Items[0].MaskedPreview)
+	}
+	if !strings.Contains(cfg.Items[0].Preview, ntHash) {
+		t.Fatalf("picker Preview missing NTHash for reveal: %q", cfg.Items[0].Preview)
+	}
+
+	// 4. env masks NT_HASH by default; --reveal shows it.
+	code, out, _ = execCLI("env")
+	if code != 0 || strings.Contains(out, ntHash) || !strings.Contains(out, maskedSecret) {
+		t.Fatalf("env leaked NT_HASH: code=%d out=%q", code, out)
+	}
+	code, out, _ = execCLI("env", "--reveal")
+	if code != 0 || !strings.Contains(out, ntHash) {
+		t.Fatalf("env --reveal missing NT_HASH: code=%d out=%q", code, out)
+	}
+}

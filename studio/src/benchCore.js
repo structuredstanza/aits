@@ -307,7 +307,12 @@ class BenchCore {
 
   _defaultContainerName() {
     if (this.containers.length === 0) return '';
-    const first = this.containers[0];
+    const running = this.containers.find((c) => {
+      if (typeof c !== 'object' || !c) return false;
+      const st = String(c.status || c.state || '').toLowerCase();
+      return st.includes('running') || st.startsWith('up');
+    });
+    const first = running || this.containers[0];
     return typeof first === 'string' ? first : (first.name || first.id || '');
   }
 
@@ -400,6 +405,9 @@ class BenchCore {
       if (st && typeof st === 'object') {
         applyOracleStatus(this.oracleState, st);
         this.oracleState.noiseScore = Math.max(this.oracleState.noiseScore || 0, this.oracleState.runtimeNoiseScore);
+        if (this.llmRouter && typeof this.llmRouter.setOracleEnabled === 'function') {
+          this.llmRouter.setOracleEnabled(Boolean(this.oracleState.oracleEnabled));
+        }
       }
       if (typeof this.opsecClient.listApprovals === 'function') {
         try {
@@ -467,17 +475,32 @@ class BenchCore {
   }
 
   buildStateSnapshot() {
+    /** @type {Record<string, any[]>} */
     const pendingBySession = {};
     for (const approval of this.pendingApprovals.values()) {
-      pendingBySession[approval.sessionId] = {
+      if (!pendingBySession[approval.sessionId]) {
+        pendingBySession[approval.sessionId] = [];
+      }
+      pendingBySession[approval.sessionId].push({
         id: approval.id,
         sessionId: approval.sessionId,
         container: approval.container,
         command: approval.command,
         mode: approval.mode,
         outOfScope: Boolean(approval.evaluation && approval.evaluation.outOfScope),
+        oracleAsk: Boolean(approval.evaluation && approval.evaluation.oracleAsk),
+        oracleDecisionId: (approval.evaluation && approval.evaluation.oracleDecisionId) || '',
         reason: (approval.evaluation && approval.evaluation.reason) || ''
-      };
+      });
+    }
+
+    /** @type {Record<string, { count: number, ids: string[] }>} */
+    const sessionTaints = {};
+    for (const [sid, taintSet] of this.sessionTaints.entries()) {
+      if (taintSet && taintSet.size > 0) {
+        const ids = Array.from(taintSet);
+        sessionTaints[sid] = { count: ids.length, ids };
+      }
     }
 
     const cust = this.customizations || { rules: [], skills: [], brief: '', hooks: [] };
@@ -498,6 +521,7 @@ class BenchCore {
       killChain: this.getActiveKillChain(),
       targetMap: this.targetMap,
       pendingApprovals: pendingBySession,
+      sessionTaints,
       oracleApprovals: Array.isArray(this.oracleApprovals) ? this.oracleApprovals : [],
       customizations: {
         rules: Array.isArray(cust.rules) ? cust.rules.length : 0,
@@ -674,6 +698,9 @@ class BenchCore {
         for (const [id, appr] of this.pendingApprovals.entries()) {
           if (!this.findSessionById(appr.sessionId)) this.pendingApprovals.delete(id);
         }
+        for (const sid of Array.from(this.sessionTaints.keys())) {
+          if (!this.findSessionById(sid)) this.sessionTaints.delete(sid);
+        }
         let remaining = res.remainingRooms;
         if (!remaining || remaining.length === 0) {
           remaining = [this.createRoomWithDefaultSession(pid, 'Main Room')];
@@ -813,13 +840,33 @@ class BenchCore {
         return;
       }
 
+      case 'runCommand': {
+        const found = this.findSessionById(msg.sessionId);
+        const cmd = typeof msg.command === 'string' ? msg.command.trim() : '';
+        if (!found || !cmd) return;
+        await this._evaluateAndRunCommands(found.session.id, found.project, found.session, [cmd], sink);
+        this.postState(sink);
+        return;
+      }
+
       case 'approveCommand': {
         await this._handleApproveCommand(msg.approvalId, sink);
         return;
       }
 
       case 'denyCommand': {
-        this._handleDenyCommand(msg.approvalId, sink);
+        await this._handleDenyCommand(msg.approvalId, sink);
+        return;
+      }
+
+      case 'refreshOracle': {
+        await this.syncOracleStatus();
+        const snap = this.buildStateSnapshot();
+        this._emit({
+          type: 'oracleUpdate',
+          oracle: snap.oracle,
+          oracleApprovals: snap.oracleApprovals
+        }, sink);
         return;
       }
 
@@ -903,8 +950,16 @@ class BenchCore {
     });
 
     const history = (session.messages || [])
-      .filter((m) => m.role === 'user' || m.role === 'assistant')
-      .map((m) => ({ role: m.role, content: m.content }));
+      .filter((m) => m.role === 'user' || m.role === 'assistant' || m.role === 'tool' || m.role === 'guardrail')
+      .map((m) => {
+        if (m.role === 'tool') {
+          return { role: 'user', content: `[TOOL OUTPUT]\n${m.content || ''}` };
+        }
+        if (m.role === 'guardrail') {
+          return { role: 'user', content: `[GUARDRAIL]\n${m.content || ''}` };
+        }
+        return { role: m.role, content: m.content || '' };
+      });
 
     let response;
     try {
@@ -940,6 +995,19 @@ class BenchCore {
       ? [explicitCommand]
       : extractCommandsFromResponse(replyText);
 
+    await this._evaluateAndRunCommands(sessionId, project, session, commands, sink);
+    this.postState(sink);
+  }
+
+  /**
+   * Evaluates extracted or explicit commands against guardrails/Oracle, queuing approvals or executing in container.
+   * @param {string} sessionId
+   * @param {any} project
+   * @param {any} session
+   * @param {string[]} commands
+   * @param {(m: any) => void} [sink]
+   */
+  async _evaluateAndRunCommands(sessionId, project, session, commands, sink) {
     const container = session.container || (project.containers && project.containers[0]) || this._defaultContainerName();
     const mode = session.mode || 'ask';
     const scope = project.scope || { inScope: [], outOfScope: [] };
@@ -989,18 +1057,19 @@ class BenchCore {
           container,
           command,
           mode,
+          oracleDecisionId: evaluation.oracleDecisionId || '',
           evaluation
         };
         this.pendingApprovals.set(approvalId, pending);
-        this.notice = `APPROVAL REQUIRED (${mode.toUpperCase()})`;
+        this.notice = evaluation.oracleAsk
+          ? 'ORACLE APPROVAL REQUIRED (ASK)'
+          : `APPROVAL REQUIRED (${mode.toUpperCase()})`;
         this._emit({ type: 'approvalRequired', approval: pending }, sink);
         continue;
       }
 
       await this._executeInContainer(sessionId, container, command);
     }
-
-    this.postState(sink);
   }
 
   /**
@@ -1039,7 +1108,7 @@ class BenchCore {
       opsecClient: this.opsecClient,
       oracleEnabled: this.oracleState.oracleEnabled
     });
-    if (recheck.blockedBySafetyFloor || recheck.oracleBlocked) {
+    if (recheck.blockedBySafetyFloor || recheck.oracleBlocked || recheck.oracleAsk) {
       this.store.appendMessage(pending.sessionId, {
         role: 'guardrail',
         content: `GUARDRAIL BLOCKED: ${recheck.reason || 'Hard safety floor cannot be overridden.'}`,
@@ -1057,10 +1126,28 @@ class BenchCore {
    * @param {string} approvalId
    * @param {(m: any) => void} [sink]
    */
-  _handleDenyCommand(approvalId, sink) {
+  async _handleDenyCommand(approvalId, sink) {
     const pending = this.pendingApprovals.get(approvalId);
     if (!pending) return;
     this.pendingApprovals.delete(approvalId);
+
+    const oracleDecisionId = pending.oracleDecisionId || (pending.evaluation && pending.evaluation.oracleDecisionId)
+      ? String(pending.oracleDecisionId || pending.evaluation.oracleDecisionId)
+      : '';
+    if (
+      oracleDecisionId &&
+      this.opsecClient &&
+      (typeof this.opsecClient.isConfigured !== 'function' || this.opsecClient.isConfigured()) &&
+      typeof this.opsecClient.decideApproval === 'function'
+    ) {
+      try {
+        await this.opsecClient.decideApproval(oracleDecisionId, 'deny', 'denied in AITS Bench');
+        this.oracleApprovals = this.oracleApprovals.filter((a) => a && a.decision_id !== oracleDecisionId);
+      } catch (_) {
+        // Still record local denial even if Oracle UDS is unreachable
+      }
+    }
+
     this.store.appendMessage(pending.sessionId, {
       role: 'guardrail',
       content: `OPERATOR DENIED EXECUTION: ${pending.command}`,

@@ -141,16 +141,22 @@ aih() {
 # Dynamic Operator Prompt (Container + VPN IP + Active $IP/$USER + REC badge)
 # ---------------------------------------------------------------------------
 _aits_vpn_ip() {
+  local -a _ifaces=(/sys/class/net/(tun|tap|wg)*(N))
+  (( ${#_ifaces} > 0 )) || return 0
   ip -4 -o addr show 2>/dev/null | awk '$2 ~ /^(tun|tap|wg)[0-9]+/ {split($4, a, "/"); print a[1]; exit}'
 }
 
 _aits_precmd() {
-  _AITS_PROMPT_CONTAINER="${AITS_CONTAINER_NAME:-$(hostname -s)}"
-  _AITS_PROMPT_VPN="$(_aits_vpn_ip)"
+  _AITS_PROMPT_PREFIX=""
   _AITS_PROMPT_META=""
 
-  if [[ -n "${_AITS_PROMPT_VPN}" ]]; then
-    _AITS_PROMPT_META+=" %F{#9ec5a8}[vpn:${_AITS_PROMPT_VPN}]%f"
+  if [[ -z "${TMUX:-}" ]]; then
+    _AITS_PROMPT_CONTAINER="${AITS_CONTAINER_NAME:-$(hostname -s)}"
+    _AITS_PROMPT_PREFIX="%F{#a9b8c6}[aits:${_AITS_PROMPT_CONTAINER}]%f "
+    _AITS_PROMPT_VPN="$(_aits_vpn_ip)"
+    if [[ -n "${_AITS_PROMPT_VPN}" ]]; then
+      _AITS_PROMPT_META+="%F{#9ec5a8}[vpn:${_AITS_PROMPT_VPN}]%f "
+    fi
   fi
 
   local _target_parts=""
@@ -170,18 +176,18 @@ _aits_precmd() {
   fi
 
   if [[ -n "${_target_parts}" ]]; then
-    _AITS_PROMPT_META+=" %F{#a8a8a8}[%F{#f2f2f2}${_target_parts}%F{#a8a8a8}]%f"
+    _AITS_PROMPT_META+="%F{#a8a8a8}[%F{#f2f2f2}${_target_parts}%F{#a8a8a8}]%f "
   fi
 
-  if [[ "${AITS_LOG_ACTIVE:-0}" == "1" ]]; then
-    _AITS_PROMPT_META+=" %F{#d4b982}[REC]%f"
+  if [[ -z "${TMUX:-}" && ( "${AITS_LOG_ACTIVE:-0}" == "1" || "${AITS_SENTINEL:-0}" == "1" ) ]]; then
+    _AITS_PROMPT_META+="%F{#d4b982}[REC]%f "
   fi
 }
 
 autoload -Uz add-zsh-hook
 add-zsh-hook precmd _aits_precmd
 
-PROMPT='%F{#a9b8c6}[aits:${_AITS_PROMPT_CONTAINER}]%f${_AITS_PROMPT_META} %F{#a8a8a8}%~%f
+PROMPT='${_AITS_PROMPT_PREFIX}${_AITS_PROMPT_META}%F{#a8a8a8}%~%f
 %(?.%F{#a9b8c6}.%F{#d48a8a})❯%f '
 
 # ---------------------------------------------------------------------------

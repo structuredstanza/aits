@@ -246,9 +246,12 @@ test('guardrails.evaluateCommandWithOracle enforces DENY, ASK (decision_id), and
       opsecClient: client
     });
     assert.equal(askRes.allowed, false);
-    assert.equal(askRes.oracleBlocked, true);
+    assert.equal(askRes.requiresApproval, true);
+    assert.equal(askRes.oracleBlocked, false);
+    assert.equal(askRes.oracleAsk, true);
     assert.equal(askRes.oracleVerdict, 'ASK');
     assert.equal(askRes.decisionId, 'dec-ask-99');
+    assert.equal(askRes.oracleDecisionId, 'dec-ask-99');
     assert.match(askRes.reason, /dec-ask-99/);
 
     nextVerdict = { verdict: 'ALLOW', decision_id: 'dec-ok-7', noise_score: 5, posture: 'stealth' };
@@ -698,6 +701,174 @@ test('BenchCore syncs oracleApprovals/pendingApprovals, tracks session taints, a
     assert.equal(decideCalls[1].decision, 'approve');
     assert.equal(evalCalls[1].approval_id, 'dec-bench-1');
     assert.equal(evalCalls[1].agent_id, sess.id);
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('BenchCore includes tool/guardrail history, bridges Oracle ASK queue, notifies deny, syncs router, and cleans taints on deleteRoom', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aits-bench-p0-'));
+  const decideCalls = [];
+  const evalCalls = [];
+  const llmCalls = [];
+  const execCalls = [];
+  const routerOracleStates = [];
+  let daemonOracleEnabled = true;
+
+  const srv = await startMockUdsServer((req, body, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.url === '/v1/status' && req.method === 'GET') {
+      res.end(JSON.stringify({
+        status: 'ok',
+        oracle_enabled: daemonOracleEnabled,
+        posture: 'stealth',
+        vpn_ok: true,
+        kb_rule_count: 10,
+        judge_enabled: false,
+        roe_loaded: true,
+        pending_approvals: 0
+      }));
+      return;
+    }
+    if (req.url && req.url.startsWith('/v1/approvals?status=pending') && req.method === 'GET') {
+      res.end(JSON.stringify({ approvals: [] }));
+      return;
+    }
+    if (req.url === '/v1/approvals/decide' && req.method === 'POST') {
+      decideCalls.push(body);
+      res.end(JSON.stringify({ approval: { decision_id: body.decision_id, status: body.decision } }));
+      return;
+    }
+    if (req.url === '/v1/evaluate' && req.method === 'POST') {
+      evalCalls.push(body);
+      if (body.approval_id) {
+        res.end(JSON.stringify({ verdict: 'ALLOW', decision_id: body.approval_id, posture: 'stealth' }));
+      } else {
+        res.end(JSON.stringify({
+          verdict: 'ASK',
+          decision_id: `dec-ask-${evalCalls.length}`,
+          reason: 'requires operator elevation'
+        }));
+      }
+      return;
+    }
+    if (req.url === '/v1/screen' && req.method === 'POST') {
+      res.end(JSON.stringify({ blocked: false, verdict: 'ALLOW' }));
+      return;
+    }
+    res.end('{}');
+  });
+
+  try {
+    const client = new OpsecClient({ socketPath: srv.socketPath });
+    let nextAssistantReply = 'Step 1:\n```bash\nwhoami\n```\nStep 2:\n```bash\nid\n```';
+    const core = new BenchCore({
+      aitsHome: tmpDir,
+      storageDir: tmpDir,
+      opsecClient: client,
+      listContainers: async () => [
+        { name: 'aits-stopped', status: 'exited' },
+        { name: 'aits-live', status: 'running' }
+      ],
+      mcpBridge: {
+        execCommand: async (ctr, cmd) => {
+          execCalls.push({ ctr, cmd });
+          return { stdout: `out:${cmd}`, taint_id: `tnt-${cmd}` };
+        }
+      },
+      llmRouter: {
+        chat: async (req) => {
+          llmCalls.push(req);
+          return { content: nextAssistantReply };
+        },
+        setOracleEnabled: (enabled) => {
+          routerOracleStates.push(enabled);
+        }
+      }
+    });
+
+    // 1. Default container prefers running containers over stopped ones
+    await core.refreshAll();
+    assert.equal(core._defaultContainerName(), 'aits-live');
+
+    // 2. syncOracleStatus propagates oracle_enabled to llmRouter.setOracleEnabled
+    daemonOracleEnabled = false;
+    await core.syncOracleStatus();
+    assert.equal(routerOracleStates[routerOracleStates.length - 1], false);
+    daemonOracleEnabled = true;
+    await core.syncOracleStatus();
+    assert.equal(routerOracleStates[routerOracleStates.length - 1], true);
+
+    // 3. Oracle ASK + multi-approval queue: 2 fenced commands both queued without clobbering
+    const sess = core.getActiveRoom().sessions[0];
+    core.store.updateSessionSettings(sess.id, { mode: 'auto', container: 'aits-live' });
+    await core.handleMessage({ type: 'sendPrompt', sessionId: sess.id, prompt: 'run two checks' });
+
+    const snapQueue = core.buildStateSnapshot();
+    const queued = snapQueue.pendingApprovals[sess.id];
+    assert.ok(Array.isArray(queued), 'pendingApprovals[sessionId] must be an array');
+    assert.equal(queued.length, 2, 'Both fenced commands must be queued');
+    assert.equal(queued[0].oracleAsk, true);
+    assert.equal(queued[0].oracleDecisionId, 'dec-ask-1');
+    assert.equal(queued[1].oracleAsk, true);
+    assert.equal(queued[1].oracleDecisionId, 'dec-ask-2');
+
+    // Approve first -> executes and leaves second in queue; exposes sessionTaints in snapshot
+    await core.handleMessage({ type: 'approveCommand', approvalId: queued[0].id });
+    assert.equal(execCalls.length, 1);
+    assert.equal(execCalls[0].cmd, 'whoami');
+    assert.deepEqual(decideCalls[0], {
+      decision_id: 'dec-ask-1',
+      decision: 'approve',
+      operator_reason: 'approved in AITS Bench'
+    });
+    const afterFirst = core.buildStateSnapshot();
+    assert.equal(afterFirst.pendingApprovals[sess.id].length, 1);
+    assert.equal(afterFirst.pendingApprovals[sess.id][0].command, 'id');
+    assert.equal(afterFirst.sessionTaints[sess.id].count, 1);
+    assert.ok(afterFirst.sessionTaints[sess.id].ids.includes('tnt-whoami'));
+
+    // Deny second -> notifies Oracle decideApproval('deny', 'denied in AITS Bench') and appends guardrail msg
+    await core.handleMessage({ type: 'denyCommand', approvalId: queued[1].id });
+    assert.deepEqual(decideCalls[1], {
+      decision_id: 'dec-ask-2',
+      decision: 'deny',
+      operator_reason: 'denied in AITS Bench'
+    });
+    assert.equal(core.buildStateSnapshot().pendingApprovals[sess.id], undefined);
+
+    // 4. Subsequent LLM turn includes tool output AND guardrail message as role:'user' with prefixes
+    nextAssistantReply = 'Observed output.';
+    await core.handleMessage({ type: 'sendPrompt', sessionId: sess.id, prompt: 'what did you see?' });
+    const secondCallMsgs = llmCalls[1].messages;
+    assert.ok(
+      secondCallMsgs.some((m) => m.role === 'user' && m.content.startsWith('[TOOL OUTPUT]') && m.content.includes('out:whoami')),
+      'LLM history must include tool output mapped to role:user with [TOOL OUTPUT] prefix'
+    );
+    assert.ok(
+      secondCallMsgs.some((m) => m.role === 'user' && m.content.startsWith('[GUARDRAIL]') && m.content.includes('OPERATOR DENIED EXECUTION')),
+      'LLM history must include guardrail messages mapped to role:user with [GUARDRAIL] prefix'
+    );
+
+    // 5. runCommand bypasses LLM call and evaluates through guardrails/Oracle directly
+    const llmCallsBefore = llmCalls.length;
+    await core.handleMessage({ type: 'runCommand', sessionId: sess.id, command: 'uname -a' });
+    assert.equal(llmCalls.length, llmCallsBefore, 'runCommand must not invoke LLM');
+    assert.equal(core.buildStateSnapshot().pendingApprovals[sess.id].length, 1);
+
+    // 6. refreshOracle emits lightweight oracleUpdate
+    const pollMsgs = [];
+    await core.handleMessage({ type: 'refreshOracle' }, (m) => pollMsgs.push(m));
+    assert.equal(pollMsgs.length, 1);
+    assert.equal(pollMsgs[0].type, 'oracleUpdate');
+    assert.equal(pollMsgs[0].oracle.posture, 'stealth');
+
+    // 7. deleteRoom cleans sessionTaints for deleted sessions
+    const activeRoom = core.getActiveRoom();
+    assert.ok(core.sessionTaints.has(sess.id));
+    await core.handleMessage({ type: 'deleteRoom', roomId: activeRoom.id });
+    assert.equal(core.sessionTaints.has(sess.id), false, 'deleteRoom must clear sessionTaints');
   } finally {
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

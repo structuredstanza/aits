@@ -44,10 +44,12 @@ type ApprovalRecord struct {
 }
 
 // ComputeApprovalBindingHash computes the time-bucket-free SHA-256 binding hash
-// over normalized (command, container, roe_hash) so approvals stay bound for up to 5m.
-func ComputeApprovalBindingHash(command, container, roeHash string) string {
+// over normalized (command, tool, agent_id, container, roe_hash) so approvals stay bound for up to 5m.
+func ComputeApprovalBindingHash(command, tool, agentID, container, roeHash string) string {
 	normCmd := strings.Join(strings.Fields(strings.TrimSpace(command)), " ")
-	canonical := fmt.Sprintf("%s|%s|%s", normCmd, strings.TrimSpace(container), strings.TrimSpace(roeHash))
+	normTool := strings.ToLower(strings.TrimSpace(tool))
+	normAgent := strings.TrimSpace(agentID)
+	canonical := fmt.Sprintf("%s|%s|%s|%s|%s", normCmd, normTool, normAgent, strings.TrimSpace(container), strings.TrimSpace(roeHash))
 	sum := sha256.Sum256([]byte(canonical))
 	return hex.EncodeToString(sum[:])
 }
@@ -96,7 +98,7 @@ func isRecordExpired(rec ApprovalRecord, now time.Time) bool {
 
 func (q *ApprovalQueue) expireLocked(now time.Time) {
 	for i := range q.records {
-		if q.records[i].Status == ApprovalPending && isRecordExpired(q.records[i], now) {
+		if (q.records[i].Status == ApprovalPending || q.records[i].Status == ApprovalApproved) && isRecordExpired(q.records[i], now) {
 			q.records[i].Status = ApprovalExpired
 		}
 	}
@@ -131,12 +133,24 @@ func (q *ApprovalQueue) Enqueue(rec ApprovalRecord) {
 	}
 	q.records = append(q.records, rec)
 	for len(q.records) > maxApprovalRecords {
-		dropIdx := 0
+		dropIdx := -1
+		// Evict terminal records (expired/denied/consumed) first, then oldest pending, before unexpired approved ones.
 		for i, r := range q.records {
-			if r.Status != ApprovalPending {
+			if r.Status == ApprovalExpired || r.Status == ApprovalDenied || r.Status == ApprovalConsumed {
 				dropIdx = i
 				break
 			}
+		}
+		if dropIdx < 0 {
+			for i, r := range q.records {
+				if r.Status == ApprovalPending {
+					dropIdx = i
+					break
+				}
+			}
+		}
+		if dropIdx < 0 {
+			dropIdx = 0
 		}
 		q.records = append(q.records[:dropIdx], q.records[dropIdx+1:]...)
 	}
@@ -264,6 +278,7 @@ var mutatingCommands = map[string]bool{
 	"tee": true, "rm": true, "mv": true, "cp": true, "chmod": true, "chown": true,
 	"scp": true, "rsync": true, "ssh": true, "sudo": true, "su": true,
 	"nc": true, "ncat": true, "socat": true,
+	"dd": true, "ln": true, "truncate": true, "unlink": true, "crontab": true,
 }
 
 var inlineExecBins = map[string]bool{
@@ -277,29 +292,36 @@ func IsStateChangingOrElevated(command, tool string, maxNoise int) bool {
 	if maxNoise >= 45 || elevatedTools[strings.ToLower(strings.TrimSpace(tool))] {
 		return true
 	}
+	return isCommandStateChanging(command, 0)
+}
+
+func isCommandStateChanging(command string, depth int) bool {
+	if depth > 8 {
+		return true // fail-closed on deeply nested substitutions
+	}
 	if hasUnquotedRedirection(command) {
 		return true
+	}
+	for _, sub := range extractCommandSubstitutions(command) {
+		if isCommandStateChanging(sub, depth+1) {
+			return true
+		}
 	}
 	for _, seg := range splitShellSegments(command) {
 		if len(seg.tokens) == 0 {
 			continue
 		}
-		idx := 0
-		for idx < len(seg.tokens) && isEnvAssignment(seg.tokens[idx]) {
-			idx++
-		}
-		if idx >= len(seg.tokens) {
+		bin, args, ok := unwrapExecutionWrappers(seg.tokens)
+		if !ok {
 			continue
 		}
-		bin := strings.ToLower(path.Base(seg.tokens[idx]))
-		args := seg.tokens[idx+1:]
-		if seg.piped && (bin == "sh" || bin == "bash" || bin == "dash" || bin == "zsh" || bin == "pwsh") {
+		if seg.piped && inlineExecBins[bin] {
 			return true
 		}
 		if mutatingCommands[bin] {
 			return true
 		}
-		if (bin == "curl" || bin == "wget") && hasUploadExecFlag(args) {
+		if (bin == "curl" || bin == "wget") && hasUploadExecFlag(bin, args) {
 			return true
 		}
 		if inlineExecBins[bin] && hasInlineExecFlag(bin, args) {
@@ -308,8 +330,259 @@ func IsStateChangingOrElevated(command, tool string, maxNoise int) bool {
 		if bin == "find" && hasFindMutatingFlag(args) {
 			return true
 		}
+		if bin == "sed" && hasSedInPlaceFlag(args) {
+			return true
+		}
 	}
 	return false
+}
+
+// unwrapExecutionWrappers strips leading env assignments and execution wrappers
+// (env, timeout, nohup, nice, command, xargs, stdbuf, setsid) to reveal the actual binary and args.
+func unwrapExecutionWrappers(tokens []string) (string, []string, bool) {
+	idx := 0
+	for steps := 0; steps < 16 && idx < len(tokens); steps++ {
+		for idx < len(tokens) && isEnvAssignment(tokens[idx]) {
+			idx++
+		}
+		if idx >= len(tokens) {
+			return "", nil, false
+		}
+		bin := strings.ToLower(path.Base(tokens[idx]))
+		next := idx + 1
+		switch bin {
+		case "env":
+			for next < len(tokens) {
+				a := tokens[next]
+				if a == "--" {
+					next++
+					break
+				}
+				if a == "-S" || a == "--split-string" {
+					if next+1 < len(tokens) {
+						sub := strings.Fields(tokens[next+1])
+						if len(sub) > 0 {
+							rest := append(sub, tokens[next+2:]...)
+							return unwrapExecutionWrappers(rest)
+						}
+					}
+					next += 2
+					continue
+				}
+				if strings.HasPrefix(a, "--split-string=") {
+					sub := strings.Fields(strings.TrimPrefix(a, "--split-string="))
+					if len(sub) > 0 {
+						rest := append(sub, tokens[next+1:]...)
+						return unwrapExecutionWrappers(rest)
+					}
+					next++
+					continue
+				}
+				if a == "-u" || a == "-C" || a == "--unset" || a == "--chdir" {
+					next += 2
+					continue
+				}
+				if strings.HasPrefix(a, "-") || isEnvAssignment(a) {
+					next++
+					continue
+				}
+				break
+			}
+			idx = next
+		case "timeout":
+			for next < len(tokens) {
+				a := tokens[next]
+				if a == "--" {
+					next++
+					if next < len(tokens) {
+						next++ // skip positional DURATION after --
+					}
+					break
+				}
+				if a == "-k" || a == "-s" || a == "--kill-after" || a == "--signal" {
+					next += 2
+					continue
+				}
+				if strings.HasPrefix(a, "-") {
+					next++
+					continue
+				}
+				// Skip the positional DURATION argument.
+				next++
+				break
+			}
+			idx = next
+		case "nohup", "setsid":
+			for next < len(tokens) {
+				a := tokens[next]
+				if a == "--" {
+					next++
+					break
+				}
+				if strings.HasPrefix(a, "-") {
+					next++
+					continue
+				}
+				break
+			}
+			idx = next
+		case "nice":
+			for next < len(tokens) {
+				a := tokens[next]
+				if a == "--" {
+					next++
+					break
+				}
+				if a == "-n" || a == "--adjustment" {
+					next += 2
+					continue
+				}
+				if strings.HasPrefix(a, "-") {
+					next++
+					continue
+				}
+				break
+			}
+			idx = next
+		case "command":
+			for next < len(tokens) {
+				a := tokens[next]
+				if a == "--" {
+					next++
+					break
+				}
+				if a == "-v" || a == "-V" {
+					return bin, tokens[idx+1:], true
+				}
+				if strings.HasPrefix(a, "-") {
+					next++
+					continue
+				}
+				break
+			}
+			idx = next
+		case "stdbuf":
+			for next < len(tokens) {
+				a := tokens[next]
+				if a == "--" {
+					next++
+					break
+				}
+				if a == "-i" || a == "-o" || a == "-e" || a == "--input" || a == "--output" || a == "--error" {
+					next += 2
+					continue
+				}
+				if strings.HasPrefix(a, "-") {
+					next++
+					continue
+				}
+				break
+			}
+			idx = next
+		case "xargs":
+			for next < len(tokens) {
+				a := tokens[next]
+				if a == "--" {
+					next++
+					break
+				}
+				if a == "-I" || a == "-L" || a == "-n" || a == "-P" || a == "-s" || a == "-d" || a == "-a" || a == "-E" || a == "-e" || a == "-R" ||
+					a == "--max-args" || a == "--max-procs" || a == "--max-lines" || a == "--max-chars" || a == "--delimiter" || a == "--arg-file" || a == "--eof" {
+					next += 2
+					continue
+				}
+				if strings.HasPrefix(a, "-") {
+					next++
+					continue
+				}
+				break
+			}
+			if next >= len(tokens) {
+				return "echo", nil, true
+			}
+			idx = next
+		default:
+			return bin, tokens[idx+1:], true
+		}
+	}
+	if idx >= len(tokens) {
+		return "", nil, false
+	}
+	return strings.ToLower(path.Base(tokens[idx])), tokens[idx+1:], true
+}
+
+func extractCommandSubstitutions(s string) []string {
+	var subs []string
+	var quote byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (quote == 0 || quote == '"') && c == '\\' && i+1 < len(s) {
+			i++
+			continue
+		}
+		if c == '\'' || c == '"' {
+			if quote == 0 {
+				quote = c
+			} else if quote == c {
+				quote = 0
+			}
+			continue
+		}
+		if quote == '\'' {
+			continue
+		}
+		if c == '$' && i+1 < len(s) && s[i+1] == '(' {
+			start := i + 2
+			depth := 1
+			var innerQuote byte
+			j := start
+			for ; j < len(s) && depth > 0; j++ {
+				ch := s[j]
+				if (innerQuote == 0 || innerQuote == '"') && ch == '\\' && j+1 < len(s) {
+					j++
+					continue
+				}
+				if ch == '\'' || ch == '"' {
+					if innerQuote == 0 {
+						innerQuote = ch
+					} else if innerQuote == ch {
+						innerQuote = 0
+					}
+					continue
+				}
+				if innerQuote == 0 {
+					if ch == '(' {
+						depth++
+					} else if ch == ')' {
+						depth--
+						if depth == 0 {
+							break
+						}
+					}
+				}
+			}
+			subs = append(subs, s[start:j])
+			i = j
+			continue
+		}
+		if c == '`' {
+			start := i + 1
+			j := start
+			for ; j < len(s); j++ {
+				if s[j] == '\\' && j+1 < len(s) {
+					j++
+					continue
+				}
+				if s[j] == '`' {
+					break
+				}
+			}
+			subs = append(subs, s[start:j])
+			i = j
+			continue
+		}
+	}
+	return subs
 }
 
 type shellSegment struct {
@@ -321,7 +594,7 @@ func hasUnquotedRedirection(s string) bool {
 	var quote byte
 	for i := 0; i < len(s); i++ {
 		c := s[i]
-		if quote == 0 && c == '\\' && i+1 < len(s) {
+		if (quote == 0 || quote == '"') && c == '\\' && i+1 < len(s) {
 			i++
 			continue
 		}
@@ -366,6 +639,14 @@ func splitShellSegments(s string) []shellSegment {
 			buf.WriteByte(s[i+1])
 			i++
 			continue
+		}
+		if quote == '"' && c == '\\' && i+1 < len(s) {
+			next := s[i+1]
+			if next == '"' || next == '\\' || next == '$' || next == '`' {
+				buf.WriteByte(next)
+				i++
+				continue
+			}
 		}
 		if c == '\'' || c == '"' {
 			if quote == 0 {
@@ -412,28 +693,84 @@ func isEnvAssignment(tok string) bool {
 	return eq > 0 && !strings.HasPrefix(tok, "-")
 }
 
-func hasUploadExecFlag(args []string) bool {
+func hasUploadExecFlag(bin string, args []string) bool {
 	for i := 0; i < len(args); i++ {
-		a := strings.ToLower(args[i])
+		raw := args[i]
+		a := strings.ToLower(raw)
 		switch {
 		case a == "-x" || a == "--request" || a == "--method":
 			if i+1 < len(args) {
 				m := strings.ToUpper(args[i+1])
-				if m == "POST" || m == "PUT" || m == "DELETE" {
+				if m == "POST" || m == "PUT" || m == "DELETE" || m == "PATCH" {
 					return true
 				}
 			}
-		case strings.HasPrefix(a, "-x") && (a == "-xpost" || a == "-xput" || a == "-xdelete"):
+		case strings.HasPrefix(a, "-x") && (a == "-xpost" || a == "-xput" || a == "-xdelete" || a == "-xpatch"):
 			return true
-		case a == "--request=post" || a == "--request=put" || a == "--request=delete" ||
-			a == "--method=post" || a == "--method=put" || a == "--method=delete":
+		case a == "--request=post" || a == "--request=put" || a == "--request=delete" || a == "--request=patch" ||
+			a == "--method=post" || a == "--method=put" || a == "--method=delete" || a == "--method=patch":
 			return true
-		case a == "-d" || strings.HasPrefix(a, "-d") && len(a) > 2 && !strings.HasPrefix(a, "--"),
+		case a == "-d" || (strings.HasPrefix(a, "-d") && len(a) > 2 && !strings.HasPrefix(a, "--")),
 			a == "--data" || strings.HasPrefix(a, "--data=") || strings.HasPrefix(a, "--data-"),
-			a == "-f" || a == "--form" || strings.HasPrefix(a, "--form="),
+			a == "--json" || strings.HasPrefix(a, "--json="),
+			raw == "-F" || (strings.HasPrefix(raw, "-F") && len(raw) > 2),
+			a == "--form" || strings.HasPrefix(a, "--form=") || a == "--form-string" || strings.HasPrefix(a, "--form-string="),
+			raw == "-T" || (strings.HasPrefix(raw, "-T") && len(raw) > 2),
 			a == "--upload-file" || strings.HasPrefix(a, "--upload-file="),
-			a == "-t" || a == "--post-data" || strings.HasPrefix(a, "--post-data=") ||
-			a == "--post-file" || strings.HasPrefix(a, "--post-file="):
+			a == "--post-data" || strings.HasPrefix(a, "--post-data=") ||
+				a == "--post-file" || strings.HasPrefix(a, "--post-file="):
+			return true
+		}
+		if bin == "curl" {
+			switch {
+			case raw == "-o" || a == "--output":
+				if i+1 >= len(args) || args[i+1] != "-" {
+					return true
+				}
+			case strings.HasPrefix(raw, "-o") && len(raw) > 2 && raw != "-o-":
+				return true
+			case strings.HasPrefix(a, "--output=") && a != "--output=-":
+				return true
+			case raw == "-O" || a == "--remote-name" || a == "--remote-name-all":
+				return true
+			case len(raw) > 1 && raw[0] == '-' && raw[1] != '-' && strings.ContainsRune(raw[1:], 'O'):
+				return true
+			}
+		}
+		if bin == "wget" {
+			switch {
+			case raw == "-O" || a == "--output-document":
+				if i+1 >= len(args) || args[i+1] != "-" {
+					return true
+				}
+			case strings.HasPrefix(a, "--output-document=") && a != "--output-document=-":
+				return true
+			case len(raw) > 1 && raw[0] == '-' && raw[1] != '-':
+				if oIdx := strings.IndexByte(raw[1:], 'O'); oIdx >= 0 {
+					rest := raw[oIdx+2:]
+					if rest == "-" {
+						continue
+					}
+					if rest != "" || i+1 >= len(args) || args[i+1] != "-" {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func hasSedInPlaceFlag(args []string) bool {
+	for _, raw := range args {
+		if raw == "--" {
+			break
+		}
+		a := strings.ToLower(raw)
+		if raw == "-i" || strings.HasPrefix(raw, "-i") || a == "--in-place" || strings.HasPrefix(a, "--in-place=") {
+			return true
+		}
+		if len(raw) > 2 && raw[0] == '-' && raw[1] != '-' && !strings.HasPrefix(raw, "-e") && !strings.HasPrefix(raw, "-f") && strings.ContainsRune(raw[1:], 'i') {
 			return true
 		}
 	}

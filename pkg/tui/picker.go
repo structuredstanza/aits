@@ -350,11 +350,27 @@ func (p *Picker) renderLines(filtered []PickerItem, query []rune, cursor, offset
 			revealTag = "[Tab:reveal] "
 		}
 	}
-	footer := preview
-	if footer != "" {
-		footer += "  "
+	rightMeta := revealTag + counter
+	rightW := VisibleWidth(rightMeta)
+	var footer string
+	switch {
+	case width <= rightW:
+		footer = Truncate(rightMeta, width)
+	case preview == "":
+		footer = PadLeft(rightMeta, width)
+	default:
+		availPreview := width - rightW - 2
+		if availPreview <= 0 {
+			footer = PadLeft(rightMeta, width)
+		} else {
+			truncPreview := Truncate(preview, availPreview)
+			gap := width - VisibleWidth(truncPreview) - rightW
+			if gap < 2 {
+				gap = 2
+			}
+			footer = truncPreview + strings.Repeat(" ", gap) + rightMeta
+		}
 	}
-	footer += revealTag + counter
 	if th.Color() {
 		footer = th.Dim(footer)
 	}

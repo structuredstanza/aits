@@ -32,10 +32,14 @@ type OracleStatus struct {
 	JudgeConfidence float64
 	VPNOK           bool
 	VPNActiveIface  string
-	BurstRate1m     int
-	NoiseScore      int
-	NoiseThreshold  int
-	HasNoiseSample  bool
+	BurstRate1m       int
+	NoiseScore        int
+	NoiseThreshold    int
+	HasNoiseSample    bool
+	RuntimeContainers int
+	RuntimeNoiseScore int
+	RuntimeAlerts     []string
+	PendingApprovals  int
 }
 
 // TraceStatus captures live AITS Trace / session recording activity across containers and host logs.
@@ -64,9 +68,13 @@ type oracleWireStatus struct {
 	VPNOK           bool    `json:"vpn_ok"`
 	BurstRate1m     int     `json:"burst_rate_1m"`
 	OracleEnabled   bool    `json:"oracle_enabled"`
-	JudgeEnabled    bool    `json:"judge_enabled"`
-	JudgeLatencyMS  int64   `json:"judge_latency_ms"`
-	JudgeConfidence float64 `json:"judge_confidence"`
+	JudgeEnabled      bool     `json:"judge_enabled"`
+	JudgeLatencyMS    int64    `json:"judge_latency_ms"`
+	JudgeConfidence   float64  `json:"judge_confidence"`
+	RuntimeContainers int      `json:"runtime_containers"`
+	RuntimeNoiseScore int      `json:"runtime_noise_score"`
+	RuntimeAlerts     []string `json:"runtime_alerts"`
+	PendingApprovals  int      `json:"pending_approvals"`
 }
 
 type oracleAuditLine struct {
@@ -142,6 +150,10 @@ func fetchOracleStatus(ctx context.Context, baseDir string) OracleStatus {
 			st.VPNActiveIface = wire.VPNActiveIface
 			st.BurstRate1m = wire.BurstRate1m
 			st.NoiseThreshold = PostureThreshold(wire.Posture)
+			st.RuntimeContainers = wire.RuntimeContainers
+			st.RuntimeNoiseScore = wire.RuntimeNoiseScore
+			st.RuntimeAlerts = wire.RuntimeAlerts
+			st.PendingApprovals = wire.PendingApprovals
 		}
 	}
 
@@ -368,7 +380,24 @@ func formatStatusStrip(st UIStatus, list []runtime.ContainerInfo, cols int, th t
 			if !or.HasNoiseSample && or.BurstRate1m > 0 {
 				score = or.BurstRate1m * 5
 			}
+			if or.RuntimeNoiseScore > score {
+				score = or.RuntimeNoiseScore
+			}
 			seg += " " + tui.NoiseMeter(score, or.NoiseThreshold, 8, th)
+		}
+		if len(or.RuntimeAlerts) > 0 {
+			rt := fmt.Sprintf("RT:%d!", len(or.RuntimeAlerts))
+			if th.Color() {
+				rt = th.Err(rt)
+			}
+			seg += " " + rt
+		}
+		if or.PendingApprovals > 0 {
+			ask := fmt.Sprintf("ASK:%d", or.PendingApprovals)
+			if th.Color() {
+				ask = th.Warn(ask)
+			}
+			seg += " " + ask
 		}
 		if or.JudgeEnabled {
 			j := "T2:ON"

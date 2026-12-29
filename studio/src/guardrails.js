@@ -28,6 +28,11 @@ const HARD_SAFETY_FLOOR = [
     reason: 'Blocked by hard safety floor: accessing docker.sock is prohibited.'
   },
   {
+    id: 'host-escape-podman-sock',
+    pattern: /podman\.sock\b/i,
+    reason: 'Blocked by hard safety floor: accessing podman.sock is prohibited.'
+  },
+  {
     id: 'host-escape-privileged',
     pattern: /--privileged\b/i,
     reason: 'Blocked by hard safety floor: --privileged container escalation is prohibited.'
@@ -39,12 +44,12 @@ const HARD_SAFETY_FLOOR = [
   },
   {
     id: 'destructive-rm-root',
-    pattern: /\brm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*r[a-zA-Z]*|--recursive\s+--force|--force\s+--recursive)\s+(?:--no-preserve-root\s+)?\/(?:\s|\*|;|&|\||$)/i,
+    pattern: /\brm\b(?=[^\n;&|]*(?:--recursive\b|-[a-zA-Z]*[rR]))(?=[^\n;&|]*(?:--force\b|-[a-zA-Z]*f))[^\n;&|]*\s+['"]?\/['"]?(?:\s|\*|;|&|\||$)/i,
     reason: 'Blocked by hard safety floor: recursive deletion of root filesystem is prohibited.'
   },
   {
     id: 'destructive-rm-no-preserve-root',
-    pattern: /\brm\b[^\n]*--no-preserve-root\b/i,
+    pattern: /\brm\b[^\n;&|]*--no-preserve-root\b/i,
     reason: 'Blocked by hard safety floor: rm --no-preserve-root is prohibited.'
   },
   {
@@ -54,17 +59,17 @@ const HARD_SAFETY_FLOOR = [
   },
   {
     id: 'destructive-mkfs',
-    pattern: /\bmkfs(?:\.[a-z0-9]+)?\b[^\n]*\/dev\//i,
+    pattern: /\bmkfs(?:\.[a-z0-9]+)?\b[^\n;&|]*\/dev\//i,
     reason: 'Blocked by hard safety floor: formatting raw block devices with mkfs is prohibited.'
   },
   {
     id: 'destructive-dd-raw-disk',
-    pattern: /\bdd\b[^\n]*\bof=\/dev\/(?:sd|nvme|vd|hd|xvd|mmcblk|disk)/i,
+    pattern: /\bdd\b[\s\S]*?\bof=\/dev\/(?:sd|nvme|vd|hd|xvd|mmcblk|disk|dm-|mapper\/)/i,
     reason: 'Blocked by hard safety floor: writing raw block devices with dd is prohibited.'
   },
   {
     id: 'destructive-redirect-raw-disk',
-    pattern: />\s*\/dev\/(?:sd|nvme|vd|hd|xvd|mmcblk)\w*/i,
+    pattern: />\s*\/dev\/(?:sd|nvme|vd|hd|xvd|mmcblk|dm-|mapper\/)\S*/i,
     reason: 'Blocked by hard safety floor: redirecting output to raw block device is prohibited.'
   }
 ];
@@ -115,8 +120,9 @@ function evaluateCommand({ command, mode = MODES.ASK, scope = {} }) {
   }
 
   // 1. Non-bypassable hard safety floor (applies in ALL modes including bypass).
+  const normalizedCmd = cmd.replace(/\\\r?\n/g, ' ');
   for (const rule of HARD_SAFETY_FLOOR) {
-    if (rule.pattern.test(cmd)) {
+    if (rule.pattern.test(normalizedCmd)) {
       return {
         allowed: false,
         requiresApproval: false,
@@ -207,7 +213,7 @@ function checkCommandScope(command, scope) {
   const violatingTargets = [];
 
   for (const target of targets) {
-    const explicitlyDenied = outOfScope.some((rule) => matchesScopeRule(target, rule));
+    const explicitlyDenied = outOfScope.some((rule) => matchesScopeRule(target, rule) || cidrsOverlap(target, rule));
     if (explicitlyDenied) {
       violatingTargets.push(target);
       continue;
@@ -248,7 +254,7 @@ function extractTargets(command) {
   }
 
   // Extract hostnames from URLs (http://..., https://..., smb://..., ldap://...)
-  const urlRegex = /\b(?:https?|smb|ldap|ldaps|ssh|ftp|rdp|winrm):\/\/([a-zA-Z0-9.-]+)/gi;
+  const urlRegex = /\b(?:https?|smb|ldap|ldaps|ssh|ftp|rdp|winrm):\/\/(?:[^\s/@]+@)?([a-zA-Z0-9.-]+)/gi;
   while ((m = urlRegex.exec(command)) !== null) {
     const host = m[1].toLowerCase();
     if (host && !isValidIPv4(host) && host.includes('.')) {
@@ -256,11 +262,23 @@ function extractTargets(command) {
     }
   }
 
-  // Extract bare domains (skipping file paths and common file extensions)
+  // Extract bare domains and user@host tokens (skipping file paths and common file extensions)
   const tokens = command.split(/[\s'"`;&|()<>]+/);
   for (const rawTok of tokens) {
-    const tok = rawTok.replace(/^[a-zA-Z0-9_-]+=/, '').replace(/:\d+$/, '').toLowerCase();
-    if (!tok || tok.startsWith('-') || tok.includes('/') || tok.includes('\\') || tok.includes('@')) {
+    let tok = rawTok.replace(/^[a-zA-Z0-9_-]+=/, '').toLowerCase();
+    if (!tok || tok.startsWith('-')) {
+      continue;
+    }
+    if (tok.includes('@')) {
+      tok = tok.slice(tok.lastIndexOf('@') + 1);
+      const colonIdx = tok.indexOf(':');
+      if (colonIdx !== -1) {
+        tok = tok.slice(0, colonIdx);
+      }
+    } else {
+      tok = tok.replace(/:\d+$/, '');
+    }
+    if (!tok || tok.includes('/') || tok.includes('\\')) {
       continue;
     }
     if (isValidIPv4(tok)) {
@@ -278,7 +296,44 @@ function extractTargets(command) {
 }
 
 /**
+ * Parses an IPv4 address or CIDR block into network/broadcast uint32 bounds and prefix length.
+ * @param {string} value
+ * @returns {{ network: number, broadcast: number, bits: number } | null}
+ */
+function parseIpv4Cidr(value) {
+  const parts = value.split('/');
+  if (parts.length > 2) return null;
+  const ip = parts[0];
+  if (!isValidIPv4(ip)) return null;
+  let bits = 32;
+  if (parts.length === 2) {
+    if (!/^\d{1,2}$/.test(parts[1])) return null;
+    bits = Number(parts[1]);
+    if (!Number.isInteger(bits) || bits < 0 || bits > 32) return null;
+  }
+  const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0;
+  const network = (ipv4ToUint32(ip) & mask) >>> 0;
+  const broadcast = (network | (~mask >>> 0)) >>> 0;
+  return { network, broadcast, bits };
+}
+
+/**
+ * Checks whether two IPv4/CIDR ranges overlap (used for out-of-scope deny checks).
+ * @param {string} a
+ * @param {string} b
+ * @returns {boolean}
+ */
+function cidrsOverlap(a, b) {
+  const ca = parseIpv4Cidr(a.trim().toLowerCase());
+  const cb = parseIpv4Cidr(b.trim().toLowerCase());
+  if (!ca || !cb) return false;
+  return ca.network <= cb.broadcast && cb.network <= ca.broadcast;
+}
+
+/**
  * Checks whether a target IP, CIDR, or domain matches a scope rule.
+ * A target CIDR matches a scope CIDR only when contained within it (target prefixLen >= scope prefixLen
+ * and both target network and broadcast fall inside the scope range).
  * @param {string} target
  * @param {string} rule
  * @returns {boolean}
@@ -289,16 +344,16 @@ function matchesScopeRule(target, rule) {
   if (!t || !r) return false;
   if (t === r) return true;
 
-  // IPv4 / CIDR matching
-  const targetIp = t.split('/')[0];
-  if (isValidIPv4(targetIp)) {
-    if (r.includes('/')) {
-      return isIpInCidr(targetIp, r);
-    }
-    if (isValidIPv4(r)) {
-      return targetIp === r;
-    }
-    return false;
+  // IPv4 / CIDR containment matching
+  const targetCidr = parseIpv4Cidr(t);
+  if (targetCidr) {
+    const ruleCidr = parseIpv4Cidr(r);
+    if (!ruleCidr) return false;
+    return (
+      targetCidr.bits >= ruleCidr.bits &&
+      targetCidr.network >= ruleCidr.network &&
+      targetCidr.broadcast <= ruleCidr.broadcast
+    );
   }
 
   // Domain / wildcard domain matching
@@ -334,21 +389,6 @@ function ipv4ToUint32(ip) {
 }
 
 /**
- * @param {string} ip
- * @param {string} cidr
- * @returns {boolean}
- */
-function isIpInCidr(ip, cidr) {
-  const [net, bitsStr] = cidr.split('/');
-  if (!isValidIPv4(net)) return false;
-  const bits = Number(bitsStr);
-  if (!Number.isInteger(bits) || bits < 0 || bits > 32) return false;
-  if (bits === 0) return true;
-  const mask = (0xffffffff << (32 - bits)) >>> 0;
-  return (ipv4ToUint32(ip) & mask) === (ipv4ToUint32(net) & mask);
-}
-
-/**
  * Evaluates a command against local guardrails and, when configured & enabled, the AITS Oracle over UDS.
  * Fail-closed: unreachable Oracle -> DENY; ASK -> strict block with decision_id; DENY -> block with reason/alternatives.
  * @param {object} params
@@ -363,7 +403,7 @@ function isIpInCidr(ip, cidr) {
  * @param {string} [params.approvalId]
  * @param {any} [params.opsecClient]
  * @param {boolean} [params.oracleEnabled]
- * @returns {Promise<EvaluationResult & { oracleBlocked?: boolean, oracleVerdict?: string, decisionId?: string, oracleDecisionId?: string, tainted?: boolean, saferAlternatives?: string[], noiseScore?: number, posture?: string, coverageStatus?: string }>}
+ * @returns {Promise<EvaluationResult & { oracleBlocked?: boolean, oracleAsk?: boolean, oracleVerdict?: string, decisionId?: string, oracleDecisionId?: string, tainted?: boolean, saferAlternatives?: string[], noiseScore?: number, posture?: string, coverageStatus?: string }>}
  */
 async function evaluateCommandWithOracle({
   command,
@@ -454,10 +494,11 @@ async function evaluateCommandWithOracle({
     const altSuffix = saferAlternatives.length > 0 ? ` Safer alternatives: ${saferAlternatives.join('; ')}` : '';
     return {
       allowed: false,
-      requiresApproval: false,
+      requiresApproval: true,
       blockedBySafetyFloor: false,
       outOfScope: base.outOfScope,
-      oracleBlocked: true,
+      oracleBlocked: false,
+      oracleAsk: true,
       oracleVerdict: 'ASK',
       decisionId,
       oracleDecisionId: decisionId,
@@ -466,7 +507,7 @@ async function evaluateCommandWithOracle({
       noiseScore,
       posture,
       coverageStatus,
-      reason: `OPSEC Oracle ASK block (decision_id: ${decisionId || 'unknown'}): ${baseReason}${altSuffix}`
+      reason: `OPSEC Oracle ASK (decision_id: ${decisionId || 'unknown'}): ${baseReason}${altSuffix}`
     };
   }
 

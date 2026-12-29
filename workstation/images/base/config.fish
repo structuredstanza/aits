@@ -118,17 +118,19 @@ bind \e\[1\;3C forward-word
 if command -q fzf
     set -l _fzf_bin (command -s fzf)
     set -l _fzf_cache "$HOME/.cache/fish/fzf.fish"
-    if fzf --fish >/dev/null 2>&1
-        if test ! -f "$_fzf_cache" -o "$_fzf_bin" -nt "$_fzf_cache"
-            mkdir -p "$HOME/.cache/fish"
-            fzf --fish >"$_fzf_cache" 2>/dev/null
-        end
-        test -r "$_fzf_cache"; and source "$_fzf_cache"
+    if test -r "$_fzf_cache" -a ! "$_fzf_bin" -nt "$_fzf_cache"
+        source "$_fzf_cache"
     else
-        for _fzf_kb in /usr/share/doc/fzf/examples/key-bindings.fish /usr/share/fzf/key-bindings.fish
-            if test -r "$_fzf_kb"
-                source "$_fzf_kb"
-                break
+        mkdir -p "$HOME/.cache/fish"
+        if fzf --fish >"$_fzf_cache" 2>/dev/null
+            source "$_fzf_cache"
+        else
+            rm -f "$_fzf_cache"
+            for _fzf_kb in /usr/share/doc/fzf/examples/key-bindings.fish /usr/share/fzf/key-bindings.fish
+                if test -r "$_fzf_kb"
+                    source "$_fzf_kb"
+                    break
+                end
             end
         end
     end
@@ -248,24 +250,51 @@ alias vpnlog='tail -f /var/log/aits/vpn.log'
 # Operator Prompt (modeled on host starship.toml + AITS target/VPN badges)
 # ---------------------------------------------------------------------------
 function _aits_vpn_ip
+    set -l has_vpn 0
+    for _d in /sys/class/net/tun* /sys/class/net/tap* /sys/class/net/wg*
+        if test -d "$_d"
+            set has_vpn 1
+            break
+        end
+    end
+    test $has_vpn -eq 1; or return 0
     ip -4 -o addr show 2>/dev/null | awk '$2 ~ /^(tun|tap|wg)[0-9]+/ {split($4, a, "/"); print a[1]; exit}'
+end
+
+function _aits_in_git_repo
+    set -l dir "$PWD"
+    while true
+        if test -e "$dir/.git"
+            return 0
+        end
+        if test "$dir" = "/" -o -z "$dir"
+            return 1
+        end
+        set dir (string replace -r '/[^/]+$' '' -- "$dir")
+        test -z "$dir"; and set dir "/"
+    end
 end
 
 function fish_prompt
     set -l last_status $status
-    set -l ctr (set -q AITS_CONTAINER_NAME; and echo $AITS_CONTAINER_NAME; or hostname -s)
+    set -l need_space 0
 
-    # [aits:<container>]
-    set_color a9b8c6
-    printf '[aits:%s]' "$ctr"
-    set_color normal
+    if test -z "$TMUX"
+        set -l ctr (set -q AITS_CONTAINER_NAME; and echo $AITS_CONTAINER_NAME; or hostname -s)
 
-    # [vpn:<ip>]
-    set -l vpn_ip (_aits_vpn_ip)
-    if test -n "$vpn_ip"
-        set_color 9ec5a8
-        printf ' [vpn:%s]' "$vpn_ip"
+        # [aits:<container>]
+        set_color a9b8c6
+        printf '[aits:%s]' "$ctr"
         set_color normal
+        set need_space 1
+
+        # [vpn:<ip>]
+        set -l vpn_ip (_aits_vpn_ip)
+        if test -n "$vpn_ip"
+            set_color 9ec5a8
+            printf ' [vpn:%s]' "$vpn_ip"
+            set_color normal
+        end
     end
 
     # Active target context from aits-hist
@@ -285,30 +314,35 @@ function fish_prompt
         set target_parts "$target_parts""USER=$USER"
     end
     if test -n "$target_parts"
+        test $need_space -eq 1; and printf ' '
         set_color a8a8a8
-        printf ' ['
+        printf '['
         set_color f2f2f2
         printf '%s' "$target_parts"
         set_color a8a8a8
         printf ']'
         set_color normal
+        set need_space 1
     end
 
-    # Recording badge
-    if test "$AITS_LOG_ACTIVE" = "1" -o "$AITS_SENTINEL" = "1"
+    # Recording badge (omitted when tmux topbar already displays REC)
+    if test -z "$TMUX"; and test "$AITS_LOG_ACTIVE" = "1" -o "$AITS_SENTINEL" = "1"
+        test $need_space -eq 1; and printf ' '
         set_color d4b982
-        printf ' [REC]'
+        printf '[REC]'
         set_color normal
+        set need_space 1
     end
 
     # Truncated directory (mirrors starship truncation_length = 3)
     set -l fish_prompt_pwd_dir_length 1
+    test $need_space -eq 1; and printf ' '
     set_color --bold a9b8c6
-    printf ' %s' (prompt_pwd -d 3)
+    printf '%s' (prompt_pwd -d 3)
     set_color normal
 
-    # Git branch (mirrors starship [|] branch)
-    if command -q git
+    # Git branch (mirrors starship [|] branch; skip git forks outside repos)
+    if command -q git; and _aits_in_git_repo
         set -l branch (command git symbolic-ref --short HEAD 2>/dev/null; or command git rev-parse --short HEAD 2>/dev/null)
         if test -n "$branch"
             set_color 303030

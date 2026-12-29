@@ -10,19 +10,49 @@ set -u
 
 MODE="right"
 PLAIN=0
+WIDTH=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --left)  MODE="left"; shift ;;
     --right) MODE="right"; shift ;;
     --plain) PLAIN=1; shift ;;
+    --width)
+      if [[ "${2:-}" =~ ^[0-9]+$ ]]; then
+        WIDTH="$2"
+        shift 2
+      else
+        shift
+      fi
+      ;;
+    --width=*)
+      _w="${1#--width=}"
+      [[ "$_w" =~ ^[0-9]+$ ]] && WIDTH="$_w"
+      shift
+      ;;
     -h|--help)
-      echo "Usage: aits-topbar [--left | --right] [--plain]"
+      echo "Usage: aits-topbar [--left | --right] [--width COLS] [--plain]"
       exit 0
       ;;
     *) shift ;;
   esac
 done
+
+visible_len() {
+  local s="$1" out="" rest
+  while [[ "$s" == *"#["* ]]; do
+    out+="${s%%"#["*}"
+    rest="${s#*"#["}"
+    if [[ "$rest" == *"]"* ]]; then
+      s="${rest#*"]"}"
+    else
+      out+="#[$rest"
+      s=""
+    fi
+  done
+  out+="$s"
+  printf '%d' "${#out}"
+}
 
 emit_output() {
   local out="$1"
@@ -35,6 +65,7 @@ emit_output() {
 }
 
 detect_target_hist_segment() {
+  local include_hist="${1:-1}"
   local tgt="${IP:-${TARGET:-}}"
   local dom="${DOMAIN:-}"
   local cred_id="${AITS_CRED_ID:-}"
@@ -75,7 +106,7 @@ detect_target_hist_segment() {
     out+="#[fg=#a9b8c6]TGT:${tgt}${who}#[default]"
   fi
 
-  if [[ -r "$hist_file" && -s "$hist_file" ]] && command -v jq >/dev/null 2>&1; then
+  if (( include_hist )) && [[ -r "$hist_file" && -s "$hist_file" ]] && command -v jq >/dev/null 2>&1; then
     local counts creds hosts
     counts="$(jq -r '"\(.creds // [] | length) \(.hosts // [] | length)"' "$hist_file" 2>/dev/null || true)"
     read -r creds hosts <<< "$counts"
@@ -93,8 +124,12 @@ render_left() {
   local prof="${AITS_IMAGE:-base}"
   local sep=" #[fg=#303030,bg=#000000]│ #[default]"
   local out="#[fg=#000000,bg=#a9b8c6,bold] ▸ ${ctr} #[fg=#f2f2f2,bg=#181818,nobold] ${prof} #[default]"
+  local include_hist=1
+  if (( WIDTH > 0 && WIDTH < 120 )); then
+    include_hist=0
+  fi
   local tgt_seg
-  tgt_seg="$(detect_target_hist_segment)"
+  tgt_seg="$(detect_target_hist_segment "$include_hist")"
   if [[ -n "$tgt_seg" ]]; then
     out+="${sep}${tgt_seg}"
   fi
@@ -291,8 +326,13 @@ detect_roe_window_segment() {
 }
 
 ORACLE_VPN_OK=""
+ORACLE_SEG=""
+ORACLE_SEG_COMPACT=""
 
 detect_oracle_segment() {
+  ORACLE_VPN_OK=""
+  ORACLE_SEG=""
+  ORACLE_SEG_COMPACT=""
   local sock=""
   for cand in "${AITS_OPSEC_SOCKET:-}" "/run/aits/opsec.sock" "/var/run/aits/opsec.sock" "${HOME}/.aits/opsec.sock"; do
     [[ -n "$cand" && -S "$cand" ]] && { sock="$cand"; break; }
@@ -393,28 +433,34 @@ detect_oracle_segment() {
     if [[ "$burst" =~ ^[0-9]+$ ]] && (( burst > 0 )); then
       local bcol="#a8a8a8"
       (( burst > 12 )) && bcol="#d48a8a"
-      seg+=" #[fg=${bcol}]b:${burst}/12m"
+      seg+=" #[fg=${bcol}]b:${burst}/12"
     fi
-    [[ -n "$pol_short" ]] && seg+=" #[fg=#787878]${pol_short}"
+    local judge_part=""
     if [[ "$judge" == "true" ]]; then
       if [[ -n "$judge_ms" && "$judge_ms" != "0" ]]; then
-        seg+=" #[fg=#a9b8c6]T2:${judge_ms}ms"
+        judge_part=" #[fg=#a9b8c6]T2:${judge_ms}ms"
       else
-        seg+=" #[fg=#a9b8c6]T2"
+        judge_part=" #[fg=#a9b8c6]T2"
       fi
     fi
-    printf '%s#[default]' "$seg"
+    local pol_part=""
+    [[ -n "$pol_short" ]] && pol_part=" #[fg=#787878]${pol_short}"
+    ORACLE_SEG="${seg}${pol_part}${judge_part}#[default]"
+    ORACLE_SEG_COMPACT="${seg}${judge_part}#[default]"
   elif [[ "$enabled" == "false" ]]; then
     local seg="#[fg=#d4b982,bold]ORACLE:OFF#[nobold]"
     [[ -n "$posture" ]] && seg+=" #[fg=#787878][${posture}]"
+    ORACLE_SEG_COMPACT="${seg}#[default]"
     [[ -n "$pol_short" ]] && seg+=" #[fg=#787878]${pol_short}"
-    printf '%s#[default]' "$seg"
+    ORACLE_SEG="${seg}#[default]"
   elif [[ -n "$posture" ]]; then
     local seg="#[fg=#787878]ORACLE:OFFLINE #[fg=#a9b8c6][roe:${posture}]"
+    ORACLE_SEG_COMPACT="${seg}#[default]"
     [[ -n "$pol_short" ]] && seg+=" #[fg=#787878]${pol_short}"
-    printf '%s#[default]' "$seg"
+    ORACLE_SEG="${seg}#[default]"
   else
-    printf '#[fg=#787878]ORACLE:OFF#[default]'
+    ORACLE_SEG="#[fg=#787878]ORACLE:OFF#[default]"
+    ORACLE_SEG_COMPACT="$ORACLE_SEG"
   fi
 }
 
@@ -446,11 +492,10 @@ detect_trace_segment() {
     seg="#[fg=#787878]○ IDLE"
   fi
   if [[ "$events" =~ ^[0-9]+$ ]] && (( events > 0 )); then
-    seg+=" #[fg=#a8a8a8]${events}e"
+    seg+=" #[fg=#a8a8a8]TRACE:${events}"
     if [[ "$artifacts" =~ ^[0-9]+$ ]] && (( artifacts > 0 )); then
       seg+="/${artifacts}a"
     fi
-    seg+=" #[fg=#9ec5a8]CHAIN:OK"
   fi
   printf '%s#[default]' "$seg"
 }
@@ -474,13 +519,27 @@ detect_mcp_segment() {
 
 detect_desktop_segment() {
   if [[ "${AITS_DESKTOP:-0}" == "1" ]] || pgrep -f websockify >/dev/null 2>&1; then
-    printf '#[fg=#a9b8c6]DESK:6080#[default]'
+    local port="${AITS_DESKTOP_PORT:-${AITS_NOVNC_PORT:-6080}}"
+    printf '#[fg=#a9b8c6]DESK:%s#[default]' "$port"
   fi
 }
 
+assemble_right() {
+  local sep="$1" o="$2" r="$3" t="$4" m="$5" d="$6" n="$7" c="$8"
+  local out="$o"
+  [[ -n "$r" ]] && out+="${sep}${r}"
+  [[ -n "$t" ]] && out+="${sep}${t}"
+  [[ -n "$m" ]] && out+="${sep}${m}"
+  [[ -n "$d" ]] && out+="${sep}${d}"
+  [[ -n "$n" ]] && out+="${sep}${n}"
+  [[ -n "$c" ]] && out+="${sep}${c}"
+  printf '%s ' "$out"
+}
+
 render_right() {
-  local oracle_seg roe_seg trace_seg mcp_seg desk_seg net_seg clk_seg sep
-  oracle_seg="$(detect_oracle_segment)"
+  local oracle_seg roe_seg trace_seg mcp_seg desk_seg net_seg clk_seg sep out
+  detect_oracle_segment
+  oracle_seg="$ORACLE_SEG"
   roe_seg="$(detect_roe_window_segment "$ORACLE_VPN_OK")"
   trace_seg="$(detect_trace_segment)"
   mcp_seg="$(detect_mcp_segment)"
@@ -489,12 +548,36 @@ render_right() {
   clk_seg="#[fg=#a8a8a8]$(date -u '+%H:%M:%S UTC')#[default]"
   sep=" #[fg=#303030]│ #[default]"
 
-  local out="${oracle_seg}"
-  [[ -n "$roe_seg" ]]  && out+="${sep}${roe_seg}"
-  out+="${sep}${trace_seg}"
-  [[ -n "$mcp_seg" ]]  && out+="${sep}${mcp_seg}"
-  [[ -n "$desk_seg" ]] && out+="${sep}${desk_seg}"
-  out+="${sep}${net_seg}${sep}${clk_seg} "
+  out="$(assemble_right "$sep" "$oracle_seg" "$roe_seg" "$trace_seg" "$mcp_seg" "$desk_seg" "$net_seg" "$clk_seg")"
+
+  if (( WIDTH > 0 )); then
+    local budget=$(( WIDTH - 42 ))
+    (( budget < 36 )) && budget=36
+    if (( $(visible_len "$out") > budget )); then
+      clk_seg=""
+      out="$(assemble_right "$sep" "$oracle_seg" "$roe_seg" "$trace_seg" "$mcp_seg" "$desk_seg" "$net_seg" "$clk_seg")"
+    fi
+    if (( $(visible_len "$out") > budget )); then
+      oracle_seg="$ORACLE_SEG_COMPACT"
+      out="$(assemble_right "$sep" "$oracle_seg" "$roe_seg" "$trace_seg" "$mcp_seg" "$desk_seg" "$net_seg" "$clk_seg")"
+    fi
+    if (( $(visible_len "$out") > budget )); then
+      desk_seg=""
+      out="$(assemble_right "$sep" "$oracle_seg" "$roe_seg" "$trace_seg" "$mcp_seg" "$desk_seg" "$net_seg" "$clk_seg")"
+    fi
+    if (( $(visible_len "$out") > budget )); then
+      mcp_seg=""
+      out="$(assemble_right "$sep" "$oracle_seg" "$roe_seg" "$trace_seg" "$mcp_seg" "$desk_seg" "$net_seg" "$clk_seg")"
+    fi
+    if (( $(visible_len "$out") > budget )); then
+      net_seg=""
+      out="$(assemble_right "$sep" "$oracle_seg" "$roe_seg" "$trace_seg" "$mcp_seg" "$desk_seg" "$net_seg" "$clk_seg")"
+    fi
+    if (( $(visible_len "$out") > budget )); then
+      trace_seg=""
+      out="$(assemble_right "$sep" "$oracle_seg" "$roe_seg" "$trace_seg" "$mcp_seg" "$desk_seg" "$net_seg" "$clk_seg")"
+    fi
+  fi
 
   emit_output "$out"
 }

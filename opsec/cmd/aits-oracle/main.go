@@ -1001,7 +1001,7 @@ func cmdApprovals(args []string) int {
 			_ = enc.Encode(rec)
 			return 0
 		}
-		fmt.Print(formatApprovalsTTY([]eval.ApprovalRecord{rec}, termWidth(), tui.DetectTheme(os.Stdout)))
+		fmt.Print(formatApprovalDecisionTTY(rec, termWidth(), tui.DetectTheme(os.Stdout)))
 		return 0
 	default:
 		fmt.Fprintf(os.Stderr, "unknown approvals action %q (expected ls, approve <id>, or deny <id>)\n", action)

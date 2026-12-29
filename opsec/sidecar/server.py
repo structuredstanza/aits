@@ -57,23 +57,52 @@ def chunk_token_ids(
     chunk_size: int = CHUNK_TOKENS,
     stride: int = CHUNK_STRIDE,
     max_chunks: int = MAX_CHUNKS,
+    cls_id: Optional[int] = None,
+    sep_id: Optional[int] = None,
 ) -> List[Tuple[List[int], List[int]]]:
     """Slice long token sequences into overlapping windows covering head + final tail.
 
-    Prevents tail-truncation bypasses where an attacker pads benign headers before an
-    indirect prompt injection. Short inputs (<= chunk_size) produce a single chunk.
+    Preserves leading [CLS] (token 0) and trailing [SEP] (final token) on every chunk
+    so transformer classifiers (e.g., DeBERTa) see valid special-token framing on chunks 1..N.
+    Short inputs (<= chunk_size) produce a single chunk.
     """
     n = len(ids)
     if n <= chunk_size:
         return [(ids, attention_mask)]
-    starts = list(range(0, n - chunk_size + 1, stride))
-    last_start = n - chunk_size
+    if chunk_size < 3:
+        starts = list(range(0, n - chunk_size + 1, max(1, stride)))
+        last_start = n - chunk_size
+        if not starts or starts[-1] != last_start:
+            starts.append(last_start)
+        if len(starts) > max_chunks:
+            starts = starts[: max_chunks - 1] + [last_start]
+        return [(ids[s : s + chunk_size], attention_mask[s : s + chunk_size]) for s in starts]
+
+    cls_tok = ids[0] if cls_id is None else cls_id
+    sep_tok = ids[-1] if sep_id is None else sep_id
+    cls_mask = attention_mask[0] if attention_mask else 1
+    sep_mask = attention_mask[-1] if attention_mask else 1
+
+    body_ids = ids[1:-1]
+    body_mask = attention_mask[1:-1]
+    m = len(body_ids)
+    inner_size = chunk_size - 2
+    inner_stride = max(1, min(stride, inner_size))
+
+    starts = list(range(0, m - inner_size + 1, inner_stride))
+    last_start = max(0, m - inner_size)
     if not starts or starts[-1] != last_start:
         starts.append(last_start)
     if len(starts) > max_chunks:
         # Always retain leading chunks plus the final tail window.
         starts = starts[: max_chunks - 1] + [last_start]
-    return [(ids[s : s + chunk_size], attention_mask[s : s + chunk_size]) for s in starts]
+
+    chunks: List[Tuple[List[int], List[int]]] = []
+    for s in starts:
+        c_ids = [cls_tok] + body_ids[s : s + inner_size] + [sep_tok]
+        c_mask = [cls_mask] + body_mask[s : s + inner_size] + [sep_mask]
+        chunks.append((c_ids, c_mask))
+    return chunks
 
 
 @dataclass(frozen=True)
@@ -484,13 +513,27 @@ class SidecarHTTPHandler(http.server.BaseHTTPRequestHandler):
             return
         backend: ClassifierBackend = self.server.backend  # type: ignore[attr-defined]
         socket_path: str = self.server.socket_path  # type: ignore[attr-defined]
+        loaded_heads = backend.loaded_heads()
+        models = backend.models_info()
+        primary_model = ""
+        for head in loaded_heads:
+            info = models.get(head)
+            if isinstance(info, dict) and info.get("model"):
+                primary_model = str(info["model"])
+                break
+        backend_name = (
+            "onnx" if isinstance(backend, ONNXBackend) else type(backend).__name__.lower()
+        )
         self._send_json(
             200,
             {
                 "status": "ok",
+                "ready": len(loaded_heads) > 0,
+                "model": primary_model,
+                "backend": backend_name,
                 "socket": socket_path,
-                "loaded_heads": backend.loaded_heads(),
-                "models": backend.models_info(),
+                "loaded_heads": loaded_heads,
+                "models": models,
                 "rss_mb": get_rss_mb(),
             },
         )

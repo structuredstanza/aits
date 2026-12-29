@@ -204,21 +204,33 @@ function getWebviewHtml(opts) {
             <div class="panel-header">
               <span>RECORD KILL-CHAIN NODE</span>
             </div>
-            <div class="kc-form">
-              <select id="kc-stage" aria-label="Kill-Chain Stage">
-                <option value="recon">RECON</option>
-                <option value="initial-access">INITIAL ACCESS</option>
-                <option value="execution">EXECUTION</option>
-                <option value="credential-access">CREDENTIAL ACCESS</option>
-                <option value="lateral-movement">LATERAL MOVEMENT</option>
-                <option value="privilege-escalation">PRIVILEGE ESCALATION</option>
-                <option value="domain-dominance">DOMAIN DOMINANCE</option>
+            <form id="kc-form" class="kc-form">
+              <div class="form-row-2">
+                <select id="kc-stage" aria-label="Kill-Chain Stage">
+                  <option value="recon">RECON</option>
+                  <option value="initial-access">INITIAL ACCESS</option>
+                  <option value="execution">EXECUTION</option>
+                  <option value="credential-access">CREDENTIAL ACCESS</option>
+                  <option value="lateral-movement">LATERAL MOVEMENT</option>
+                  <option value="privilege-escalation">PRIVILEGE ESCALATION</option>
+                  <option value="domain-dominance">DOMAIN DOMINANCE</option>
+                </select>
+                <select id="kc-severity" aria-label="Severity">
+                  <option value="info">INFO</option>
+                  <option value="low">LOW</option>
+                  <option value="medium">MEDIUM</option>
+                  <option value="high">HIGH</option>
+                  <option value="critical">CRITICAL</option>
+                </select>
+              </div>
+              <select id="kc-parent" aria-label="Parent Kill-Chain Node">
+                <option value="">No parent node</option>
               </select>
               <input id="kc-target" type="text" placeholder="Target IP / Hostname (e.g. 10.10.20.10)">
               <input id="kc-title" type="text" placeholder="Finding title (e.g. DC01 Kerberoast)">
               <input id="kc-detail" type="text" placeholder="Evidence, credential, or pivot note">
-              <button id="btn-add-kc" type="button" class="btn-accent btn-compact">+ Record Node</button>
-            </div>
+              <button id="btn-add-kc" type="submit" class="btn-accent btn-compact">+ Record Node</button>
+            </form>
           </aside>
         </div>
       </section>
@@ -272,6 +284,22 @@ function getWebviewHtml(opts) {
             <button id="btn-cancel-apikey" type="button" class="btn-compact">Close</button>
           </div>
         </form>
+      </div>
+    </div>
+  </div>
+
+  <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Confirm Action">
+    <div class="modal-card">
+      <div class="panel-header">
+        <span id="confirm-modal-title">CONFIRM ACTION</span>
+        <button id="btn-close-confirm" type="button" class="btn-icon" aria-label="Cancel">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="confirm-modal-message" class="modal-hint"></p>
+        <div class="modal-actions">
+          <button id="btn-confirm-ok" type="button" class="btn-danger btn-compact">Confirm</button>
+          <button id="btn-confirm-cancel" type="button" class="btn-compact">Cancel</button>
+        </div>
       </div>
     </div>
   </div>

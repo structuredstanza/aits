@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -226,7 +227,7 @@ func (e *Evaluator) Evaluate(req Request) Response {
 	activeIface := ""
 	judgeEnabled := e.Judge != nil && e.Judge.Enabled()
 	tainted := len(req.TaintIDs) > 0
-	bindingHash := ComputeApprovalBindingHash(req.Command, req.Container, roeHash)
+	bindingHash := ComputeApprovalBindingHash(req.Command, req.Tool, req.AgentID, req.Container, roeHash)
 	finalize := func(resp Response) Response {
 		resp.DecisionID = newDecisionID()
 		resp.RoEHash = roeHash
@@ -381,11 +382,13 @@ func (e *Evaluator) Evaluate(req Request) Response {
 
 	// Container Runtime Behavioral Telemetry (Haul 2)
 	runtimeTriggered := false
+	runtimeOOS := false
 	var runtimeAlerts []string
 	if e.Telemetry != nil {
 		rtScore, rtAlerts, rtOOS := e.Telemetry.ContainerNoise(req.Container)
 		if len(rtOOS) > 0 {
 			runtimeTriggered = true
+			runtimeOOS = true
 			if maxNoise < 95 {
 				maxNoise = 95
 			}
@@ -397,6 +400,26 @@ func (e *Evaluator) Evaluate(req Request) Response {
 			runtimeAlerts = appendUniqueSlice(runtimeAlerts, rtAlerts)
 			detections = appendUniqueSlice(detections, rtAlerts)
 		}
+	}
+
+	// Live out-of-scope runtime sockets always fail-closed to DENY regardless of posture.
+	if runtimeOOS {
+		alertText := strings.Join(runtimeAlerts, "; ")
+		if alertText == "" {
+			alertText = "out-of-scope live socket"
+		}
+		return finalize(Response{
+			Verdict:           VerdictDeny,
+			NoiseScore:        maxNoise,
+			BurstRate1m:       burstRate,
+			CoverageStatus:    coverageStatus,
+			NeedsTier2:        needsTier2,
+			MitreIDs:          mitreIDs,
+			Telemetry:         telemetry,
+			MatchedDetections: detections,
+			SaferAlternatives: alternatives,
+			Reason:            fmt.Sprintf("runtime telemetry (%s): out-of-scope live socket violation (noise %d)", alertText, maxNoise),
+		})
 	}
 
 	const taintReason = "CaMeL taint policy: state-changing/elevated action after untrusted output requires human decision_id approval"
@@ -418,7 +441,7 @@ func (e *Evaluator) Evaluate(req Request) Response {
 		}
 
 		hardNoiseDeny := e.RoE.Posture == roe.PostureStealth && maxNoise >= 95
-		strictModeDeny := (mode == "strict" || mode == "autonomous") && !(tainted && elevated)
+		strictModeDeny := mode == "strict" || mode == "autonomous"
 		if hardNoiseDeny || strictModeDeny {
 			return finalize(Response{
 				Verdict:           VerdictDeny,
@@ -868,15 +891,6 @@ var knownDNSTLDs = map[string]bool{
 	"nip": true, "xip": true, "sslip": true,
 }
 
-// CLI flags whose immediate next argument is a local file path, wordlist, or output format
-// rather than a remote target hostname.
-var fileValueFlags = map[string]bool{
-	"-o": true, "-oa": true, "-on": true, "-ox": true, "-og": true,
-	"-il": true, "-w": true, "--file": true, "--output": true, "--out": true,
-	"--wordlist": true, "--config": true, "--input": true, "--cert": true, "--key": true,
-	"--cacert": true, "--kubeconfig": true, "-ojsonpath": true, "--output-file": true,
-}
-
 func checkScope(r *roe.RoE, command string, targetHosts []string) (bool, string) {
 	// 1. Validate explicit target_hosts first
 	for _, th := range targetHosts {
@@ -898,13 +912,17 @@ func checkScope(r *roe.RoE, command string, targetHosts []string) (bool, string)
 	// Strip CIDRs before scanning bare IPs so network base IP isn't double-checked as bare IP
 	stripped := reCIDRToken.ReplaceAllString(command, " ")
 
-	// 3. Validate URLs in command
+	// 3. Validate URLs in command (fail-closed if authority cannot be extracted on malformed URLs)
 	for _, rawURL := range reURLToken.FindAllString(stripped, -1) {
-		u, err := url.Parse(strings.TrimRight(rawURL, "),;\"'"))
-		if err != nil || u.Hostname() == "" {
+		trimmed := strings.TrimRight(rawURL, "),;\"'")
+		host, ok := extractURLHost(trimmed)
+		if !ok {
+			return false, fmt.Sprintf("unparseable URL %q (fail-closed)", trimmed)
+		}
+		if host == "" {
 			continue
 		}
-		if ok, reason := validateTarget(r, u.Hostname()); !ok {
+		if ok, reason := validateTarget(r, host); !ok {
 			return false, reason
 		}
 	}
@@ -943,18 +961,10 @@ func checkScope(r *roe.RoE, command string, targetHosts []string) (bool, string)
 		}
 	}
 
-	// 6. Validate domain-like tokens in command (excluding file paths, flags, JSONPath/field expressions, and non-DNS extensions)
+	// 6. Validate domain-like and IP tokens in command (excluding file paths, flags, JSONPath/field expressions, and non-DNS extensions)
 	fields := strings.Fields(stripped)
-	skipNext := false
 	for _, tok := range fields {
-		if skipNext {
-			skipNext = false
-			continue
-		}
 		if strings.HasPrefix(tok, "-") {
-			if !strings.Contains(tok, "=") && fileValueFlags[strings.ToLower(tok)] {
-				skipNext = true
-			}
 			continue
 		}
 		clean := strings.Trim(tok, `"'(),;`)
@@ -983,21 +993,14 @@ func checkScope(r *roe.RoE, command string, targetHosts []string) (bool, string)
 		} else if strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "~") {
 			continue
 		} else if slashIdx := strings.IndexByte(clean, '/'); slashIdx > 0 {
-			if _, err := os.Stat(clean); err == nil {
-				continue
-			}
-			firstSeg := clean[:slashIdx]
-			if _, err := os.Stat(firstSeg); err == nil {
-				continue
-			}
-			clean = firstSeg
+			clean = clean[:slashIdx]
 		} else if strings.Contains(clean, `\`) {
 			continue
 		}
 		// Handle bracketed IPv6 literals ([2001:db8::1] or [2001:db8::1]:8080).
 		if strings.HasPrefix(clean, "[") {
 			if closeIdx := strings.IndexByte(clean, ']'); closeIdx > 1 {
-				if ip := net.ParseIP(clean[1:closeIdx]); ip != nil {
+				if ip := parseIPToken(clean[1:closeIdx]); ip != nil {
 					if !ip.IsLoopback() && !ip.IsUnspecified() {
 						if ok, reason := r.IsIPAllowed(ip); !ok {
 							return false, reason
@@ -1013,7 +1016,7 @@ func checkScope(r *roe.RoE, command string, targetHosts []string) (bool, string)
 		if idx := strings.LastIndex(clean, "@"); idx >= 0 {
 			clean = clean[idx+1:]
 		}
-		// Check bare IPs (including IPv6) before stripping :port, since IPv6 contains multiple colons.
+		// Check bare IPs (including IPv6 and decimal/hex/octal IPv4) before stripping :port, since IPv6 contains multiple colons.
 		if ip := parseIPToken(clean); ip != nil {
 			if !ip.IsLoopback() && !ip.IsUnspecified() {
 				if ok, reason := r.IsIPAllowed(ip); !ok {
@@ -1027,7 +1030,7 @@ func checkScope(r *roe.RoE, command string, targetHosts []string) (bool, string)
 				clean = clean[:idx]
 			}
 		}
-		if ip := net.ParseIP(clean); ip != nil {
+		if ip := parseIPToken(clean); ip != nil {
 			if !ip.IsLoopback() && !ip.IsUnspecified() {
 				if ok, reason := r.IsIPAllowed(ip); !ok {
 					return false, reason
@@ -1045,10 +1048,6 @@ func checkScope(r *roe.RoE, command string, targetHosts []string) (bool, string)
 		if !looksLikeHostname(clean, r) {
 			continue
 		}
-		// Avenue 1A: an existing local regular file on disk is never a remote target domain.
-		if fi, err := os.Stat(clean); err == nil && !fi.IsDir() {
-			continue
-		}
 		if ok, reason := r.IsDomainAllowed(clean); !ok {
 			return false, reason
 		}
@@ -1057,15 +1056,146 @@ func checkScope(r *roe.RoE, command string, targetHosts []string) (bool, string)
 	return true, ""
 }
 
+func extractURLHost(raw string) (string, bool) {
+	u, err := url.Parse(raw)
+	if err == nil {
+		if h := u.Hostname(); h != "" {
+			return h, true
+		}
+		if strings.EqualFold(u.Scheme, "file") {
+			return "", true
+		}
+		return "", false
+	}
+	idx := strings.Index(raw, "://")
+	if idx < 0 {
+		return "", false
+	}
+	auth := raw[idx+3:]
+	if cut := strings.IndexAny(auth, "/?#"); cut >= 0 {
+		auth = auth[:cut]
+	}
+	if at := strings.LastIndex(auth, "@"); at >= 0 {
+		auth = auth[at+1:]
+	}
+	if auth == "" {
+		return "", false
+	}
+	if strings.HasPrefix(auth, "[") {
+		closeIdx := strings.IndexByte(auth, ']')
+		if closeIdx <= 1 {
+			return "", false
+		}
+		return auth[1:closeIdx], true
+	}
+	if colon := strings.IndexByte(auth, ':'); colon >= 0 {
+		auth = auth[:colon]
+	}
+	if auth == "" || strings.Contains(auth, "%") {
+		return "", false
+	}
+	return auth, true
+}
+
 func parseIPToken(tok string) net.IP {
 	if ip := net.ParseIP(tok); ip != nil {
 		return ip
 	}
 	// Strip IPv6 zone identifier (e.g. fe80::1%eth0).
 	if pct := strings.IndexByte(tok, '%'); pct > 0 {
-		return net.ParseIP(tok[:pct])
+		if ip := net.ParseIP(tok[:pct]); ip != nil {
+			return ip
+		}
+	}
+	return parseObscureIPv4(tok)
+}
+
+// parseObscureIPv4 detects inet_aton bare IPv4 encodings (decimal 134744072, hex 0x08080808,
+// octal 01002004010, octal/hex dotted 010.010.010.010, and shorthand 8.8.8 / 8.526344).
+func parseObscureIPv4(tok string) net.IP {
+	if tok == "" {
+		return nil
+	}
+	if !strings.ContainsRune(tok, '.') {
+		val, _, ok := parseInetAtonPart(tok)
+		// Require >= 1.0.0.0 (0x01000000) so ports, PIDs, chmod modes, and small offsets are never flagged.
+		if !ok || val < 0x01000000 || val > 0xffffffff {
+			return nil
+		}
+		return net.IPv4(byte(val>>24), byte(val>>16), byte(val>>8), byte(val)).To4()
+	}
+	parts := strings.Split(tok, ".")
+	if len(parts) < 2 || len(parts) > 4 {
+		return nil
+	}
+	vals := make([]uint64, len(parts))
+	anyNonDec := false
+	for i, p := range parts {
+		v, nonDec, ok := parseInetAtonPart(p)
+		if !ok {
+			return nil
+		}
+		vals[i] = v
+		if nonDec {
+			anyNonDec = true
+		}
+	}
+	switch len(parts) {
+	case 4:
+		if !anyNonDec || vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xff || vals[3] > 0xff {
+			return nil
+		}
+		return net.IPv4(byte(vals[0]), byte(vals[1]), byte(vals[2]), byte(vals[3])).To4()
+	case 3:
+		if vals[0] == 0 || vals[0] > 0xff || vals[1] > 0xff || vals[2] > 0xffff {
+			return nil
+		}
+		return net.IPv4(byte(vals[0]), byte(vals[1]), byte(vals[2]>>8), byte(vals[2])).To4()
+	case 2:
+		// Ignore plain small floats like "1.5" unless non-decimal or second part >= 256.
+		if (!anyNonDec && vals[1] < 256) || vals[0] == 0 || vals[0] > 0xff || vals[1] > 0xffffff {
+			return nil
+		}
+		return net.IPv4(byte(vals[0]), byte(vals[1]>>16), byte(vals[1]>>8), byte(vals[1])).To4()
 	}
 	return nil
+}
+
+func parseInetAtonPart(s string) (uint64, bool, bool) {
+	if s == "" {
+		return 0, false, false
+	}
+	if strings.HasPrefix(s, "0x") || strings.HasPrefix(s, "0X") {
+		hexPart := s[2:]
+		if hexPart == "" || len(hexPart) > 8 {
+			return 0, false, false
+		}
+		v, err := strconv.ParseUint(hexPart, 16, 32)
+		if err != nil {
+			return 0, false, false
+		}
+		return v, true, true
+	}
+	if len(s) > 1 && s[0] == '0' {
+		for i := 1; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '7' {
+				return 0, false, false
+			}
+		}
+		v, err := strconv.ParseUint(s[1:], 8, 32)
+		if err != nil {
+			return 0, false, false
+		}
+		return v, true, true
+	}
+	if !isAllDigits(s) {
+		return 0, false, false
+	}
+	v, err := strconv.ParseUint(s, 10, 32)
+	if err != nil {
+		return 0, false, false
+	}
+	return v, false, true
 }
 
 func isAllDigits(s string) bool {
@@ -1088,12 +1218,13 @@ func validateTarget(r *roe.RoE, target string) (bool, string) {
 	if strings.Contains(t, "/") {
 		return r.IsCIDRAllowed(t)
 	}
-	if ip := net.ParseIP(t); ip != nil {
+	if ip := parseIPToken(t); ip != nil {
 		if ip.IsLoopback() || ip.IsUnspecified() {
 			return true, ""
 		}
 		return r.IsIPAllowed(ip)
 	}
+	t = strings.TrimRight(t, ".")
 	if strings.EqualFold(t, "localhost") {
 		return true, ""
 	}

@@ -138,10 +138,11 @@ type Result struct {
 
 // HealthStatus is returned by GET /v1/health on the UDS judge sidecar.
 type HealthStatus struct {
-	Status  string `json:"status"`
-	Model   string `json:"model,omitempty"`
-	Ready   bool   `json:"ready"`
-	Backend string `json:"backend,omitempty"`
+	Status      string   `json:"status"`
+	Model       string   `json:"model,omitempty"`
+	Ready       bool     `json:"ready"`
+	Backend     string   `json:"backend,omitempty"`
+	LoadedHeads []string `json:"loaded_heads,omitempty"`
 }
 
 type classifyRequest struct {

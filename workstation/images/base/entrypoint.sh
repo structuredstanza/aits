@@ -116,14 +116,37 @@ start_vpn() {
     cp "${cfg}" "${WG_CONF_TMP}"
     chmod 0600 "${WG_CONF_TMP}"
 
-    # Strip DNS lines if resolvconf is absent in minimal containers, preserving core tunnel
+    # Strip DNS lines if resolvconf is absent in minimal containers, applying extracted nameservers to /etc/resolv.conf
+    local wg_dns_ns=()
+    local wg_dns_search=()
     if ! command -v resolvconf >/dev/null 2>&1; then
-      sed -i '/^[[:space:]]*DNS[[:space:]]*=/d' "${WG_CONF_TMP}"
+      local dns_vals token
+      dns_vals="$(awk '/^[[:space:]]*[Dd][Nn][Ss][[:space:]]*=/{sub(/^[[:space:]]*[Dd][Nn][Ss][[:space:]]*=[[:space:]]*/, ""); sub(/#.*/, ""); gsub(/,/, " "); print}' "${WG_CONF_TMP}")"
+      for token in ${dns_vals}; do
+        if [[ "${token}" =~ ^[0-9]+(\.[0-9]+){3}$ || "${token}" == *:* ]]; then
+          wg_dns_ns+=("${token}")
+        elif [[ -n "${token}" ]]; then
+          wg_dns_search+=("${token}")
+        fi
+      done
+      sed -i '/^[[:space:]]*[Dd][Nn][Ss][[:space:]]*=/d' "${WG_CONF_TMP}"
     fi
 
     if ! wg-quick up "${WG_CONF_TMP}" >>"${VPN_LOG}" 2>&1; then
       log_err "WireGuard startup failed; see ${VPN_LOG}"
       return 1
+    fi
+    if (( ${#wg_dns_ns[@]} > 0 )); then
+      {
+        if (( ${#wg_dns_search[@]} > 0 )); then
+          printf 'search %s\n' "${wg_dns_search[*]}"
+        fi
+        local ns
+        for ns in "${wg_dns_ns[@]}"; do
+          printf 'nameserver %s\n' "${ns}"
+        done
+      } > /etc/resolv.conf
+      log_info "Configured WireGuard DNS in /etc/resolv.conf: ${wg_dns_ns[*]}"
     fi
     wait_for_vpn_iface '^wg[0-9]+'
   else

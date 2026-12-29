@@ -761,7 +761,7 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (meta *Engagemen
 		}
 		meta = metaFromContainerInfo(existing)
 		if !opts.Detach {
-			if err := m.Exec(ctx, engName, interactiveShellCommand(shell, !opts.NoTmux)); err != nil {
+			if err := m.Exec(ctx, engName, InteractiveShellCommand(shell, !opts.NoTmux)); err != nil {
 				return meta, err
 			}
 		}
@@ -805,7 +805,7 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (meta *Engagemen
 				meta.EphemeralRemoved = true
 			}()
 		}
-		if execErr := m.Exec(ctx, engName, interactiveShellCommand(meta.Shell, !opts.NoTmux)); execErr != nil {
+		if execErr := m.Exec(ctx, engName, InteractiveShellCommand(meta.Shell, !opts.NoTmux)); execErr != nil {
 			return meta, execErr
 		}
 	}
@@ -827,10 +827,10 @@ func appendUniqueCaps(dst []string, add ...string) []string {
 	return dst
 }
 
-// interactiveShellCommand launches an interactive tmux session with the persistent
+// InteractiveShellCommand launches an interactive tmux session with the persistent
 // AITS graphical topbar (aits-topbar + Fish) when tmux is available and useTmux is true,
 // falling back cleanly (fish -> zsh -> bash -> sh) on minimal/older images.
-func interactiveShellCommand(preferred string, useTmux bool) []string {
+func InteractiveShellCommand(preferred string, useTmux bool) []string {
 	pref := strings.TrimSpace(preferred)
 	if pref == "" {
 		pref = "/usr/bin/fish"

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	osexec "os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -162,7 +163,7 @@ func TestRunVariableValidationAndInjectionRejection(t *testing.T) {
 
 	// Valid target + explicitly allowed shell meta var should succeed.
 	res, err := Run(context.Background(), wf, map[string]string{
-		"target":     "https://app.acme.local:8443/api?v=1",
+		"target":     "https://app.acme.local:8443/api/v1",
 		"raw_filter": "status=200|301",
 	}, execFn)
 	if err != nil {
@@ -170,6 +171,81 @@ func TestRunVariableValidationAndInjectionRejection(t *testing.T) {
 	}
 	if !res.Success || !called {
 		t.Fatalf("expected workflow success")
+	}
+}
+
+func TestWorkflowSingleQuoteEscapeFlagInjectionAndWorkspaceConfinement(t *testing.T) {
+	// 1. Flag injection (leading '-'), whitespace, and globs rejected in standard vars.
+	wf := Workflow{
+		Name: "hardening_test",
+		Variables: []VarSpec{
+			{Name: "target", Required: true},
+			{Name: "out_dir", Default: "/workspace/recon/test"},
+		},
+		Steps: []Step{
+			{Name: "scan", Command: "nmap -oX {{out_dir}}/out.xml {{target}}", SaveArtifact: "{{out_dir}}/out.xml"},
+		},
+	}
+	nopExec := func(ctx context.Context, cmd string, timeout time.Duration) (string, string, int, error) {
+		return "ok", "", 0, nil
+	}
+
+	for _, bad := range []string{"-oX", "--script=vuln", "10.0.0.1 --script=evil", "10.0.0.1\t-p80", "10.0.0.*", "host?.local", "host[0-9]"} {
+		if _, err := Run(context.Background(), wf, map[string]string{"target": bad}, nopExec); err == nil {
+			t.Errorf("expected standard variable %q to be rejected", bad)
+		}
+	}
+
+	// 2. out_dir outside /workspace rejected.
+	for _, badDir := range []string{"/tmp/pwn", "/etc", "/workspace/../etc"} {
+		if _, err := Run(context.Background(), wf, map[string]string{"target": "10.0.0.1", "out_dir": badDir}, nopExec); err == nil {
+			t.Errorf("expected out_dir %q outside /workspace to be rejected", badDir)
+		}
+	}
+
+	// 3. save_artifact outside /workspace rejected even with non-out_dir variable.
+	badArtWF := Workflow{
+		Name:      "bad_art",
+		Variables: []VarSpec{{Name: "dir", Required: true}},
+		Steps:     []Step{{Name: "s1", Command: "echo hi", SaveArtifact: "{{dir}}/loot.txt"}},
+	}
+	if _, err := Run(context.Background(), badArtWF, map[string]string{"dir": "/tmp/escape"}, nopExec); err == nil {
+		t.Fatal("expected save_artifact outside /workspace to be rejected")
+	}
+
+	// 4. Built-in ad_bloodhound_collect safely escapes single quotes inside '...' for allow_shell_meta password.
+	rawYAML, err := os.ReadFile(filepath.Join("..", "..", "workflows", "ad_bloodhound_collect.yml"))
+	if err != nil {
+		t.Fatalf("read ad_bloodhound_collect.yml: %v", err)
+	}
+	bhWF, err := ParseYAML(rawYAML)
+	if err != nil {
+		t.Fatalf("ParseYAML ad_bloodhound_collect: %v", err)
+	}
+	evilPass := "P@ss'w0rd$(id)'"
+	var cmds []string
+	_, err = Run(context.Background(), bhWF, map[string]string{
+		"domain":   "corp.local",
+		"dc_ip":    "10.10.10.5",
+		"username": "svc_audit",
+		"password": evilPass,
+	}, func(ctx context.Context, cmd string, timeout time.Duration) (string, string, int, error) {
+		cmds = append(cmds, cmd)
+		return "ok", "", 0, nil
+	})
+	if err != nil {
+		t.Fatalf("ad_bloodhound_collect failed with single-quote password: %v", err)
+	}
+	wantEscaped := `-p 'P@ss'\''w0rd$(id)'\'''`
+	if len(cmds) < 4 || !strings.Contains(cmds[2], wantEscaped) || !strings.Contains(cmds[3], wantEscaped) {
+		t.Fatalf("expected safely escaped password %s in ldap_check & bloodhound_collect, got:\n%v", wantEscaped, cmds)
+	}
+
+	// Confirm POSIX sh parses the escaped single-quoted literal back to the exact password with zero command execution.
+	renderedExpr := strings.TrimPrefix(wantEscaped, "-p ")
+	out, err := osexec.Command("sh", "-c", "printf '%s' "+renderedExpr).Output()
+	if err != nil || string(out) != evilPass {
+		t.Fatalf("sh parsed escaped password as %q (err=%v), want %q", string(out), err, evilPass)
 	}
 }
 

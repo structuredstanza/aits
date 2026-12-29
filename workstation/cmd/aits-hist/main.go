@@ -298,7 +298,7 @@ func cmdList(store *history.Store, args []string, stdout, stderr io.Writer, gete
 	var reveal bool
 	fs.StringVar(&filter, "filter", "", "case-insensitive search filter")
 	fs.BoolVar(&asJSON, "json", false, "output JSON")
-	fs.BoolVar(&reveal, "reveal", false, "show plaintext passwords")
+	fs.BoolVar(&reveal, "reveal", false, "show plaintext passwords and NT hashes")
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
 	}
@@ -383,9 +383,7 @@ func maskCreds(creds []history.Credential, reveal bool) []history.Credential {
 	out := make([]history.Credential, len(creds))
 	copy(out, creds)
 	for i := range out {
-		if out[i].Password != "" {
-			out[i].Password = maskedSecret
-		}
+		out[i] = maskCred(out[i])
 	}
 	return out
 }
@@ -410,12 +408,20 @@ func renderCredsTable(w io.Writer, creds []history.Credential, reveal bool, acti
 				pw = th.Dim(maskedSecret)
 			}
 		}
+		nt := ""
+		if c.NTHash != "" {
+			if reveal {
+				nt = th.Warn(c.NTHash)
+			} else {
+				nt = th.Dim(maskedSecret)
+			}
+		}
 		rows = append(rows, []string{
 			active,
 			th.Primary(c.ID),
 			th.Primary(c.Username),
 			pw,
-			th.Dim(c.NTHash),
+			nt,
 			th.Muted(c.Domain),
 			th.Muted(c.Service),
 			th.Muted(c.Notes),
@@ -744,7 +750,7 @@ func cmdEnv(args []string, stdout, stderr io.Writer, getenv func(string) string)
 	fs := flag.NewFlagSet("env", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	var reveal bool
-	fs.BoolVar(&reveal, "reveal", false, "show plaintext PASSWORD")
+	fs.BoolVar(&reveal, "reveal", false, "show plaintext PASSWORD and NT_HASH")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -761,7 +767,7 @@ func cmdEnv(args []string, stdout, stderr io.Writer, getenv func(string) string)
 			continue
 		}
 		valStr := th.Primary(v)
-		if k == "PASSWORD" && !reveal {
+		if (k == "PASSWORD" || k == "NT_HASH") && !reveal {
 			valStr = th.Dim(maskedSecret)
 		}
 		rows = append(rows, []string{th.Accent(k), valStr})
@@ -788,11 +794,7 @@ func buildCredPickerConfig(creds []history.Credential) tui.PickerConfig {
 		if c.Password != "" {
 			cols = append(cols, "pass: "+maskedSecret)
 		} else if c.NTHash != "" {
-			h := c.NTHash
-			if len(h) > 12 {
-				h = h[:8] + "…" + h[len(h)-4:]
-			}
-			cols = append(cols, "hash: "+h)
+			cols = append(cols, "hash: "+maskedSecret)
 		}
 		if c.Service != "" {
 			cols = append(cols, "["+c.Service+"]")
@@ -848,6 +850,9 @@ func buildHostPickerConfig(hosts []history.Host) tui.PickerConfig {
 func maskCred(c history.Credential) history.Credential {
 	if c.Password != "" {
 		c.Password = maskedSecret
+	}
+	if c.NTHash != "" {
+		c.NTHash = maskedSecret
 	}
 	return c
 }

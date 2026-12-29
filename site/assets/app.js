@@ -23,16 +23,21 @@
   };
 
   var installCmdEl = document.getElementById("hero-install-cmd");
+  var installPanelEl = document.getElementById("hero-install-panel");
   var qiTabs = document.querySelectorAll("[data-install-mode]");
   qiTabs.forEach(function (tab) {
     tab.addEventListener("click", function () {
       var mode = tab.getAttribute("data-install-mode");
       if (!installCommands[mode] || !installCmdEl) return;
       installCmdEl.textContent = installCommands[mode];
+      if (installPanelEl && tab.id) {
+        installPanelEl.setAttribute("aria-labelledby", tab.id);
+      }
       qiTabs.forEach(function (t) {
         var active = t === tab;
         t.classList.toggle("is-active", active);
         t.setAttribute("aria-selected", active ? "true" : "false");
+        t.setAttribute("tabindex", active ? "0" : "-1");
       });
     });
   });
@@ -62,17 +67,24 @@
   }
 
   document.querySelectorAll("[data-copy-target]").forEach(function (btn) {
+    var origLabel = btn.getAttribute("data-copy-label") || btn.textContent;
+    btn.setAttribute("data-copy-label", origLabel);
+    var resetTimer = null;
+
     btn.addEventListener("click", function () {
       var targetId = btn.getAttribute("data-copy-target");
       var target = document.getElementById(targetId);
       if (!target) return;
       var text = target.textContent || "";
       copyText(text).then(function () {
-        var prev = btn.textContent;
+        if (resetTimer) {
+          window.clearTimeout(resetTimer);
+        }
         btn.textContent = "Copied";
         announce("Copied to clipboard");
-        window.setTimeout(function () {
-          btn.textContent = prev;
+        resetTimer = window.setTimeout(function () {
+          btn.textContent = btn.getAttribute("data-copy-label") || origLabel;
+          resetTimer = null;
         }, 1500);
       }).catch(function () {});
     });
@@ -88,12 +100,16 @@
         var active = t === tab;
         t.classList.toggle("is-active", active);
         t.setAttribute("aria-selected", active ? "true" : "false");
+        t.setAttribute("tabindex", active ? "0" : "-1");
       });
       productPanels.forEach(function (p) {
-        p.classList.toggle("is-active", p.getAttribute("data-product-panel") === key);
+        var active = p.getAttribute("data-product-panel") === key;
+        p.classList.toggle("is-active", active);
+        p.hidden = !active;
       });
       if (tab.scrollIntoView) {
-        tab.scrollIntoView({ behavior: "smooth", inline: "nearest", block: "nearest" });
+        var reduceMotion = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+        tab.scrollIntoView({ behavior: reduceMotion ? "auto" : "smooth", inline: "nearest", block: "nearest" });
       }
     });
   });
@@ -108,10 +124,43 @@
         var active = t === tab;
         t.classList.toggle("is-active", active);
         t.setAttribute("aria-selected", active ? "true" : "false");
+        t.setAttribute("tabindex", active ? "0" : "-1");
       });
       cliPanels.forEach(function (p) {
-        p.classList.toggle("is-active", p.getAttribute("data-cli-panel") === key);
+        var active = p.getAttribute("data-cli-panel") === key;
+        p.classList.toggle("is-active", active);
+        p.hidden = !active;
       });
+    });
+  });
+
+  // WAI-ARIA Keyboard Navigation for all tablists (Left / Right / Home / End)
+  document.querySelectorAll('[role="tablist"]').forEach(function (tablist) {
+    tablist.addEventListener("keydown", function (e) {
+      if (e.target && e.target.closest && e.target.closest('[role="tablist"]') !== tablist) {
+        return;
+      }
+      var tabs = Array.prototype.slice.call(tablist.querySelectorAll('[role="tab"]'));
+      if (!tabs.length) return;
+      var current = tabs.indexOf(document.activeElement);
+      if (current === -1) return;
+
+      var next = current;
+      if (e.key === "ArrowRight") {
+        next = (current + 1) % tabs.length;
+      } else if (e.key === "ArrowLeft") {
+        next = (current - 1 + tabs.length) % tabs.length;
+      } else if (e.key === "Home") {
+        next = 0;
+      } else if (e.key === "End") {
+        next = tabs.length - 1;
+      } else {
+        return;
+      }
+
+      e.preventDefault();
+      tabs[next].focus();
+      tabs[next].click();
     });
   });
 

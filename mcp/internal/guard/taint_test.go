@@ -84,3 +84,38 @@ func TestTaintTrackerIsolationAndCapEviction(t *testing.T) {
 		}
 	}
 }
+
+func TestTaintTrackerAgentCapEvictionAndSessionTaint(t *testing.T) {
+	tr := NewTaintTracker()
+	if tr.IsSessionTainted() || len(tr.SessionTaintIDs()) != 0 {
+		t.Fatal("expected new tracker session to be untainted")
+	}
+
+	totalAgents := maxTrackedAgents + 8
+	var firstAgentID, lastTaintID string
+	for i := 0; i < totalAgents; i++ {
+		aid := fmt.Sprintf("agent-%03d", i)
+		rec := tr.Record(aid, "aits-acme", "exec_command", fmt.Sprintf("out-%d", i), "clean")
+		if i == 0 {
+			firstAgentID = aid
+		}
+		lastTaintID = rec.TaintID
+	}
+
+	if got := tr.TrackedAgentCount(); got != maxTrackedAgents {
+		t.Fatalf("expected tracked agent map capped at %d, got %d", maxTrackedAgents, got)
+	}
+	if tr.IsTainted(firstAgentID) {
+		t.Fatalf("expected oldest agent %s to be evicted from per-agent map", firstAgentID)
+	}
+	if !tr.IsSessionTainted() {
+		t.Fatal("expected session taint to remain set even after per-agent eviction")
+	}
+	sessionIDs := tr.SessionTaintIDs()
+	if len(sessionIDs) != maxTaintRecordsPerAgent {
+		t.Fatalf("expected %d session taint IDs, got %d", maxTaintRecordsPerAgent, len(sessionIDs))
+	}
+	if sessionIDs[len(sessionIDs)-1] != lastTaintID {
+		t.Fatalf("expected newest session taint ID %s, got %s", lastTaintID, sessionIDs[len(sessionIDs)-1])
+	}
+}

@@ -5,21 +5,26 @@ import (
 	"strings"
 )
 
-// NoiseMeter renders an inline OPSEC noise bar such as "[████████░░] 82/75"
-// (or "[########--] 82/75" when color is disabled).
+// NoiseMeter renders an inline OPSEC noise bar such as "[██████████] 82/75"
+// (or "[##########] 82/75" when color is disabled), scaling fill against threshold.
 func NoiseMeter(score, threshold, barWidth int, theme Theme) string {
 	if barWidth <= 0 {
 		barWidth = 10
 	}
-	clamped := score
-	if clamped < 0 {
-		clamped = 0
-	}
-	if clamped > 100 {
-		clamped = 100
-	}
-	filled := (clamped*barWidth + 50) / 100
-	if filled > barWidth {
+	filled := 0
+	if threshold > 0 && score > 0 {
+		clamped := score
+		if clamped > threshold {
+			clamped = threshold
+		}
+		filled = (clamped*barWidth + threshold/2) / threshold
+		if filled == 0 {
+			filled = 1
+		}
+		if filled > barWidth {
+			filled = barWidth
+		}
+	} else if threshold <= 0 && score > 0 {
 		filled = barWidth
 	}
 	empty := barWidth - filled
@@ -36,9 +41,11 @@ func NoiseMeter(score, threshold, barWidth int, theme Theme) string {
 	}
 
 	switch {
-	case threshold > 0 && score >= threshold:
+	case threshold <= 0 && score <= 0:
+		return theme.Muted(raw)
+	case score >= threshold:
 		return theme.Err(raw)
-	case threshold > 0 && score >= (threshold*60)/100:
+	case score >= (threshold*60)/100:
 		return theme.Warn(raw)
 	default:
 		return theme.Ok(raw)
