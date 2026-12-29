@@ -135,7 +135,8 @@ Clients send JSON-RPC requests to `POST http://127.0.0.1:8787/mcp` with header `
 5. **Strict `/workspace` File Scoping:** File read/write/list tools canonicalize paths and reject any traversal outside `/workspace`.
 6. **Workflow Variable Injection Defense:** `{{var}}` substitutions reject shell metacharacters (`;`, `|`, `&`, `$`, `` ` ``, `(`, `)`, `{`, `}`, `<`, `>`, quotes, newlines, NUL) unless a variable explicitly sets `allow_shell_meta: true`.
 7. **Process-Group Cleanup & Hard Timeouts:** Timed-out or cancelled commands terminate their process group cleanly so orphaned scanners never linger inside containers.
-8. **Optional OpSec Redaction & JSON Audit Logging:** Sensitive tokens/hashes can be redacted before leaving the machine, and every call (caller, container, command, exit code, duration) is recorded to the JSON audit log.
+8. **Automatic AITS Oracle Fail-Closed Gating (`~/.aits/opsec.sock`):** When `--opsec-socket` (or `AITS_OPSEC_SOCKET`) is configured—or when a live `~/.aits/opsec.sock` daemon is auto-detected at startup (disable with `--no-opsec`)—every command is evaluated via `POST /v1/evaluate` and untrusted outputs are screened via `POST /v1/screen` (`indirect_prompt_injection`) and `POST /v1/scrub`.
+9. **Optional OpSec Redaction & JSON Audit Logging:** Sensitive tokens/hashes can be redacted before leaving the machine, and every call (caller, container, command, exit code, duration) is recorded to the JSON audit log.
 
 ---
 

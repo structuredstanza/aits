@@ -4,7 +4,7 @@
 
 - **Efficiency:** Sub-10ms Go binary with zero external dependencies; fork-free nanosecond timing in `zsh`.
 - **Isolation:** Host-mirrored group-readable logs (`log_group_gid`) allow host SIEM forwarders to ingest telemetry without root privileges or container exec access; artifacts live strictly on disk (never stuffed inline into SIEM streams).
-- **Usability:** Non-invasive `zsh` and `bash` hooks that preserve exit codes, emit zero stdout/stderr noise, and never interfere with interactive TUIs (`vim`, `tmux`, `fzf`, `rlwrap`, `msfconsole`).
+- **Usability:** Non-invasive `fish`, `zsh`, and `bash` hooks baked into `aits/base` that preserve exit codes, emit zero stdout/stderr noise, and never interfere with interactive TUIs (`vim`, `tmux`, `fzf`, `rlwrap`, `msfconsole`), plus an inline `aits-trace tui` live-tail & event inspector.
 
 ---
 
@@ -12,7 +12,7 @@
 
 ```mermaid
 flowchart LR
-    Shell["Interactive Shell (sentinel.zsh / sentinel.bash)"] --> Collector["aits-trace record"]
+    Shell["Interactive Shell (config.fish / sentinel.zsh / sentinel.bash)"] --> Collector["aits-trace record"]
     Collector --> NDJSON["/var/log/aits/sentinel/logs.json (NDJSON)"]
     Collector --> Trigger["Trigger-Action Engine (default-triggers.yml)"]
     Trigger --> Artifacts["/var/log/aits/sentinel/artifacts/{artifact_id}/"]
@@ -24,7 +24,7 @@ flowchart LR
     Agent --> SIEM["Enterprise SIEM"]
 ```
 
-1. **Shell Instrumentation:** `sentinel.zsh` (`preexec`/`precmd`) or `sentinel.bash` (`DEBUG`/`PROMPT_COMMAND`) captures the raw command, alias-expanded command, nanosecond timestamps, and exact exit status `$?`.
+1. **Shell Instrumentation:** Built-in Fish (`fish_preexec`/`fish_postexec` in `config.fish`, toggleable via `aits-trace-toggle`), `/etc/aits/sentinel.zsh` (`preexec`/`precmd`), or `/etc/aits/sentinel.bash` (`DEBUG`/`PROMPT_COMMAND`) captures the raw command, alias-expanded command, nanosecond timestamps, and exact exit status `$?`.
 2. **Atomic NDJSON Logging:** `aits-trace record` acquires an `flock` lock, extracts and optionally redacts referenced environment variables, links the SHA-256 hash chain (`prev_event_hash` -> `event_hash`), and appends a single newline-delimited JSON event.
 3. **Trigger-Action Artifact Engine:** Matching rules execute under a strict per-rule timeout (`timeout_ms`, default 1500ms) to snapshot files, capture redacted environment dumps, or run read-only diagnostics into `artifacts/{artifact_id}/` with a `manifest.json`.
 4. **Host-Mirrored SIEM Streaming:** Because `/var/log/aits/sentinel/` is bind-mounted from `~/.aits/sentinel/{container}/` with `0750`/`0640` permissions and optional `log_group_gid`, host-side SIEM agents tail `logs.json` directly without root access.
@@ -63,6 +63,9 @@ aits-trace verify --log-file ~/.aits/sentinel/client-acme/logs.json
 # Query events by substring/regex, exit code, or artifact presence
 aits-trace query --log-file ~/.aits/sentinel/client-acme/logs.json --filter "getTGT"
 aits-trace query --log-file ~/.aits/sentinel/client-acme/logs.json --exit-code 0 --artifacts-only --json
+
+# Live inline tail, search, and event inspector (G: tail, /: filter, Enter/i: inspect)
+aits-trace tui --log-file ~/.aits/sentinel/client-acme/logs.json
 ```
 
 ---
@@ -106,13 +109,14 @@ Every completed interactive command writes one atomic NDJSON line:
 | `duration_ms` | int64 | Elapsed wall-clock execution time in milliseconds. |
 | `container_name` / `image_tag` | string | AITS Core container name and image tag. |
 | `operator_host_user` | string | Operator username attribution. |
-| `shell_type` / `session_id` / `pid` / `cwd` | string / int | Shell (`zsh`/`bash`), persistent session UUID, shell PID, and working directory. |
+| `shell_type` / `session_id` / `pid` / `cwd` | string / int | Shell (`fish`/`zsh`/`bash`), persistent session UUID, shell PID, and working directory. |
 | `raw_command` | string | Exact command line typed by the operator. |
 | `resolved_command` | string | Post-alias and referenced env-var expanded command (redacted when `--redact` is enabled). |
 | `referenced_env_vars` | map[string]string | Environment variables referenced in `raw_command`; sensitive keys (`PASSWORD`, `PASS`, `NT_HASH`, `HASH`, `TOKEN`, `SECRET`, `API_KEY`, `PRIVATE_KEY`) are masked to `[REDACTED]` by default. |
 | `exit_code` | int | Process exit status (`$?`). |
 | `artifact_id` | string (optional) | Join key linking to disk-backed evidence in `artifacts/{artifact_id}/manifest.json`. |
 | `prev_event_hash` / `event_hash` | string (hex SHA-256) | Cryptographic hash chain linking each event to the preceding record. |
+| `opsec_decision_id` / `opsec_noise_score` / `opsec_context_hash` | string / int (optional) | OPSEC Oracle correlation fields populated from `AITS_OPSEC_*` env vars or flags. |
 
 ---
 
@@ -182,7 +186,10 @@ aits-trace verify --log-file ~/.aits/sentinel/client-acme/logs.json
 
 ## AITS Core Integration
 
-The base AITS Core shell configuration (`workstation/images/base/zshrc`) automatically sources `/etc/aits/sentinel.zsh` whenever `AITS_SENTINEL=1` is set and the hook file is present.
+`workstation/images/base/Dockerfile` bakes the static `aits-trace` binary plus `/etc/aits/sentinel.zsh`, `/etc/aits/sentinel.bash`, and `/etc/aits/default-triggers.yml` directly into every AITS image:
+- **Fish (default container shell):** Built-in `fish_preexec`/`fish_postexec` hooks in `/etc/aits/config.fish` activate when `AITS_SENTINEL=1` (or toggle interactively with `aits-trace-toggle`).
+- **Zsh:** `/etc/aits/zshrc` automatically sources `/etc/aits/sentinel.zsh` whenever `AITS_SENTINEL=1`.
+- **Bash:** Source `/etc/aits/sentinel.bash` manually or from `~/.bashrc`.
 
 ### Hook Environment Variables
 

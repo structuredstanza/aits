@@ -26,9 +26,11 @@ flowchart TD
 
 | Host Path | Container Path | Mode | Purpose |
 | --- | --- | --- | --- |
-| `~/.aits/workspaces/<name>` (or `--cwd`) | `/workspace` | `rw` | Per-engagement workspace, loot, `.zsh_history`, `.aits-history.json`, and `logs/` |
-| `~/.aits/my-resources` | `/opt/my-resources` | `rw` | Persistent operator dotfiles (`zshrc`, `tmux.conf`) and first-boot `setup.sh` |
+| `~/.aits/workspaces/<name>` (or `--cwd`) | `/workspace` | `rw` | Per-engagement workspace, loot, `.fish_history`, `.zsh_history`, `.aits-history.json`, and `logs/` |
+| `~/.aits/my-resources` | `/opt/my-resources` | `rw` | Persistent operator dotfiles (`config.fish`, `zshrc`, `tmux.conf`) and first-boot `setup.sh` |
 | `~/.aits/resources` | `/opt/resources` | `ro` | Shared offline binaries, scripts, and wordlists synced via `resources-sync.sh` |
+| `~/.aits/opsec.sock` *(if present)* | `/run/aits/opsec.sock` | `rw` | Auto-mounted AITS Oracle UDS for live `aits-topbar` HUD & in-container `aits-oracle` CLI |
+| `~/.aits/opsec-audit.ndjson` & `~/.aits/roe.yml` *(if present)* | `/var/log/aits/opsec-audit.ndjson`, `/etc/aits/roe.yml` | `ro` | Read-only audit trail and RoE policy for `aits-topbar` noise meter & window countdown |
 | `~/.aits/config.yml` | — | host | Global defaults (container runtime, default image, shell, logging, timezone) |
 | `~/.aits/profiles/<source>/<name>.yml` | — | host | Shareable, secret-free declarative container profiles |
 
@@ -69,8 +71,17 @@ make image-base INSTALL_DESKTOP=true
 ### Run Smoke Tests
 
 ```bash
-bash workstation/images/scripts/smoke-test.sh aits/base:latest base
-bash workstation/images/scripts/smoke-test.sh aits/ad:latest ad
+bash workstation/images/scripts/smoke-test.sh localhost/aits/base:latest base
+bash workstation/images/scripts/smoke-test.sh localhost/aits/ad:latest ad
+make test-e2e   # Full cross-product E2E smoke suite against Podman
+```
+
+### Manage Host Daemons
+
+```bash
+make up         # Starts sidecar (if models exist), aits-oracle, aits-mcp (:8787), aits-bench-web (:8788)
+make status     # Check PIDs & live health probes
+make down       # Gracefully stop all daemons & clean stale sockets
 ```
 
 ---
@@ -81,19 +92,24 @@ bash workstation/images/scripts/smoke-test.sh aits/ad:latest ad
 
 | Command | Description |
 | --- | --- |
-| `aits start <name> [flags]` | Create (if needed) and start an engagement container |
+| `aits up [name] [alias] [flags]` | Idempotent create, start, and attach (auto-detects `./roe.yml` and single `./*.ovpn` or `./*.conf`; supports `--rm` ephemeral `<base>-temp` boxes) |
+| `aits down [name] [--wipe] [--all] [-y]` | Stop and remove one or all AITS containers (with optional workspace wipe) |
+| `aits start <name> [flags]` | Create (if needed) and start an engagement container (supports `--rm` for ephemeral boxes and `--no-tmux` for raw shell) |
 | `aits stop <name>` | Gracefully stop a running container |
 | `aits restart <name>` | Restart an engagement container |
-| `aits exec <name> [-- <cmd>]` | Attach an interactive shell or execute a command inside `<name>` |
+| `aits exec <name> [-- <cmd>]` | Attach an interactive Fish/`tmux` HUD shell or execute a command inside `<name>` |
+| `aits ui` | Launch the interactive inline container watch TUI (`Enter` attach, `n` new, `d` stop/rm, `/` filter, `r` refresh) |
 | `aits rm <name> [--wipe-workspace]` | Remove a container (and optionally delete its host workspace) |
 | `aits ls` | List all AITS-managed containers |
 | `aits info [<name> \| --profile <name>]` | Inspect container metadata (workspace, VPN, desktop URL/creds) or a profile |
 
-#### Common `aits start` Flags
+#### Common `aits start` / `aits up` Flags
 
-- `--image <ref>` — Container image (e.g. `aits/base:latest`, `aits/ad:latest`, `aits/web:latest`, `aits/osint:latest`, `aits/full:latest`)
+- `--image <ref>` — Container image or short alias (`base`, `ad`, `web`, `osint`, `full`)
 - `--profile <name>` — Apply a YAML container profile from `~/.aits/profiles/`
 - `--vpn <path>` — Mount an OpenVPN (`.ovpn`) or WireGuard (`wg*.conf`) config read-only and start an isolated tunnel inside the container
+- `--rm` — Ephemeral container (`<base>-temp`): auto-removes container and workspace on shell exit
+- `--no-tmux` — Attach raw shell without the persistent `tmux` `aits-topbar` HUD
 - `--gui` — Auto-detect and pass through host Wayland or X11 sockets for native GUI apps
 - `--desktop` — Start containerized XFCE + TigerVNC + noVNC with PAM authentication
 - `--log` — Record interactive shell sessions to `/workspace/logs/` (`--log-method script|asciinema`, `--log-compress`)
@@ -102,7 +118,7 @@ bash workstation/images/scripts/smoke-test.sh aits/ad:latest ad
 - `--mount <src:dst[:ro]>` — Additional bind mounts (repeatable)
 - `--device <path>` — Pass through host devices such as USB/SDR/wireless adapters (repeatable)
 - `--env <KEY=VAL>` — Extra environment variables (repeatable)
-- `--shell <path>` — Override container shell (default `/usr/bin/zsh`)
+- `--shell <path>` — Override container shell (default `/usr/bin/fish`; `/usr/bin/zsh` also preconfigured)
 
 ### Image, Profile & Config Management
 
@@ -160,7 +176,9 @@ Passing `--vpn <path.ovpn|wg.conf>`:
 1. Mounts the VPN config **read-only** inside the container and sets `AITS_VPN_CONFIG`.
 2. Grants `CAP_NET_ADMIN` and passes `/dev/net/tun` strictly to that container.
 3. `aits-entrypoint.sh` detects OpenVPN vs. WireGuard automatically, brings the tunnel up inside the container's network namespace (never modifying host routing tables), verifies the `tun*` / `wg*` interface receives an IPv4 address, and logs output to `/var/log/aits/vpn.log`.
-4. The container `zsh` prompt and `tmux` status bar automatically display the active VPN IP (`[vpn:10.10.14.5]`).
+4. The container `fish`/`zsh` prompt and persistent `tmux` `aits-topbar` HUD automatically display the active VPN IP (`[vpn:10.10.14.5]`), live RX/TX throughput, OPSEC Oracle noise meter + runtime alert badge (`RT:<n>!`), RoE time-window countdown, and Trace recording status.
+
+Inside the container, all Go and `uv` tool binaries live in `/opt/tools/bin` (preserved across interactive Fish/Zsh shells and login `/bin/bash -l` via `/etc/profile.d/aits-path.sh`), alongside static `aits-hist` (`aih`), `aits-oracle`, and `aits-trace` binaries and baked `/etc/aits/sentinel.{zsh,bash}` + `/etc/aits/default-triggers.yml`.
 
 To inspect VPN logs inside the container:
 
@@ -236,5 +254,6 @@ Active `$IP`, `$USER`, and `$DOMAIN` values appear automatically in the `zsh` pr
 Files placed in `~/.aits/my-resources` on the host are mounted at `/opt/my-resources` in every container:
 
 - **`/opt/my-resources/setup.sh`**: Executed once on first container boot (tracked via `/var/lib/aits/.setup-done`, logged to `/var/log/aits/setup.log`).
+- **`/opt/my-resources/config.fish`**: Sourced automatically at the end of `/etc/aits/config.fish`.
 - **`/opt/my-resources/zshrc`**: Sourced automatically at the end of `/etc/aits/zshrc`.
 - **`/opt/my-resources/tmux.conf`**: Sourced automatically at the end of `/etc/aits/tmux.conf`.
