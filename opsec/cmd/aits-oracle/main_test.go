@@ -937,3 +937,155 @@ func TestCLI_TelemetrySubcommandAndFormatTTY(t *testing.T) {
 		t.Fatalf("unexpected telemetry JSON result: %+v", got)
 	}
 }
+
+func TestCLI_ApprovalsSubcommandAndTUIHotkeys(t *testing.T) {
+	// 1. formatApprovalsTTY empty & populated
+	if out := formatApprovalsTTY(nil, 80, tui.PlainTheme()); strings.TrimSpace(out) != "(no approval requests)" {
+		t.Fatalf("unexpected empty formatApprovalsTTY: %q", out)
+	}
+	sample := []eval.ApprovalRecord{
+		{
+			DecisionID: "dec-app-1",
+			Caller:     "mcp",
+			AgentID:    "agent-1",
+			Command:    "curl -X POST http://10.10.20.14/api",
+			Status:     eval.ApprovalPending,
+			Reason:     "CaMeL taint policy",
+			ExpiresAt:  "2026-12-29T02:20:00Z",
+		},
+	}
+	for _, width := range []int{80, 120} {
+		out := formatApprovalsTTY(sample, width, tui.PlainTheme())
+		if strings.Contains(out, "\x1b[") {
+			t.Fatalf("PlainTheme leaked ANSI escapes: %q", out)
+		}
+		for _, line := range strings.Split(strings.TrimSuffix(out, "\n"), "\n") {
+			if vw := tui.VisibleWidth(line); vw > width {
+				t.Fatalf("width %d: line visible width %d exceeds %d: %q", width, vw, width, line)
+			}
+		}
+		for _, want := range []string{"DECISION_ID", "STATUS", "dec-app-1", "PENDING", "agent-1"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("width %d: missing %q in:\n%s", width, want, out)
+			}
+		}
+	}
+
+	// 2. Live UDS `approvals ls / approve / deny`
+	dir := t.TempDir()
+	loudYAML := strings.Replace(roe.Template("cli-approvals"), "posture: stealth", "posture: loud", 1)
+	r, err := roe.Parse([]byte(loudYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := eval.NewEvaluator(r, nil, nil)
+	ev.VPN = alwaysUpVPNCLI{}
+	ev.Now = func() time.Time { return time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC) }
+
+	sock := filepath.Join(dir, "opsec.sock")
+	srv := server.NewServer(sock, Version, ev, nil, nil)
+	if err := srv.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx) }()
+
+	client := server.NewClient(sock, time.Second)
+	for i := 0; i < 20; i++ {
+		if _, err := client.Status(ctx); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	ask1 := client.Evaluate(ctx, eval.Request{
+		Caller:   "mcp",
+		AgentID:  "cli-agent",
+		Command:  "curl -X POST -d 'hi' http://10.10.20.14/api",
+		TaintIDs: []string{"t-1"},
+	})
+	ask2 := client.Evaluate(ctx, eval.Request{
+		Caller:   "mcp",
+		AgentID:  "cli-agent",
+		Command:  "rm /tmp/old",
+		TaintIDs: []string{"t-2"},
+	})
+	if ask1.Verdict != eval.VerdictAsk || ask2.Verdict != eval.VerdictAsk {
+		t.Fatalf("expected ASK verdicts, got %s and %s", ask1.Verdict, ask2.Verdict)
+	}
+
+	code, lsOut := captureStdout(t, func() int {
+		return run([]string{"approvals", "ls", "--socket", sock, "--json"})
+	})
+	if code != 0 {
+		t.Fatalf("approvals ls exited %d: %s", code, lsOut)
+	}
+	var recs []eval.ApprovalRecord
+	if err := json.Unmarshal([]byte(lsOut), &recs); err != nil || len(recs) != 2 {
+		t.Fatalf("unexpected approvals ls JSON: err=%v out=%s", err, lsOut)
+	}
+
+	code, appOut := captureStdout(t, func() int {
+		return run([]string{"approvals", "approve", ask1.DecisionID, "--reason", "looks good", "--socket", sock, "--json"})
+	})
+	if code != 0 {
+		t.Fatalf("approvals approve exited %d: %s", code, appOut)
+	}
+	var appRec eval.ApprovalRecord
+	if err := json.Unmarshal([]byte(appOut), &appRec); err != nil || appRec.Status != eval.ApprovalApproved || appRec.OperatorReason != "looks good" {
+		t.Fatalf("unexpected approvals approve JSON: err=%v out=%s", err, appOut)
+	}
+
+	code, denyOut := captureStdout(t, func() int {
+		return run([]string{"approvals", "deny", ask2.DecisionID, "--reason", "unsafe", "--socket", sock, "--json"})
+	})
+	if code != 0 {
+		t.Fatalf("approvals deny exited %d: %s", code, denyOut)
+	}
+	var denyRec eval.ApprovalRecord
+	if err := json.Unmarshal([]byte(denyOut), &denyRec); err != nil || denyRec.Status != eval.ApprovalDenied || denyRec.OperatorReason != "unsafe" {
+		t.Fatalf("unexpected approvals deny JSON: err=%v out=%s", err, denyOut)
+	}
+
+	// 3. TUI statusLine pending:<n>, footer hint, and a/x hotkeys
+	var decidedCalls []string
+	tuiState := oracleTUIState{
+		sockPath: sock,
+		status: &server.StatusResponse{
+			Status:           "ok",
+			Posture:          "stealth",
+			OracleEnabled:    true,
+			PendingApprovals: 2,
+		},
+		receipts: []eval.DecisionReceipt{
+			{DecisionID: "dec-tui-1", Caller: "mcp", Verdict: eval.VerdictAsk, NoiseScore: 60},
+		},
+		totalReceipts: 1,
+		decideApprovalFn: func(decisionID, decision, reason string) (eval.ApprovalRecord, error) {
+			decidedCalls = append(decidedCalls, decisionID+":"+decision)
+			st := eval.ApprovalApproved
+			if decision == "deny" {
+				st = eval.ApprovalDenied
+			}
+			return eval.ApprovalRecord{DecisionID: decisionID, Status: st}, nil
+		},
+	}
+	rendered := strings.Join(tuiState.render(120, 12, tui.PlainTheme()), "\n")
+	for _, want := range []string{"pending:2", "a/x:approve/deny"} {
+		if !strings.Contains(rendered, want) {
+			t.Fatalf("TUI render missing %q in:\n%s", want, rendered)
+		}
+	}
+	tuiState.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'a'}, 12)
+	tuiState.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'x'}, 12)
+	if len(decidedCalls) != 2 || decidedCalls[0] != "dec-tui-1:approve" || decidedCalls[1] != "dec-tui-1:deny" {
+		t.Fatalf("unexpected TUI hotkey calls: %v", decidedCalls)
+	}
+}
+
+type alwaysUpVPNCLI struct{}
+
+func (alwaysUpVPNCLI) CheckVPN(_ []string) (string, bool, error) {
+	return "tun0", true, nil
+}

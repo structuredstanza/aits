@@ -30,6 +30,7 @@ function applyOracleStatus(state, st) {
   state.runtimeContainers = typeof st.runtime_containers === 'number' ? st.runtime_containers : 0;
   state.runtimeNoiseScore = typeof st.runtime_noise_score === 'number' ? st.runtime_noise_score : 0;
   state.runtimeAlerts = Array.isArray(st.runtime_alerts) ? st.runtime_alerts : [];
+  state.pendingApprovals = typeof st.pending_approvals === 'number' ? st.pending_approvals : 0;
 }
 
 /**
@@ -72,11 +73,12 @@ async function handleOracleSlashCommand(input, opsecClient, sessionState = {}) {
       const rtSuffix = (state.runtimeContainers > 0 || state.runtimeNoiseScore > 0 || state.runtimeAlerts.length > 0)
         ? ` | RT: ${state.runtimeContainers}ctr noise=${state.runtimeNoiseScore}${rtAlerts}`
         : '';
+      const askSuffix = state.pendingApprovals > 0 ? ` | ASK: ${state.pendingApprovals}` : '';
       return {
         handled: true,
         status: st,
         state,
-        text: `ORACLE: ${state.oracleEnabled ? 'ON' : 'OFF'} | POSTURE: ${state.posture} | VPN: ${vpnLabel} | KB RULES: ${state.kbRuleCount} | TIER2: ${state.judgeEnabled ? 'ON' : 'OFF'} | SOCKET: ${opsecClient.socketPath}${rtSuffix}`
+        text: `ORACLE: ${state.oracleEnabled ? 'ON' : 'OFF'} | POSTURE: ${state.posture} | VPN: ${vpnLabel} | KB RULES: ${state.kbRuleCount} | TIER2: ${state.judgeEnabled ? 'ON' : 'OFF'} | SOCKET: ${opsecClient.socketPath}${rtSuffix}${askSuffix}`
       };
     } catch (err) {
       const msg = err && err.message ? err.message : String(err);
@@ -228,7 +230,8 @@ class BenchCore {
       vpnOk: false,
       runtimeContainers: 0,
       runtimeNoiseScore: 0,
-      runtimeAlerts: []
+      runtimeAlerts: [],
+      pendingApprovals: 0
     };
 
     this.llmRouter = opts.llmRouter || new LLMRouter({
@@ -260,6 +263,10 @@ class BenchCore {
     this.targetMap = { subnets: [], hosts: [], edges: [], creds: [], stats: {} };
     /** @type {Map<string, any>} */
     this.pendingApprovals = new Map();
+    /** @type {any[]} */
+    this.oracleApprovals = [];
+    /** @type {Map<string, Set<string>>} */
+    this.sessionTaints = new Map();
     /** @type {string | null} */
     this.activeProjectId = null;
     /** @type {string | null} */
@@ -394,6 +401,14 @@ class BenchCore {
         applyOracleStatus(this.oracleState, st);
         this.oracleState.noiseScore = Math.max(this.oracleState.noiseScore || 0, this.oracleState.runtimeNoiseScore);
       }
+      if (typeof this.opsecClient.listApprovals === 'function') {
+        try {
+          const list = await this.opsecClient.listApprovals('pending');
+          this.oracleApprovals = Array.isArray(list) ? list : [];
+        } catch (_) {
+          // Keep existing approvals list on transient error
+        }
+      }
     } catch (_) {
       this.oracleState.coverageStatus = 'OFFLINE';
     }
@@ -483,6 +498,7 @@ class BenchCore {
       killChain: this.getActiveKillChain(),
       targetMap: this.targetMap,
       pendingApprovals: pendingBySession,
+      oracleApprovals: Array.isArray(this.oracleApprovals) ? this.oracleApprovals : [],
       customizations: {
         rules: Array.isArray(cust.rules) ? cust.rules.length : 0,
         skills: Array.isArray(cust.skills) ? cust.skills.length : 0,
@@ -501,6 +517,7 @@ class BenchCore {
         runtimeContainers: this.oracleState.runtimeContainers,
         runtimeNoiseScore: this.oracleState.runtimeNoiseScore,
         runtimeAlerts: this.oracleState.runtimeAlerts,
+        pendingApprovals: this.oracleState.pendingApprovals,
         socketPath: (this.opsecClient && this.opsecClient.socketPath) || ''
       },
       notice: this.notice
@@ -696,6 +713,7 @@ class BenchCore {
         for (const [id, appr] of this.pendingApprovals.entries()) {
           if (appr.sessionId === msg.sessionId) this.pendingApprovals.delete(id);
         }
+        this.sessionTaints.delete(msg.sessionId);
         this.notice = 'SESSION CLOSED';
         this._notifyTreeChange();
         this.postState(sink);
@@ -802,6 +820,26 @@ class BenchCore {
 
       case 'denyCommand': {
         this._handleDenyCommand(msg.approvalId, sink);
+        return;
+      }
+
+      case 'decideOracleApproval': {
+        const decisionId = String(msg.decisionId || '').trim();
+        const decision = String(msg.decision || '').trim().toLowerCase();
+        const reason = typeof msg.reason === 'string' && msg.reason.trim()
+          ? msg.reason.trim()
+          : 'decided in AITS Bench';
+        if (!decisionId || !decision) return;
+        if (this.opsecClient && typeof this.opsecClient.decideApproval === 'function') {
+          try {
+            await this.opsecClient.decideApproval(decisionId, decision, reason);
+            this.notice = `ORACLE APPROVAL (${decision.toUpperCase()}): ${decisionId}`;
+          } catch (err) {
+            this.notice = `ORACLE APPROVAL ERROR: ${err && err.message ? err.message : String(err)}`;
+          }
+        }
+        await this.syncOracleStatus();
+        this.postState(sink);
         return;
       }
 
@@ -912,6 +950,8 @@ class BenchCore {
         mode,
         scope,
         container,
+        agentId: sessionId,
+        taintIds: Array.from(this.sessionTaints.get(sessionId) || []),
         opsecClient: this.opsecClient,
         oracleEnabled: this.oracleState.oracleEnabled
       });
@@ -972,11 +1012,30 @@ class BenchCore {
     if (!pending) return;
     this.pendingApprovals.delete(approvalId);
 
+    const oracleDecisionId = pending.evaluation && pending.evaluation.oracleDecisionId
+      ? String(pending.evaluation.oracleDecisionId)
+      : '';
+    if (
+      oracleDecisionId &&
+      this.opsecClient &&
+      (typeof this.opsecClient.isConfigured !== 'function' || this.opsecClient.isConfigured()) &&
+      typeof this.opsecClient.decideApproval === 'function'
+    ) {
+      try {
+        await this.opsecClient.decideApproval(oracleDecisionId, 'approve', 'approved in AITS Bench');
+      } catch (_) {
+        // Recheck below enforces fail-closed if decision could not be recorded
+      }
+    }
+
     const recheck = await evaluateCommandWithOracle({
       command: pending.command,
       mode: 'bypass',
       scope: { inScope: [], outOfScope: [] },
       container: pending.container,
+      agentId: pending.sessionId,
+      taintIds: Array.from(this.sessionTaints.get(pending.sessionId) || []),
+      approvalId: oracleDecisionId || undefined,
       opsecClient: this.opsecClient,
       oracleEnabled: this.oracleState.oracleEnabled
     });
@@ -1022,6 +1081,18 @@ class BenchCore {
       const output = typeof result === 'string'
         ? result
         : (result && (result.stdout || result.output || JSON.stringify(result, null, 2))) || '(no output)';
+
+      const taintId = (result && typeof result === 'object' && typeof result.taint_id === 'string' && result.taint_id.trim())
+        ? result.taint_id.trim()
+        : `tnt-${crypto.createHash('sha256').update(`${container || ''}|${command || ''}|${output}`).digest('hex').slice(0, 12)}`;
+      if (sessionId) {
+        let taints = this.sessionTaints.get(sessionId);
+        if (!taints) {
+          taints = new Set();
+          this.sessionTaints.set(sessionId, taints);
+        }
+        taints.add(taintId);
+      }
 
       if (this.opsecClient && typeof this.opsecClient.isConfigured === 'function' && this.opsecClient.isConfigured() && this.oracleState.oracleEnabled) {
         const screenRes = await this.opsecClient.screen('indirect_prompt_injection', output);

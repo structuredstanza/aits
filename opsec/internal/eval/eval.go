@@ -37,11 +37,14 @@ const (
 // Request is the pre-flight evaluation payload sent by AITS products or CLI.
 type Request struct {
 	Caller      string   `json:"caller"`
+	AgentID     string   `json:"agent_id,omitempty"`
 	Container   string   `json:"container,omitempty"`
 	Command     string   `json:"command"`
 	Tool        string   `json:"tool,omitempty"`
 	TargetHosts []string `json:"target_hosts,omitempty"`
 	Mode        string   `json:"mode,omitempty"`
+	TaintIDs    []string `json:"taint_ids,omitempty"`
+	ApprovalID  string   `json:"approval_id,omitempty"`
 }
 
 // DecisionReceipt is a signed SHA-256 audit receipt consumable by AITS Trace/MCP.
@@ -51,6 +54,7 @@ type DecisionReceipt struct {
 	RoEHash     string   `json:"roe_hash"`
 	ContextHash string   `json:"context_hash"`
 	Caller      string   `json:"caller"`
+	AgentID     string   `json:"agent_id,omitempty"`
 	Verdict     Verdict  `json:"verdict"`
 	NoiseScore  int      `json:"noise_score"`
 	MitreIDs    []string `json:"mitre_ids,omitempty"`
@@ -63,6 +67,10 @@ type Response struct {
 	DecisionID        string          `json:"decision_id"`
 	RoEHash           string          `json:"roe_hash"`
 	ContextHash       string          `json:"context_hash"`
+	AgentID           string          `json:"agent_id,omitempty"`
+	Tainted           bool            `json:"tainted,omitempty"`
+	TaintIDs          []string        `json:"taint_ids,omitempty"`
+	ApprovalConsumed  string          `json:"approval_consumed,omitempty"`
 	NoiseScore        int             `json:"noise_score"`
 	BurstRate1m       int             `json:"burst_rate_1m,omitempty"`
 	CoverageStatus    string          `json:"coverage_status,omitempty"`
@@ -140,6 +148,7 @@ type Evaluator struct {
 	VPN           VPNChecker
 	Judge         *judge.Client
 	Telemetry     TelemetryProvider
+	Approvals     *ApprovalQueue
 	OracleEnabled *atomic.Bool
 	AuditLogPath  string
 	Now           func() time.Time
@@ -160,7 +169,7 @@ func NewEvaluator(r *roe.RoE, roeErr error, idx *kb.Index) *Evaluator {
 	}
 	oracleEnabled := &atomic.Bool{}
 	oracleEnabled.Store(true)
-	return &Evaluator{
+	ev := &Evaluator{
 		RoE:           r,
 		RoEError:      roeErr,
 		KB:            idx,
@@ -170,6 +179,13 @@ func NewEvaluator(r *roe.RoE, roeErr error, idx *kb.Index) *Evaluator {
 		BurstWindow:   DefaultBurstWindow,
 		BurstLimit:    DefaultBurstLimit,
 	}
+	ev.Approvals = NewApprovalQueue(func() time.Time {
+		if ev.Now != nil {
+			return ev.Now()
+		}
+		return time.Now()
+	})
+	return ev
 }
 
 // IsOracleEnabled reports whether the OPSEC oracle is currently enabled for the session.
@@ -209,14 +225,35 @@ func (e *Evaluator) Evaluate(req Request) Response {
 
 	activeIface := ""
 	judgeEnabled := e.Judge != nil && e.Judge.Enabled()
+	tainted := len(req.TaintIDs) > 0
+	bindingHash := ComputeApprovalBindingHash(req.Command, req.Container, roeHash)
 	finalize := func(resp Response) Response {
 		resp.DecisionID = newDecisionID()
 		resp.RoEHash = roeHash
 		resp.JudgeEnabled = judgeEnabled
+		resp.AgentID = req.AgentID
+		resp.Tainted = tainted
+		if tainted {
+			resp.TaintIDs = append([]string(nil), req.TaintIDs...)
+		}
 		resp.ContextHash = ComputeContextHash(req.Command, req.Container, activeIface, roeHash, now)
 		if e.RoE != nil {
 			resp.Posture = string(e.RoE.Posture)
 			resp.Threshold = e.RoE.Posture.MaxNoiseScore()
+		}
+		if resp.Verdict == VerdictAsk && e.Approvals != nil {
+			e.Approvals.Enqueue(ApprovalRecord{
+				DecisionID:  resp.DecisionID,
+				Caller:      caller,
+				AgentID:     req.AgentID,
+				Container:   req.Container,
+				Command:     req.Command,
+				Tool:        req.Tool,
+				BindingHash: bindingHash,
+				TaintIDs:    req.TaintIDs,
+				Reason:      resp.Reason,
+				Status:      ApprovalPending,
+			})
 		}
 		resp.Receipt = e.recordReceipt(resp.DecisionID, now, roeHash, resp.ContextHash, caller, resp.Verdict, resp.NoiseScore, resp.MitreIDs, req)
 		return resp
@@ -362,13 +399,12 @@ func (e *Evaluator) Evaluate(req Request) Response {
 		}
 	}
 
+	const taintReason = "CaMeL taint policy: state-changing/elevated action after untrusted output requires human decision_id approval"
+	elevated := IsStateChangingOrElevated(cmdToAnalyze, req.Tool, maxNoise)
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+
 	threshold := e.RoE.Posture.MaxNoiseScore()
 	if maxNoise > threshold {
-		verdict := VerdictAsk
-		mode := strings.ToLower(strings.TrimSpace(req.Mode))
-		if mode == "strict" || mode == "autonomous" || (e.RoE.Posture == roe.PostureStealth && maxNoise >= 95) {
-			verdict = VerdictDeny
-		}
 		reason := fmt.Sprintf("noise score %d exceeds %s posture threshold %d (%s)",
 			maxNoise, e.RoE.Posture, threshold, summarizeMatches(matches))
 		if burstTriggered {
@@ -380,8 +416,31 @@ func (e *Evaluator) Evaluate(req Request) Response {
 		if len(matches) == 0 && e.RoE.Posture == roe.PostureStealth {
 			reason += "; no KB match ≠ stealthy"
 		}
-		return finalize(Response{
-			Verdict:           verdict,
+
+		hardNoiseDeny := e.RoE.Posture == roe.PostureStealth && maxNoise >= 95
+		strictModeDeny := (mode == "strict" || mode == "autonomous") && !(tainted && elevated)
+		if hardNoiseDeny || strictModeDeny {
+			return finalize(Response{
+				Verdict:           VerdictDeny,
+				NoiseScore:        maxNoise,
+				BurstRate1m:       burstRate,
+				CoverageStatus:    coverageStatus,
+				NeedsTier2:        needsTier2,
+				MitreIDs:          mitreIDs,
+				Telemetry:         telemetry,
+				MatchedDetections: detections,
+				SaferAlternatives: alternatives,
+				Reason:            reason,
+			})
+		}
+
+		if tainted && elevated {
+			detections = appendUniqueSlice(detections, []string{taintReason})
+			reason += "; " + taintReason
+		}
+
+		resp := Response{
+			Verdict:           VerdictAsk,
 			NoiseScore:        maxNoise,
 			BurstRate1m:       burstRate,
 			CoverageStatus:    coverageStatus,
@@ -391,7 +450,15 @@ func (e *Evaluator) Evaluate(req Request) Response {
 			MatchedDetections: detections,
 			SaferAlternatives: alternatives,
 			Reason:            reason,
-		})
+		}
+		if req.ApprovalID != "" && e.Approvals != nil {
+			if _, ok := e.Approvals.ConsumeApproved(req.ApprovalID, bindingHash); ok {
+				resp.Verdict = VerdictAllow
+				resp.ApprovalConsumed = req.ApprovalID
+				resp.Reason = fmt.Sprintf("%s; approved via signed human decision_id %s", reason, req.ApprovalID)
+			}
+		}
+		return finalize(resp)
 	}
 
 	allowReason := fmt.Sprintf("allowed under %s posture (noise %d <= %d)", e.RoE.Posture, maxNoise, threshold)
@@ -410,11 +477,15 @@ func (e *Evaluator) Evaluate(req Request) Response {
 		SaferAlternatives: alternatives,
 		Reason:            allowReason,
 	}
+	if tainted && elevated {
+		resp.Verdict = VerdictAsk
+		resp.MatchedDetections = appendUniqueSlice(resp.MatchedDetections, []string{taintReason})
+		resp.Reason = taintReason
+	}
 
-	// Tier-2 HALO Judge escalation (can ONLY escalate ALLOW -> ASK/DENY, NEVER downgrade a Tier-1 DENY).
+	// Tier-2 HALO Judge escalation (can ONLY escalate ALLOW -> ASK/DENY, NEVER downgrade a Tier-1 DENY or taint ASK).
 	// Skip Head 1 escalation for ubiquitous benign OS/DevOps commands without inline interpreter exec flags
 	// so routine operator commands (psql, jq, zstd, curl, dig) aren't over-escalated under stealth.
-	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 	shouldCallTier2 := mode == "strict" || (needsTier2 && !kb.IsUbiquitousBenignCommand(cmdToAnalyze))
 	if judgeEnabled && shouldCallTier2 {
 		jRes, _ := e.Judge.Classify(context.Background(), judge.HeadCommandNoise, cmdToAnalyze)
@@ -424,18 +495,26 @@ func (e *Evaluator) Evaluate(req Request) Response {
 		switch jRes.Verdict {
 		case judge.VerdictDeny:
 			resp.Verdict = VerdictDeny
-			resp.Reason = fmt.Sprintf("%s; escalated by tier-2 judge: %s", allowReason, jRes.Reason)
+			resp.Reason = fmt.Sprintf("%s; escalated by tier-2 judge: %s", resp.Reason, jRes.Reason)
 		case judge.VerdictAsk:
 			resp.Verdict = VerdictAsk
-			resp.Reason = fmt.Sprintf("%s; escalated by tier-2 judge: %s", allowReason, jRes.Reason)
+			resp.Reason = fmt.Sprintf("%s; escalated by tier-2 judge: %s", resp.Reason, jRes.Reason)
 		case judge.VerdictAllow:
 			if jRes.Reason != "" {
-				resp.Reason = fmt.Sprintf("%s; tier-2 judge: %s", allowReason, jRes.Reason)
+				resp.Reason = fmt.Sprintf("%s; tier-2 judge: %s", resp.Reason, jRes.Reason)
 			}
 		default:
 			// Fail-closed on unexpected verdict
 			resp.Verdict = VerdictAsk
-			resp.Reason = fmt.Sprintf("%s; tier-2 judge unexpected verdict %q", allowReason, jRes.Verdict)
+			resp.Reason = fmt.Sprintf("%s; tier-2 judge unexpected verdict %q", resp.Reason, jRes.Verdict)
+		}
+	}
+
+	if resp.Verdict == VerdictAsk && req.ApprovalID != "" && e.Approvals != nil {
+		if _, ok := e.Approvals.ConsumeApproved(req.ApprovalID, bindingHash); ok {
+			resp.Verdict = VerdictAllow
+			resp.ApprovalConsumed = req.ApprovalID
+			resp.Reason = fmt.Sprintf("%s; approved via signed human decision_id %s", resp.Reason, req.ApprovalID)
 		}
 	}
 
@@ -508,8 +587,42 @@ func ComputeReceiptHash(r DecisionReceipt, prevHash string) string {
 		strings.Join(r.MitreIDs, ","),
 		prevHash,
 	)
+	if r.AgentID != "" {
+		canonical += "|" + r.AgentID
+	}
 	sum := sha256.Sum256([]byte(canonical))
 	return hex.EncodeToString(sum[:])
+}
+
+// DecideApproval records an operator approve/deny decision and appends a signed receipt.
+func (e *Evaluator) DecideApproval(decisionID, decision, operatorReason string) (ApprovalRecord, DecisionReceipt, error) {
+	if e == nil || e.Approvals == nil {
+		return ApprovalRecord{}, DecisionReceipt{}, fmt.Errorf("approval queue unavailable")
+	}
+	rec, err := e.Approvals.Decide(decisionID, decision, operatorReason)
+	if err != nil {
+		return ApprovalRecord{}, DecisionReceipt{}, err
+	}
+	now := time.Now().UTC()
+	if e.Now != nil {
+		now = e.Now().UTC()
+	}
+	roeHash := ""
+	if e.RoE != nil {
+		roeHash = e.RoE.RoEHash
+	}
+	verdict := VerdictDeny
+	if rec.Status == ApprovalApproved {
+		verdict = VerdictAllow
+	}
+	ctxHash := ComputeContextHash(rec.Command, rec.Container, "", roeHash, now)
+	receipt := e.recordReceipt(rec.DecisionID, now, roeHash, ctxHash, "operator-approval", verdict, 0, nil, Request{
+		Caller:    "operator-approval",
+		AgentID:   rec.AgentID,
+		Container: rec.Container,
+		Tool:      rec.Tool,
+	})
+	return rec, receipt, nil
 }
 
 // RecordRuntimeAlert appends a signed, hash-chained audit receipt for an asynchronous
@@ -546,6 +659,7 @@ func (e *Evaluator) recordReceipt(id string, now time.Time, roeHash, contextHash
 		RoEHash:     roeHash,
 		ContextHash: contextHash,
 		Caller:      caller,
+		AgentID:     req.AgentID,
 		Verdict:     verdict,
 		NoiseScore:  noise,
 		MitreIDs:    mitre,

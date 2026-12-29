@@ -116,8 +116,8 @@ AITS Bench sends **zero telemetry** by default.
 Before any command reaches `aits-mcp`, AITS Bench evaluates it through `guardrails.evaluateCommandWithOracle`:
 
 1. **Non-Bypassable Hard Safety Floor:** Commands matching host-escape or catastrophic destruction patterns (`nsenter`, `docker.sock`, `--privileged`, `rm -rf /`, fork bombs, raw disk `mkfs`/`dd`) are **unconditionally blocked** even in `BYPASS` mode and cannot be approved.
-2. **Scope & AITS Oracle Enforcement:** IPs, CIDRs, and domains extracted from commands are checked against active scope rules and, when `~/.aits/opsec.sock` is configured, fail-closed `POST /v1/evaluate` and `POST /v1/screen` (indirect prompt-injection quarantine).
-3. **`/oracle` Slash Commands & Live Runtime Alerts:** Run `/oracle status`, `/oracle on`, `/oracle off`, or `/oracle tier2 on|off` directly inside any Room chat. The cockpit header and `/oracle status` sync `oracle_enabled`, posture, KB count, and Haul 2 container runtime telemetry alerts (`RT:<n>!`).
+2. **Scope, AITS Oracle & CaMeL Taint Enforcement:** IPs, CIDRs, and domains extracted from commands are checked against active scope rules and, when `~/.aits/opsec.sock` is configured, fail-closed `POST /v1/evaluate` (with per-session `agent_id`, tracked `taint_ids`, and single-use `approval_id`) and `POST /v1/screen` (indirect prompt-injection quarantine).
+3. **`/oracle` Slash Commands, Runtime Telemetry & Multi-Agent Approval Queue:** Run `/oracle status`, `/oracle on`, `/oracle off`, or `/oracle tier2 on|off` directly inside any Room chat. The cockpit header syncs `oracle_enabled`, posture, KB count, Haul 2 runtime telemetry alerts (`RT:<n>!`), and Haul 3 pending approvals (`ASK:<n>`), with an inline multi-agent approval banner to approve or deny queued `decision_id` requests.
 
 ---
 

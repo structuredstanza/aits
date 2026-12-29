@@ -42,6 +42,7 @@ type Server struct {
 	redactor       *guard.Redactor
 	audit          *guard.AuditLogger
 	opsec          *guard.OpsecClient
+	taint          *guard.TaintTracker
 	workflows      map[string]workflow.Workflow
 	workflowList   []workflow.Workflow
 	maxOutputBytes int
@@ -87,6 +88,7 @@ func New(opts Options) *Server {
 		redactor:       opts.Redactor,
 		audit:          opts.Audit,
 		opsec:          opts.Opsec,
+		taint:          guard.NewTaintTracker(),
 		workflows:      wfMap,
 		workflowList:   opts.Workflows,
 		maxOutputBytes: maxOut,
@@ -138,16 +140,31 @@ func (s *Server) jsonResult(v any) (protocol.ToolCallResult, error) {
 	return protocol.TextResult(s.redactor.Redact(string(b))), nil
 }
 
-func (s *Server) preFlightOpsec(ctx context.Context, tool, container, command string) error {
-	if s.opsec == nil {
-		return nil
+func traceEnv(agentID, decisionID string) []string {
+	var env []string
+	if id := strings.TrimSpace(agentID); id != "" {
+		env = append(env, "AITS_AGENT_ID="+id)
 	}
+	if decisionID != "" {
+		env = append(env, "AITS_OPSEC_DECISION_ID="+decisionID)
+	}
+	return env
+}
+
+func (s *Server) preFlightOpsec(ctx context.Context, tool, container, command, agentID, approvalID string) (string, error) {
+	if s.opsec == nil {
+		return "", nil
+	}
+	taintIDs := s.taint.TaintIDs(agentID)
 	resp, err := s.opsec.Evaluate(ctx, guard.EvalRequest{
-		Caller:    "aits-mcp",
-		Container: container,
-		Command:   command,
-		Tool:      tool,
-		Mode:      "strict",
+		Caller:     "aits-mcp",
+		Container:  container,
+		Command:    command,
+		Tool:       tool,
+		Mode:       "strict",
+		AgentID:    agentID,
+		TaintIDs:   taintIDs,
+		ApprovalID: approvalID,
 	})
 	if err != nil {
 		msg := fmt.Sprintf("OPSEC DENY (fail-closed): oracle unreachable: %v", err)
@@ -158,11 +175,11 @@ func (s *Server) preFlightOpsec(ctx context.Context, tool, container, command st
 			Blocked:       true,
 			BlockedReason: msg,
 		})
-		return fmt.Errorf("%s", msg)
+		return "", fmt.Errorf("%s", msg)
 	}
 	switch resp.Verdict {
 	case guard.VerdictAllow:
-		return nil
+		return resp.DecisionID, nil
 	case guard.VerdictAsk:
 		msg := fmt.Sprintf("OPSEC ASK BLOCKED (AI/MCP): operator approval required [decision_id=%s] reason=%s", resp.DecisionID, resp.Reason)
 		s.audit.Log(guard.AuditEvent{
@@ -172,7 +189,7 @@ func (s *Server) preFlightOpsec(ctx context.Context, tool, container, command st
 			Blocked:       true,
 			BlockedReason: msg,
 		})
-		return fmt.Errorf("%s", msg)
+		return "", fmt.Errorf("%s", msg)
 	default:
 		msg := fmt.Sprintf(
 			"OPSEC DENY: %s [decision_id=%s noise_score=%d mitre_ids=%s safer_alternatives=%s]",
@@ -189,36 +206,46 @@ func (s *Server) preFlightOpsec(ctx context.Context, tool, container, command st
 			Blocked:       true,
 			BlockedReason: msg,
 		})
-		return fmt.Errorf("%s", msg)
+		return "", fmt.Errorf("%s", msg)
 	}
 }
 
-func (s *Server) postExecJSONResult(ctx context.Context, v any) (protocol.ToolCallResult, error) {
+func (s *Server) postUntrustedJSONResult(ctx context.Context, agentID, container, tool string, v any) (protocol.ToolCallResult, error) {
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return protocol.ToolCallResult{}, err
 	}
 	text := s.redactor.Redact(string(b))
-	if s.opsec == nil {
-		return protocol.TextResult(text), nil
-	}
-
-	scrubResp, err := s.opsec.Scrub(ctx, text)
-	if err != nil || scrubResp.Blocked {
-		reason := scrubResp.Reason
-		if err != nil {
-			reason = err.Error()
+	if s.opsec != nil {
+		scrubResp, err := s.opsec.Scrub(ctx, text)
+		if err != nil || scrubResp.Blocked {
+			reason := scrubResp.Reason
+			if err != nil {
+				reason = err.Error()
+			}
+			return protocol.ErrorResult(fmt.Sprintf("[AITS ORACLE BLOCKED] Output blocked by OPSEC scrubber (fail-closed): %s", reason)), nil
 		}
-		return protocol.ErrorResult(fmt.Sprintf("[AITS ORACLE BLOCKED] Output blocked by OPSEC scrubber (fail-closed): %s", reason)), nil
-	}
-	text = scrubResp.Scrubbed
+		text = scrubResp.Scrubbed
 
-	screenResp, err := s.opsec.Screen(ctx, "indirect_prompt_injection", text)
-	if err != nil {
-		return protocol.ErrorResult(fmt.Sprintf("[AITS ORACLE QUARANTINE] Indirect prompt injection screening failed (fail-closed): %v", err)), nil
+		screenResp, err := s.opsec.Screen(ctx, "indirect_prompt_injection", text)
+		if err != nil {
+			rec := s.taint.Record(agentID, container, tool, text, "quarantined")
+			return protocol.ErrorResult(fmt.Sprintf("[AITS ORACLE QUARANTINE] Indirect prompt injection screening failed (fail-closed) [taint_id=%s screen_status=quarantined]: %v", rec.TaintID, err)), nil
+		}
+		if screenResp.Blocked || screenResp.Verdict != guard.VerdictAllow {
+			rec := s.taint.Record(agentID, container, tool, text, "quarantined")
+			return protocol.ErrorResult(fmt.Sprintf("[AITS ORACLE QUARANTINE] Indirect prompt injection detected in target output [decision_id=%s] reason=%s [taint_id=%s screen_status=quarantined]", screenResp.DecisionID, screenResp.Reason, rec.TaintID)), nil
+		}
 	}
-	if screenResp.Blocked || screenResp.Verdict != guard.VerdictAllow {
-		return protocol.ErrorResult(fmt.Sprintf("[AITS ORACLE QUARANTINE] Indirect prompt injection detected in target output [decision_id=%s] reason=%s", screenResp.DecisionID, screenResp.Reason)), nil
+
+	rec := s.taint.Record(agentID, container, tool, text, "clean")
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(text), &obj); err == nil && obj != nil {
+		obj["taint_id"] = rec.TaintID
+		obj["screen_status"] = rec.ScreenStatus
+		if tagged, err := json.MarshalIndent(obj, "", "  "); err == nil {
+			text = string(tagged)
+		}
 	}
 	return protocol.TextResult(text), nil
 }
@@ -255,6 +282,8 @@ func (s *Server) registerTools() {
 			"required": []string{"container_name"},
 			"properties": map[string]any{
 				"container_name": map[string]any{"type": "string"},
+				"agent_id":       map[string]any{"type": "string", "description": "Optional agent session identifier for taint tracking."},
+				"approval_id":    map[string]any{"type": "string", "description": "Optional operator approval ID for gated actions."},
 			},
 		},
 	}, s.toolStartContainer)
@@ -267,6 +296,8 @@ func (s *Server) registerTools() {
 			"required": []string{"container_name"},
 			"properties": map[string]any{
 				"container_name": map[string]any{"type": "string"},
+				"agent_id":       map[string]any{"type": "string", "description": "Optional agent session identifier for taint tracking."},
+				"approval_id":    map[string]any{"type": "string", "description": "Optional operator approval ID for gated actions."},
 			},
 		},
 	}, s.toolStopContainer)
@@ -290,6 +321,8 @@ func (s *Server) registerTools() {
 				"timeout_sec":      map[string]any{"type": "integer", "description": "Optional timeout in seconds."},
 				"parser":           map[string]any{"type": "string", "enum": []string{"auto", "nmap", "ffuf", "nuclei", "netexec", "raw"}, "description": "Output parser format (default auto)."},
 				"max_output_bytes": map[string]any{"type": "integer", "description": "Max output bytes returned before smart truncation."},
+				"agent_id":         map[string]any{"type": "string", "description": "Optional agent session identifier for taint tracking."},
+				"approval_id":      map[string]any{"type": "string", "description": "Optional operator approval ID for gated actions."},
 			},
 		},
 	}, s.toolExecCommand)
@@ -305,6 +338,8 @@ func (s *Server) registerTools() {
 				"command":        map[string]any{"type": "string"},
 				"working_dir":    map[string]any{"type": "string"},
 				"timeout_sec":    map[string]any{"type": "integer"},
+				"agent_id":       map[string]any{"type": "string", "description": "Optional agent session identifier for taint tracking."},
+				"approval_id":    map[string]any{"type": "string", "description": "Optional operator approval ID for gated actions."},
 			},
 		},
 	}, s.toolStartJob)
@@ -319,6 +354,7 @@ func (s *Server) registerTools() {
 				"job_id":        map[string]any{"type": "string"},
 				"offset":        map[string]any{"type": "integer", "description": "Byte offset for stdout (default 0)."},
 				"stderr_offset": map[string]any{"type": "integer", "description": "Byte offset for stderr (default 0)."},
+				"agent_id":      map[string]any{"type": "string", "description": "Optional agent session identifier for taint tracking."},
 			},
 		},
 	}, s.toolPollJobOutput)
@@ -345,6 +381,7 @@ func (s *Server) registerTools() {
 				"container_name": map[string]any{"type": "string"},
 				"path":           map[string]any{"type": "string", "description": "Path inside /workspace (relative or /workspace/...)."},
 				"max_bytes":      map[string]any{"type": "integer"},
+				"agent_id":       map[string]any{"type": "string", "description": "Optional agent session identifier for taint tracking."},
 			},
 		},
 	}, s.toolWorkspaceRead)
@@ -359,6 +396,8 @@ func (s *Server) registerTools() {
 				"container_name": map[string]any{"type": "string"},
 				"path":           map[string]any{"type": "string"},
 				"content":        map[string]any{"type": "string"},
+				"agent_id":       map[string]any{"type": "string", "description": "Optional agent session identifier for taint tracking."},
+				"approval_id":    map[string]any{"type": "string", "description": "Optional operator approval ID for gated actions."},
 			},
 		},
 	}, s.toolWorkspaceWrite)
@@ -372,6 +411,7 @@ func (s *Server) registerTools() {
 			"properties": map[string]any{
 				"container_name": map[string]any{"type": "string"},
 				"path":           map[string]any{"type": "string", "description": "Subdirectory inside /workspace (default /workspace)."},
+				"agent_id":       map[string]any{"type": "string", "description": "Optional agent session identifier for taint tracking."},
 			},
 		},
 	}, s.toolWorkspaceList)
@@ -392,9 +432,22 @@ func (s *Server) registerTools() {
 				"container_name": map[string]any{"type": "string"},
 				"workflow_name":  map[string]any{"type": "string"},
 				"variables":      map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+				"agent_id":       map[string]any{"type": "string", "description": "Optional agent session identifier for taint tracking."},
+				"approval_id":    map[string]any{"type": "string", "description": "Optional operator approval ID for gated actions."},
 			},
 		},
 	}, s.toolRunWorkflow)
+
+	s.dispatcher.RegisterTool(protocol.Tool{
+		Name:        "get_taint_status",
+		Description: "Inspect CaMeL-style session taint status and active taint records for an agent session.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"agent_id": map[string]any{"type": "string", "description": "Optional agent session identifier (defaults to \"default\")."},
+			},
+		},
+	}, s.toolGetTaintStatus)
 }
 
 func (s *Server) toolListContainers(ctx context.Context, raw json.RawMessage) (protocol.ToolCallResult, error) {
@@ -442,12 +495,17 @@ func (s *Server) toolStartContainer(ctx context.Context, raw json.RawMessage) (p
 	start := time.Now()
 	var args struct {
 		ContainerName string `json:"container_name"`
+		AgentID       string `json:"agent_id"`
+		ApprovalID    string `json:"approval_id"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return protocol.ToolCallResult{}, err
 	}
 	detail, err := s.authorizeContainer(ctx, "start_container", args.ContainerName)
 	if err != nil {
+		return protocol.ToolCallResult{}, err
+	}
+	if _, err := s.preFlightOpsec(ctx, "start_container", detail.Name, "start "+detail.Name, args.AgentID, args.ApprovalID); err != nil {
 		return protocol.ToolCallResult{}, err
 	}
 	if err := s.rt.StartContainer(ctx, detail.Name); err != nil {
@@ -462,12 +520,17 @@ func (s *Server) toolStopContainer(ctx context.Context, raw json.RawMessage) (pr
 	start := time.Now()
 	var args struct {
 		ContainerName string `json:"container_name"`
+		AgentID       string `json:"agent_id"`
+		ApprovalID    string `json:"approval_id"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return protocol.ToolCallResult{}, err
 	}
 	detail, err := s.authorizeContainer(ctx, "stop_container", args.ContainerName)
 	if err != nil {
+		return protocol.ToolCallResult{}, err
+	}
+	if _, err := s.preFlightOpsec(ctx, "stop_container", detail.Name, "stop "+detail.Name, args.AgentID, args.ApprovalID); err != nil {
 		return protocol.ToolCallResult{}, err
 	}
 	if err := s.rt.StopContainer(ctx, detail.Name); err != nil {
@@ -497,6 +560,8 @@ func (s *Server) toolExecCommand(ctx context.Context, raw json.RawMessage) (prot
 		TimeoutSec     int    `json:"timeout_sec"`
 		Parser         string `json:"parser"`
 		MaxOutputBytes int    `json:"max_output_bytes"`
+		AgentID        string `json:"agent_id"`
+		ApprovalID     string `json:"approval_id"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return protocol.ToolCallResult{}, err
@@ -515,7 +580,8 @@ func (s *Server) toolExecCommand(ctx context.Context, raw json.RawMessage) (prot
 	if err != nil {
 		return protocol.ToolCallResult{}, err
 	}
-	if err := s.preFlightOpsec(ctx, "exec_command", detail.Name, args.Command); err != nil {
+	decisionID, err := s.preFlightOpsec(ctx, "exec_command", detail.Name, args.Command, args.AgentID, args.ApprovalID)
+	if err != nil {
 		return protocol.ToolCallResult{}, err
 	}
 
@@ -536,6 +602,7 @@ func (s *Server) toolExecCommand(ctx context.Context, raw json.RawMessage) (prot
 		Command:    args.Command,
 		WorkingDir: workDir,
 		Timeout:    timeout,
+		Env:        traceEnv(args.AgentID, decisionID),
 	})
 	if err != nil {
 		ev := guard.AuditEvent{
@@ -595,7 +662,7 @@ func (s *Server) toolExecCommand(ctx context.Context, raw json.RawMessage) (prot
 	if logPath != "" {
 		payload["raw_log_path"] = logPath
 	}
-	return s.postExecJSONResult(ctx, payload)
+	return s.postUntrustedJSONResult(ctx, args.AgentID, detail.Name, "exec_command", payload)
 }
 
 func (s *Server) toolStartJob(ctx context.Context, raw json.RawMessage) (protocol.ToolCallResult, error) {
@@ -604,6 +671,8 @@ func (s *Server) toolStartJob(ctx context.Context, raw json.RawMessage) (protoco
 		Command       string `json:"command"`
 		WorkingDir    string `json:"working_dir"`
 		TimeoutSec    int    `json:"timeout_sec"`
+		AgentID       string `json:"agent_id"`
+		ApprovalID    string `json:"approval_id"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return protocol.ToolCallResult{}, err
@@ -622,7 +691,8 @@ func (s *Server) toolStartJob(ctx context.Context, raw json.RawMessage) (protoco
 	if err != nil {
 		return protocol.ToolCallResult{}, err
 	}
-	if err := s.preFlightOpsec(ctx, "start_job", detail.Name, args.Command); err != nil {
+	decisionID, err := s.preFlightOpsec(ctx, "start_job", detail.Name, args.Command, args.AgentID, args.ApprovalID)
+	if err != nil {
 		return protocol.ToolCallResult{}, err
 	}
 
@@ -635,6 +705,7 @@ func (s *Server) toolStartJob(ctx context.Context, raw json.RawMessage) (protoco
 		Command:    args.Command,
 		WorkingDir: workDir,
 		Timeout:    time.Duration(args.TimeoutSec) * time.Second,
+		Env:        traceEnv(args.AgentID, decisionID),
 	})
 	if err != nil {
 		s.audit.Log(guard.AuditEvent{Tool: "start_job", Container: detail.Name, Command: args.Command, Error: err.Error()})
@@ -649,6 +720,7 @@ func (s *Server) toolPollJobOutput(ctx context.Context, raw json.RawMessage) (pr
 		JobID        string `json:"job_id"`
 		Offset       int64  `json:"offset"`
 		StderrOffset int64  `json:"stderr_offset"`
+		AgentID      string `json:"agent_id"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return protocol.ToolCallResult{}, err
@@ -659,7 +731,7 @@ func (s *Server) toolPollJobOutput(ctx context.Context, raw json.RawMessage) (pr
 	}
 	res.Stdout = s.redactor.Redact(res.Stdout)
 	res.Stderr = s.redactor.Redact(res.Stderr)
-	return s.postExecJSONResult(ctx, res)
+	return s.postUntrustedJSONResult(ctx, args.AgentID, res.Container, "poll_job_output", res)
 }
 
 func (s *Server) toolKillJob(_ context.Context, raw json.RawMessage) (protocol.ToolCallResult, error) {
@@ -681,6 +753,7 @@ func (s *Server) toolWorkspaceRead(ctx context.Context, raw json.RawMessage) (pr
 		ContainerName string `json:"container_name"`
 		Path          string `json:"path"`
 		MaxBytes      int    `json:"max_bytes"`
+		AgentID       string `json:"agent_id"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return protocol.ToolCallResult{}, err
@@ -702,7 +775,7 @@ func (s *Server) toolWorkspaceRead(ctx context.Context, raw json.RawMessage) (pr
 		return protocol.ToolCallResult{}, err
 	}
 	s.audit.Log(guard.AuditEvent{Tool: "workspace_read", Container: detail.Name, Command: args.Path})
-	return s.postExecJSONResult(ctx, map[string]any{
+	return s.postUntrustedJSONResult(ctx, args.AgentID, detail.Name, "workspace_read", map[string]any{
 		"container": detail.Name,
 		"path":      args.Path,
 		"truncated": truncated,
@@ -715,6 +788,8 @@ func (s *Server) toolWorkspaceWrite(ctx context.Context, raw json.RawMessage) (p
 		ContainerName string `json:"container_name"`
 		Path          string `json:"path"`
 		Content       string `json:"content"`
+		AgentID       string `json:"agent_id"`
+		ApprovalID    string `json:"approval_id"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return protocol.ToolCallResult{}, err
@@ -725,6 +800,9 @@ func (s *Server) toolWorkspaceWrite(ctx context.Context, raw json.RawMessage) (p
 	}
 	detail, err := s.authorizeContainer(ctx, "workspace_write", args.ContainerName)
 	if err != nil {
+		return protocol.ToolCallResult{}, err
+	}
+	if _, err := s.preFlightOpsec(ctx, "workspace_write", detail.Name, "workspace_write "+args.Path, args.AgentID, args.ApprovalID); err != nil {
 		return protocol.ToolCallResult{}, err
 	}
 	writtenPath, err := s.rt.WorkspaceWrite(ctx, detail.Name, args.Path, args.Content)
@@ -743,6 +821,7 @@ func (s *Server) toolWorkspaceList(ctx context.Context, raw json.RawMessage) (pr
 	var args struct {
 		ContainerName string `json:"container_name"`
 		Path          string `json:"path"`
+		AgentID       string `json:"agent_id"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return protocol.ToolCallResult{}, err
@@ -760,7 +839,7 @@ func (s *Server) toolWorkspaceList(ctx context.Context, raw json.RawMessage) (pr
 		return protocol.ToolCallResult{}, err
 	}
 	s.audit.Log(guard.AuditEvent{Tool: "workspace_list", Container: detail.Name, Command: args.Path})
-	return s.postExecJSONResult(ctx, map[string]any{
+	return s.postUntrustedJSONResult(ctx, args.AgentID, detail.Name, "workspace_list", map[string]any{
 		"container": detail.Name,
 		"listing":   s.redactor.Redact(listing),
 	})
@@ -784,6 +863,8 @@ func (s *Server) toolRunWorkflow(ctx context.Context, raw json.RawMessage) (prot
 		ContainerName string            `json:"container_name"`
 		WorkflowName  string            `json:"workflow_name"`
 		Variables     map[string]string `json:"variables"`
+		AgentID       string            `json:"agent_id"`
+		ApprovalID    string            `json:"approval_id"`
 	}
 	if err := json.Unmarshal(raw, &args); err != nil {
 		return protocol.ToolCallResult{}, err
@@ -808,7 +889,8 @@ func (s *Server) toolRunWorkflow(ctx context.Context, raw json.RawMessage) (prot
 			})
 			return "", "", -1, err
 		}
-		if err := s.preFlightOpsec(stepCtx, "run_workflow:"+wf.Name, detail.Name, command); err != nil {
+		decisionID, err := s.preFlightOpsec(stepCtx, "run_workflow:"+wf.Name, detail.Name, command, args.AgentID, args.ApprovalID)
+		if err != nil {
 			return "", "", -1, err
 		}
 		release, err := s.pool.Acquire(stepCtx)
@@ -822,6 +904,7 @@ func (s *Server) toolRunWorkflow(ctx context.Context, raw json.RawMessage) (prot
 			Command:    command,
 			WorkingDir: guard.WorkspaceRoot,
 			Timeout:    s.pool.ClampTimeout(timeout),
+			Env:        traceEnv(args.AgentID, decisionID),
 		})
 		if err != nil {
 			s.audit.Log(guard.AuditEvent{
@@ -877,7 +960,7 @@ func (s *Server) toolRunWorkflow(ctx context.Context, raw json.RawMessage) (prot
 		st.Stderr = s.redactor.Redact(st.Stderr)
 	}
 
-	res, err := s.postExecJSONResult(ctx, runRes)
+	res, err := s.postUntrustedJSONResult(ctx, args.AgentID, detail.Name, "run_workflow:"+wf.Name, runRes)
 	if err != nil {
 		return protocol.ToolCallResult{}, err
 	}
@@ -885,6 +968,24 @@ func (s *Server) toolRunWorkflow(ctx context.Context, raw json.RawMessage) (prot
 		res.IsError = true
 	}
 	return res, nil
+}
+
+func (s *Server) toolGetTaintStatus(_ context.Context, raw json.RawMessage) (protocol.ToolCallResult, error) {
+	var args struct {
+		AgentID string `json:"agent_id"`
+	}
+	if len(raw) > 0 {
+		if err := json.Unmarshal(raw, &args); err != nil {
+			return protocol.ToolCallResult{}, err
+		}
+	}
+	agentID := guard.NormalizeAgentID(args.AgentID)
+	return s.jsonResult(map[string]any{
+		"agent_id":  agentID,
+		"tainted":   s.taint.IsTainted(agentID),
+		"taint_ids": s.taint.TaintIDs(agentID),
+		"records":   s.taint.Records(agentID),
+	})
 }
 
 func (s *Server) registerResources() {

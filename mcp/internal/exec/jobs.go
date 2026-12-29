@@ -151,7 +151,7 @@ func (jm *JobManager) StartJob(ctx context.Context, req ExecRequest) (string, er
 	timeout := jm.pool.ClampTimeout(req.Timeout)
 	jobCtx, cancel := context.WithTimeout(context.Background(), timeout)
 
-	args := buildExecArgs(req.Container, req.WorkingDir, req.Command, timeout)
+	args := buildExecArgs(req.Container, req.WorkingDir, req.Command, timeout, req.Env...)
 
 	stdoutBuf := NewRingBuffer(jm.bufferSize)
 	stderrBuf := NewRingBuffer(jm.bufferSize)

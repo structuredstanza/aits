@@ -338,3 +338,93 @@ func TestServer_TelemetryEndpointAndStatusSummary(t *testing.T) {
 		t.Fatalf("Serve: %v", err)
 	}
 }
+
+func TestServer_ApprovalsRoundTripAndStatusCount(t *testing.T) {
+	dir := t.TempDir()
+	loudYAML := strings.Replace(roe.Template("srv-approvals"), "posture: stealth", "posture: loud", 1)
+	r, err := roe.Parse([]byte(loudYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := eval.NewEvaluator(r, nil, nil)
+	ev.VPN = alwaysUpVPN{}
+	ev.Now = func() time.Time { return time.Date(2026, 12, 9, 11, 0, 0, 0, time.UTC) }
+	ev.AuditLogPath = filepath.Join(dir, "audit.ndjson")
+
+	sock := filepath.Join(dir, "opsec.sock")
+	srv := NewServer(sock, "0.1.0-test", ev, nil, nil)
+	if err := srv.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Serve(ctx) }()
+
+	client := NewClient(sock, 2*time.Second)
+
+	req := eval.Request{
+		Caller:    "mcp",
+		AgentID:   "agent-srv",
+		Container: "kali-srv",
+		Command:   "curl -X POST -d 'hello' http://10.10.20.14/api",
+		TaintIDs:  []string{"taint-srv-1"},
+	}
+	askResp := client.Evaluate(ctx, req)
+	if askResp.Verdict != eval.VerdictAsk {
+		t.Fatalf("expected ASK, got %+v", askResp)
+	}
+
+	st, err := client.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status: %v", err)
+	}
+	if st.PendingApprovals != 1 {
+		t.Fatalf("pending_approvals = %d, want 1", st.PendingApprovals)
+	}
+
+	pending, err := client.ListApprovals(ctx, "pending")
+	if err != nil {
+		t.Fatalf("ListApprovals: %v", err)
+	}
+	if len(pending) != 1 || pending[0].DecisionID != askResp.DecisionID || pending[0].AgentID != "agent-srv" {
+		t.Fatalf("unexpected pending approvals: %+v", pending)
+	}
+
+	decided, err := client.DecideApproval(ctx, askResp.DecisionID, "approve", "approved in test")
+	if err != nil {
+		t.Fatalf("DecideApproval: %v", err)
+	}
+	if decided.Status != eval.ApprovalApproved {
+		t.Fatalf("expected approved status, got %s", decided.Status)
+	}
+
+	stAfter, err := client.Status(ctx)
+	if err != nil {
+		t.Fatalf("Status after decide: %v", err)
+	}
+	if stAfter.PendingApprovals != 0 {
+		t.Fatalf("pending_approvals after decide = %d, want 0", stAfter.PendingApprovals)
+	}
+
+	req.ApprovalID = askResp.DecisionID
+	allowResp := client.Evaluate(ctx, req)
+	if allowResp.Verdict != eval.VerdictAllow || allowResp.ApprovalConsumed != askResp.DecisionID {
+		t.Fatalf("expected ALLOW consuming %s, got %+v", askResp.DecisionID, allowResp)
+	}
+
+	// Replay fails back to ASK and creates a new pending record; deny it.
+	replayAsk := client.Evaluate(ctx, req)
+	if replayAsk.Verdict != eval.VerdictAsk {
+		t.Fatalf("expected replay ASK, got %+v", replayAsk)
+	}
+	denied, err := client.DecideApproval(ctx, replayAsk.DecisionID, "deny", "no replay")
+	if err != nil || denied.Status != eval.ApprovalDenied {
+		t.Fatalf("DecideApproval deny failed: rec=%+v err=%v", denied, err)
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+}

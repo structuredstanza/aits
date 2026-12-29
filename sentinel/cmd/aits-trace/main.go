@@ -106,6 +106,7 @@ func runRecord(args []string, _ io.Writer) int {
 	opsecDecisionID := fs.String("opsec-decision-id", os.Getenv("AITS_OPSEC_DECISION_ID"), "OPSEC decision ID for audit correlation")
 	opsecNoiseScore := fs.Int("opsec-noise-score", defaultNoiseScore, "OPSEC noise score for audit correlation")
 	opsecContextHash := fs.String("opsec-context-hash", os.Getenv("AITS_OPSEC_CONTEXT_HASH"), "OPSEC context hash for audit correlation")
+	agentID := fs.String("agent-id", os.Getenv("AITS_AGENT_ID"), "agent identifier for per-agent attribution")
 
 	if err := fs.Parse(args); err != nil {
 		// Never disrupt operator shells on hook invocation errors.
@@ -212,6 +213,7 @@ func runRecord(args []string, _ io.Writer) int {
 		OpsecDecisionID:   *opsecDecisionID,
 		OpsecNoiseScore:   *opsecNoiseScore,
 		OpsecContextHash:  *opsecContextHash,
+		AgentID:           strings.TrimSpace(*agentID),
 	}
 
 	_ = event.Append(*logFile, ev, *hashChain, *groupGID)
@@ -290,6 +292,7 @@ func runQuery(args []string, stdout, stderr io.Writer) int {
 	var exitCodeFlag optionalInt
 	fs.Var(&exitCodeFlag, "exit-code", "filter by exact exit code")
 	container := fs.String("container", "", "filter by container name")
+	agentID := fs.String("agent-id", "", "filter by agent ID")
 	artifactsOnly := fs.Bool("artifacts-only", false, "only return events with an artifact_id")
 	limit := fs.Int("limit", 0, "maximum number of most recent events to return (0 = all)")
 	asJSON := fs.Bool("json", false, "output matching events as JSON")
@@ -301,6 +304,7 @@ func runQuery(args []string, stdout, stderr io.Writer) int {
 	f := event.Filter{
 		Query:         *filterStr,
 		Container:     *container,
+		AgentID:       *agentID,
 		ArtifactsOnly: *artifactsOnly,
 	}
 	if exitCodeFlag.set {

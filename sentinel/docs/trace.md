@@ -117,6 +117,7 @@ Every completed interactive command writes one atomic NDJSON line:
 | `artifact_id` | string (optional) | Join key linking to disk-backed evidence in `artifacts/{artifact_id}/manifest.json`. |
 | `prev_event_hash` / `event_hash` | string (hex SHA-256) | Cryptographic hash chain linking each event to the preceding record. |
 | `opsec_decision_id` / `opsec_noise_score` / `opsec_context_hash` | string / int (optional) | OPSEC Oracle correlation fields populated from `AITS_OPSEC_*` env vars or flags. |
+| `agent_id` | string (optional) | Calling AI agent identifier (`--agent-id` / `AITS_AGENT_ID`), filterable via `aits-trace query --agent-id` and displayed in `aits-trace tui`. |
 
 ---
 

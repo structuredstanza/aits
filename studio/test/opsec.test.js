@@ -489,3 +489,217 @@ test('oracle_enabled and runtime telemetry sync through /oracle status, syncOrac
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('OpsecClient.listApprovals and decideApproval communicate over UDS', async () => {
+  const seen = [];
+  const srv = await startMockUdsServer((req, body, res) => {
+    seen.push({ method: req.method, url: req.url, body });
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.url && req.url.startsWith('/v1/approvals?status=') && req.method === 'GET') {
+      res.end(JSON.stringify({
+        approvals: [
+          {
+            decision_id: 'dec-ext-1',
+            caller: 'aits-mcp',
+            agent_id: 'swarm-worker-2',
+            container: 'aits-kali',
+            command: 'impacket-secretsdump corp/user@10.10.10.5',
+            reason: 'Tier-2 ASK',
+            status: 'pending'
+          }
+        ]
+      }));
+      return;
+    }
+    if (req.url === '/v1/approvals/decide' && req.method === 'POST') {
+      res.end(JSON.stringify({
+        approval: { decision_id: body.decision_id, status: body.decision === 'approve' ? 'approved' : 'denied' }
+      }));
+      return;
+    }
+    res.end('{}');
+  });
+
+  try {
+    const client = new OpsecClient({ socketPath: srv.socketPath });
+    const pending = await client.listApprovals('pending');
+    assert.equal(pending.length, 1);
+    assert.equal(pending[0].decision_id, 'dec-ext-1');
+    assert.equal(seen[0].url, '/v1/approvals?status=pending');
+
+    const decided = await client.decideApproval('dec-ext-1', 'approve', 'operator verified');
+    assert.equal(decided.approval.status, 'approved');
+    assert.deepEqual(seen[1].body, {
+      decision_id: 'dec-ext-1',
+      decision: 'approve',
+      operator_reason: 'operator verified'
+    });
+  } finally {
+    await srv.close();
+  }
+});
+
+test('evaluateCommandWithOracle forwards agent_id, taint_ids, approval_id and returns oracleDecisionId and tainted', async () => {
+  let capturedBody = null;
+  const srv = await startMockUdsServer((_req, body, res) => {
+    capturedBody = body;
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      verdict: 'ALLOW',
+      decision_id: 'dec-taint-42',
+      tainted: true,
+      noise_score: 18,
+      posture: 'stealth'
+    }));
+  });
+
+  try {
+    const client = new OpsecClient({ socketPath: srv.socketPath });
+    const res = await evaluateCommandWithOracle({
+      command: 'curl -s http://10.10.10.5',
+      mode: MODES.AUTO,
+      container: 'aits-kali',
+      agentId: 'sess-alpha',
+      taintIds: ['tnt-abc123def456'],
+      approvalId: 'dec-prev-9',
+      opsecClient: client
+    });
+    assert.equal(res.allowed, true);
+    assert.equal(res.oracleDecisionId, 'dec-taint-42');
+    assert.equal(res.tainted, true);
+    assert.equal(capturedBody.agent_id, 'sess-alpha');
+    assert.deepEqual(capturedBody.taint_ids, ['tnt-abc123def456']);
+    assert.equal(capturedBody.approval_id, 'dec-prev-9');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('BenchCore syncs oracleApprovals/pendingApprovals, tracks session taints, and handles decideOracleApproval', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aits-bench-appr-'));
+  let pendingList = [
+    {
+      decision_id: 'dec-swarm-7',
+      caller: 'aits-mcp',
+      agent_id: 'worker-1',
+      container: 'aits-kali',
+      command: 'bloodhound-python -d corp.local',
+      reason: 'External agent requires approval',
+      status: 'pending'
+    }
+  ];
+  const decideCalls = [];
+  const evalCalls = [];
+
+  const srv = await startMockUdsServer((req, body, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.url === '/v1/status' && req.method === 'GET') {
+      res.end(JSON.stringify({
+        status: 'ok',
+        oracle_enabled: true,
+        posture: 'stealth',
+        vpn_ok: true,
+        kb_rule_count: 50,
+        judge_enabled: true,
+        roe_loaded: true,
+        pending_approvals: pendingList.length
+      }));
+      return;
+    }
+    if (req.url && req.url.startsWith('/v1/approvals?status=pending') && req.method === 'GET') {
+      res.end(JSON.stringify({ approvals: pendingList }));
+      return;
+    }
+    if (req.url === '/v1/approvals/decide' && req.method === 'POST') {
+      decideCalls.push(body);
+      pendingList = pendingList.filter((a) => a.decision_id !== body.decision_id);
+      res.end(JSON.stringify({ approval: { decision_id: body.decision_id, status: 'approved' } }));
+      return;
+    }
+    if (req.url === '/v1/evaluate' && req.method === 'POST') {
+      evalCalls.push(body);
+      res.end(JSON.stringify({
+        verdict: 'ALLOW',
+        decision_id: `dec-bench-${evalCalls.length}`,
+        tainted: Array.isArray(body.taint_ids) && body.taint_ids.length > 0
+      }));
+      return;
+    }
+    if (req.url === '/v1/screen' && req.method === 'POST') {
+      res.end(JSON.stringify({ blocked: false, verdict: 'ALLOW' }));
+      return;
+    }
+    res.end('{}');
+  });
+
+  try {
+    const client = new OpsecClient({ socketPath: srv.socketPath });
+    const slashRes = await coreHandleOracleSlashCommand('/oracle status', client, { oracleEnabled: true });
+    assert.match(slashRes.text || '', / \| ASK: 1$/);
+
+    const emitted = [];
+    const core = new BenchCore({
+      aitsHome: tmpDir,
+      storageDir: tmpDir,
+      opsecClient: client,
+      listContainers: async () => [{ name: 'aits-kali', status: 'running' }],
+      mcpBridge: {
+        execCommand: async (_ctr, cmd) => (cmd === 'whoami' ? 'root\n' : { stdout: 'ok', taint_id: 'tnt-mcp-999' })
+      },
+      llmRouter: {
+        chat: async () => ({ content: '```bash\nid\n```' })
+      },
+      onEmit: (m) => emitted.push(m)
+    });
+
+    await core.syncOracleStatus();
+    const snap1 = core.buildStateSnapshot();
+    assert.equal(snap1.oracle.pendingApprovals, 1);
+    assert.equal(snap1.oracleApprovals.length, 1);
+    assert.equal(snap1.oracleApprovals[0].decision_id, 'dec-swarm-7');
+
+    // External approval decision via handleMessage
+    await core.handleMessage({
+      type: 'decideOracleApproval',
+      decisionId: 'dec-swarm-7',
+      decision: 'approve',
+      reason: 'verified in test'
+    });
+    assert.equal(decideCalls.length, 1);
+    assert.deepEqual(decideCalls[0], {
+      decision_id: 'dec-swarm-7',
+      decision: 'approve',
+      operator_reason: 'verified in test'
+    });
+    const snap2 = core.buildStateSnapshot();
+    assert.equal(snap2.oracle.pendingApprovals, 0);
+    assert.equal(snap2.oracleApprovals.length, 0);
+
+    // Session taint tracking + ASK mode approval forwarding oracleDecisionId
+    const sess = core.getActiveRoom().sessions[0];
+    await core._executeInContainer(sess.id, 'aits-kali', 'whoami');
+    const taints = Array.from(core.sessionTaints.get(sess.id) || []);
+    assert.equal(taints.length, 1);
+    assert.match(taints[0], /^tnt-[0-9a-f]{12}$/);
+
+    await core._executeInContainer(sess.id, 'aits-kali', 'env');
+    const taintsAfterMcp = Array.from(core.sessionTaints.get(sess.id) || []);
+    assert.ok(taintsAfterMcp.includes('tnt-mcp-999'));
+
+    await core.handleMessage({ type: 'sendPrompt', sessionId: sess.id, prompt: 'run id' });
+    assert.equal(evalCalls[0].agent_id, sess.id);
+    assert.deepEqual(evalCalls[0].taint_ids, taintsAfterMcp);
+
+    const pendingKeys = Array.from(core.pendingApprovals.keys());
+    assert.equal(pendingKeys.length, 1);
+    await core.handleMessage({ type: 'approveCommand', approvalId: pendingKeys[0] });
+    assert.equal(decideCalls.length, 2);
+    assert.equal(decideCalls[1].decision_id, 'dec-bench-1');
+    assert.equal(decideCalls[1].decision, 'approve');
+    assert.equal(evalCalls[1].approval_id, 'dec-bench-1');
+    assert.equal(evalCalls[1].agent_id, sess.id);
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -277,6 +277,71 @@ func formatTelemetryTTY(containers []telemetry.ContainerMetrics, width int, them
 	return tbl.Render(width) + "\n"
 }
 
+func formatApprovalsTTY(recs []eval.ApprovalRecord, width int, theme tui.Theme) string {
+	if width <= 0 {
+		width = 80
+	}
+	if len(recs) == 0 {
+		msg := "(no approval requests)"
+		if theme.Color() {
+			msg = theme.Dim(msg)
+		}
+		return clampLine(msg, width) + "\n"
+	}
+
+	rows := make([][]string, 0, len(recs))
+	for _, r := range recs {
+		statusKind := "muted"
+		switch r.Status {
+		case eval.ApprovalPending:
+			statusKind = "warn"
+		case eval.ApprovalApproved:
+			statusKind = "ok"
+		case eval.ApprovalDenied:
+			statusKind = "err"
+		case eval.ApprovalConsumed:
+			statusKind = "accent"
+		case eval.ApprovalExpired:
+			statusKind = "dim"
+		}
+		actor := r.Caller
+		if r.AgentID != "" {
+			actor = r.AgentID
+		}
+		cmd := r.Command
+		if cmd == "" {
+			cmd = r.Tool
+		}
+		reason := r.OperatorReason
+		if reason == "" {
+			reason = r.Reason
+		}
+		rows = append(rows, []string{
+			dashIfEmpty(r.DecisionID),
+			theme.Badge(strings.ToUpper(string(r.Status)), statusKind),
+			dashIfEmpty(actor),
+			dashIfEmpty(cmd),
+			shortTimestamp(r.ExpiresAt),
+			dashIfEmpty(reason),
+		})
+	}
+
+	tbl := tui.Table{
+		Columns: []tui.Column{
+			{Header: "DECISION_ID", Priority: tui.P0, MinWidth: 10, MaxWidth: 20},
+			{Header: "STATUS", Priority: tui.P0, MinWidth: 6, MaxWidth: 10},
+			{Header: "ACTOR", Priority: tui.P1, MinWidth: 5, MaxWidth: 14},
+			{Header: "COMMAND", Priority: tui.P0, MinWidth: 10, MaxWidth: 36},
+			{Header: "EXPIRES", Priority: tui.P1, MinWidth: 8, MaxWidth: 10},
+			{Header: "REASON", Priority: tui.P2, MinWidth: 8, MaxWidth: 32},
+		},
+		Rows:  rows,
+		Theme: theme,
+		Plain: !theme.Color(),
+	}
+	return tbl.Render(width) + "\n"
+}
+
 func formatValidateRoETTY(filePath string, r *roe.RoE, width int, theme tui.Theme) string {
 	if width <= 0 {
 		width = 80
@@ -416,8 +481,9 @@ type oracleTUIState struct {
 	lastSize    int64
 	lastModTime time.Time
 
-	statusFn    func() (*server.StatusResponse, error)
-	setConfigFn func(server.ConfigRequest) (*server.StatusResponse, error)
+	statusFn         func() (*server.StatusResponse, error)
+	setConfigFn      func(server.ConfigRequest) (*server.StatusResponse, error)
+	decideApprovalFn func(decisionID, decision, reason string) (eval.ApprovalRecord, error)
 }
 
 func (s *oracleTUIState) readRecentReceiptsTail(maxCount int) bool {
@@ -735,6 +801,10 @@ func (s *oracleTUIState) handleKey(k tui.Key, maxRows int) bool {
 			cur := s.status != nil && s.status.JudgeEnabled
 			next := !cur
 			s.toggleConfig("judge", cur, server.ConfigRequest{JudgeEnabled: &next}, func(st *server.StatusResponse) bool { return st.JudgeEnabled })
+		case 'a', 'A':
+			s.decideSelected(filtered, "approve")
+		case 'x', 'X':
+			s.decideSelected(filtered, "deny")
 		case 'r', 'R':
 			s.hasStat = false
 			s.refresh()
@@ -744,6 +814,29 @@ func (s *oracleTUIState) handleKey(k tui.Key, maxRows int) bool {
 
 	s.clampViewport(len(s.filteredReceipts()), s.pageSize(maxRows))
 	return false
+}
+
+func (s *oracleTUIState) decideSelected(filtered []eval.DecisionReceipt, decision string) {
+	if len(filtered) == 0 || s.cursor < 0 || s.cursor >= len(filtered) {
+		s.statusMsg = "no receipt selected"
+		return
+	}
+	if s.decideApprovalFn == nil {
+		s.statusMsg = "daemon approvals unavailable"
+		return
+	}
+	rec, err := s.decideApprovalFn(filtered[s.cursor].DecisionID, decision, "tui")
+	if err != nil {
+		s.statusMsg = fmt.Sprintf("%s failed: %v", decision, err)
+		return
+	}
+	s.statusMsg = fmt.Sprintf("%s:%s", rec.DecisionID, rec.Status)
+	if strings.TrimSpace(s.auditLog) != "" {
+		s.readRecentReceiptsTail(0)
+	}
+	if s.statusFn != nil {
+		s.status, s.statusErr = s.statusFn()
+	}
 }
 
 func shortTimestamp(ts string) string {
@@ -860,6 +953,23 @@ func (s *oracleTUIState) render(width, maxRows int, theme tui.Theme) []string {
 		rtStrip,
 		s.sockPath,
 	)
+	if s.statusErr == nil && s.status != nil && s.status.PendingApprovals > 0 {
+		pendTag := fmt.Sprintf("pending:%d", s.status.PendingApprovals)
+		if theme.Color() {
+			pendTag = theme.Warn(pendTag)
+		}
+		statusLine = fmt.Sprintf("oracle:%s  roe:%s  vpn:%s  kb:%s  judge:%s  burst:%s%s  %s  uds:%s (0600)",
+			oracle,
+			posture,
+			vpn,
+			kbCount,
+			judge,
+			burst,
+			rtStrip,
+			pendTag,
+			s.sockPath,
+		)
+	}
 
 	lines := []string{
 		clampLine(topHeader, width),
@@ -968,7 +1078,7 @@ func (s *oracleTUIState) render(width, maxRows int, theme tui.Theme) []string {
 
 	lines = append(lines, tui.Rule(width, theme))
 	countStr := fmt.Sprintf("[%d-%d/%d]  receipts:%d", startIdx, endIdx, len(filtered), s.totalReceipts)
-	hints := "[↑/↓ Enter:info /:filter f:verdict o:oracle t:judge r q]"
+	hints := "[↑/↓ Enter:info /:filter f:verdict a/x:approve/deny o:oracle t:judge r q]"
 	if s.filtering {
 		hints = "[type:filter Enter:apply Esc:clear]"
 	}
@@ -1065,6 +1175,9 @@ func cmdTUI(args []string) int {
 		},
 		setConfigFn: func(req server.ConfigRequest) (*server.StatusResponse, error) {
 			return client.SetConfig(context.Background(), req)
+		},
+		decideApprovalFn: func(decisionID, decision, reason string) (eval.ApprovalRecord, error) {
+			return client.DecideApproval(context.Background(), decisionID, decision, reason)
 		},
 	}
 

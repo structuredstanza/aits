@@ -298,7 +298,7 @@ detect_oracle_segment() {
     [[ -n "$cand" && -S "$cand" ]] && { sock="$cand"; break; }
   done
 
-  local enabled="" posture="" judge="" judge_ms="" burst=0 cloud_pol="" roe_file="" rt_noise=0 rt_alerts=0
+  local enabled="" posture="" judge="" judge_ms="" burst=0 cloud_pol="" roe_file="" rt_noise=0 rt_alerts=0 pending_approvals=0
   for cand in "${AITS_ROE_FILE:-}" "/workspace/roe.yml" "/etc/aits/roe.yml" "${HOME}/.aits/roe.yml"; do
     [[ -n "$cand" && -r "$cand" ]] && { roe_file="$cand"; break; }
   done
@@ -312,8 +312,8 @@ detect_oracle_segment() {
       raw="$(curl --unix-socket "$sock" -s -m 0.15 http://localhost/v1/status 2>/dev/null || true)"
     fi
     if [[ -n "$raw" ]] && command -v jq >/dev/null 2>&1; then
-      local _en="" _po="" _jg="" _jm="" _bu="" _cp="" _vp="" _rn="" _ra=""
-      IFS=$'\t' read -r _en _po _jg _jm _bu _cp _vp _rn _ra < <(
+      local _en="" _po="" _jg="" _jm="" _bu="" _cp="" _vp="" _rn="" _ra="" _pa=""
+      IFS=$'\t' read -r _en _po _jg _jm _bu _cp _vp _rn _ra _pa < <(
         printf '%s' "$raw" | jq -r '[
           (if .oracle_enabled == null then "-" else (.oracle_enabled | tostring) end),
           (.posture // "-" | if . == "" then "-" else . end),
@@ -323,7 +323,8 @@ detect_oracle_segment() {
           (.cloud_llm_policy // "-" | if . == "" then "-" else . end),
           (if has("vpn_ok") and .vpn_ok != null then (.vpn_ok | tostring) else "-" end),
           (.runtime_noise_score // 0 | tostring),
-          (.runtime_alerts // [] | length | tostring)
+          (.runtime_alerts // [] | length | tostring),
+          (.pending_approvals // 0 | tostring)
         ] | @tsv' 2>/dev/null || true
       )
       [[ "$_en" != "-" ]] && enabled="$_en"
@@ -335,6 +336,7 @@ detect_oracle_segment() {
       [[ "$_vp" != "-" ]] && ORACLE_VPN_OK="$_vp"
       [[ "$_rn" =~ ^[0-9]+$ ]] && rt_noise="$_rn"
       [[ "$_ra" =~ ^[0-9]+$ ]] && rt_alerts="$_ra"
+      [[ "$_pa" =~ ^[0-9]+$ ]] && pending_approvals="$_pa"
     fi
   fi
 
@@ -384,6 +386,9 @@ detect_oracle_segment() {
     fi
     if (( rt_alerts > 0 )); then
       seg+=" #[fg=#d48a8a,bold]RT:${rt_alerts}!#[nobold]"
+    fi
+    if (( pending_approvals > 0 )); then
+      seg+=" #[fg=#d4b982,bold]ASK:${pending_approvals}#[nobold]"
     fi
     if [[ "$burst" =~ ^[0-9]+$ ]] && (( burst > 0 )); then
       local bcol="#a8a8a8"

@@ -358,9 +358,12 @@ function isIpInCidr(ip, cidr) {
  * @param {string} [params.container]
  * @param {string} [params.tool]
  * @param {string[]} [params.targetHosts]
+ * @param {string} [params.agentId]
+ * @param {string[]} [params.taintIds]
+ * @param {string} [params.approvalId]
  * @param {any} [params.opsecClient]
  * @param {boolean} [params.oracleEnabled]
- * @returns {Promise<EvaluationResult & { oracleBlocked?: boolean, oracleVerdict?: string, decisionId?: string, saferAlternatives?: string[], noiseScore?: number, posture?: string, coverageStatus?: string }>}
+ * @returns {Promise<EvaluationResult & { oracleBlocked?: boolean, oracleVerdict?: string, decisionId?: string, oracleDecisionId?: string, tainted?: boolean, saferAlternatives?: string[], noiseScore?: number, posture?: string, coverageStatus?: string }>}
  */
 async function evaluateCommandWithOracle({
   command,
@@ -369,6 +372,9 @@ async function evaluateCommandWithOracle({
   container = '',
   tool = '',
   targetHosts,
+  agentId,
+  taintIds,
+  approvalId,
   opsecClient,
   oracleEnabled = true
 }) {
@@ -389,15 +395,21 @@ async function evaluateCommandWithOracle({
 
   let oracleRes;
   try {
-    oracleRes = await opsecClient.evaluate({
+    /** @type {any} */
+    const evalPayload = {
       caller: 'aits-bench',
       container: container || '',
       command: String(command).trim(),
       tool: tool || '',
       target_hosts: Array.isArray(targetHosts) ? targetHosts : extractTargets(String(command)),
       mode
-    });
+    };
+    if (agentId) evalPayload.agent_id = String(agentId);
+    if (Array.isArray(taintIds) && taintIds.length > 0) evalPayload.taint_ids = taintIds;
+    if (approvalId) evalPayload.approval_id = String(approvalId);
+    oracleRes = await opsecClient.evaluate(evalPayload);
   } catch (err) {
+    const failDecisionId = `dec-failclosed-${Date.now()}`;
     return {
       allowed: false,
       requiresApproval: false,
@@ -405,7 +417,9 @@ async function evaluateCommandWithOracle({
       outOfScope: base.outOfScope,
       oracleBlocked: true,
       oracleVerdict: 'DENY',
-      decisionId: `dec-failclosed-${Date.now()}`,
+      decisionId: failDecisionId,
+      oracleDecisionId: failDecisionId,
+      tainted: false,
       saferAlternatives: [],
       reason: `OPSEC Oracle fail-closed: ${err && err.message ? err.message : String(err)}`
     };
@@ -413,6 +427,7 @@ async function evaluateCommandWithOracle({
 
   const verdict = String((oracleRes && oracleRes.verdict) || 'DENY').toUpperCase();
   const decisionId = (oracleRes && oracleRes.decision_id) || '';
+  const tainted = Boolean(oracleRes && oracleRes.tainted);
   const saferAlternatives = Array.isArray(oracleRes && oracleRes.safer_alternatives)
     ? oracleRes.safer_alternatives
     : [];
@@ -425,6 +440,8 @@ async function evaluateCommandWithOracle({
       oracleBlocked: false,
       oracleVerdict: 'ALLOW',
       decisionId,
+      oracleDecisionId: decisionId,
+      tainted,
       saferAlternatives,
       noiseScore,
       posture,
@@ -443,6 +460,8 @@ async function evaluateCommandWithOracle({
       oracleBlocked: true,
       oracleVerdict: 'ASK',
       decisionId,
+      oracleDecisionId: decisionId,
+      tainted,
       saferAlternatives,
       noiseScore,
       posture,
@@ -462,6 +481,8 @@ async function evaluateCommandWithOracle({
     oracleBlocked: true,
     oracleVerdict: 'DENY',
     decisionId,
+    oracleDecisionId: decisionId,
+    tainted,
     saferAlternatives,
     noiseScore,
     posture,

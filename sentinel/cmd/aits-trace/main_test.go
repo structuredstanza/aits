@@ -741,3 +741,99 @@ func TestTUICursorNavigationFollowTailAndInspector(t *testing.T) {
 		t.Fatalf("expected 'j' to reach tail (cursor=6, followTail=true), got cursor=%d follow=%v", st.cursor, st.followTail)
 	}
 }
+
+func TestCLIRecordVerifyQueryAndTUIAgentID(t *testing.T) {
+	tmp := t.TempDir()
+	logPath := filepath.Join(tmp, "logs.json")
+
+	// 1. Flag overrides AITS_AGENT_ID env and trims whitespace.
+	t.Setenv("AITS_AGENT_ID", "env-agent-fallback")
+
+	var out, errBuf bytes.Buffer
+	if code := run([]string{
+		"record",
+		"--raw", "nmap -sn 10.10.10.0/24",
+		"--agent-id", " agent-recon-1 ",
+		"--log-file", logPath,
+		"--hash-chain",
+	}, &out, &errBuf); code != 0 || out.Len() != 0 {
+		t.Fatalf("record with --agent-id failed: code=%d out=%q", code, out.String())
+	}
+
+	// 2. Omitted flag falls back to AITS_AGENT_ID env.
+	if code := run([]string{
+		"record",
+		"--raw", "bloodhound-python -c All",
+		"--log-file", logPath,
+		"--hash-chain",
+	}, &out, &errBuf); code != 0 || out.Len() != 0 {
+		t.Fatalf("record with AITS_AGENT_ID failed: code=%d out=%q", code, out.String())
+	}
+
+	// 3. No agent ID omits agent_id.
+	t.Setenv("AITS_AGENT_ID", "")
+	if code := run([]string{
+		"record",
+		"--raw", "id",
+		"--log-file", logPath,
+		"--hash-chain",
+	}, &out, &errBuf); code != 0 || out.Len() != 0 {
+		t.Fatalf("record without agent_id failed: code=%d out=%q", code, out.String())
+	}
+
+	// Verify SHA-256 hash chain passes.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"verify", "--log-file", logPath}, &out, &errBuf); code != 0 {
+		t.Fatalf("verify failed: code=%d out=%q err=%q", code, out.String(), errBuf.String())
+	}
+	if !strings.Contains(out.String(), "PASS  3 events verified (3 hash-chained)") {
+		t.Errorf("unexpected verify output: %q", out.String())
+	}
+
+	// Query --agent-id agent-recon-1 --json.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"query", "--log-file", logPath, "--agent-id", "agent-recon-1", "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("query --agent-id failed: code=%d err=%q", code, errBuf.String())
+	}
+	var events []event.Event
+	if err := json.Unmarshal(out.Bytes(), &events); err != nil {
+		t.Fatalf("unmarshal query json: %v", err)
+	}
+	if len(events) != 1 || events[0].AgentID != "agent-recon-1" || events[0].RawCommand != "nmap -sn 10.10.10.0/24" {
+		t.Fatalf("unexpected query --agent-id result: %+v", events)
+	}
+
+	// Query --agent-id env-agent-fallback --json.
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"query", "--log-file", logPath, "--agent-id", "ENV-AGENT-FALLBACK", "--json"}, &out, &errBuf); code != 0 {
+		t.Fatalf("query env fallback failed: code=%d err=%q", code, errBuf.String())
+	}
+	events = nil
+	if err := json.Unmarshal(out.Bytes(), &events); err != nil {
+		t.Fatalf("unmarshal query json: %v", err)
+	}
+	if len(events) != 1 || events[0].AgentID != "env-agent-fallback" {
+		t.Fatalf("unexpected env fallback query result: %+v", events)
+	}
+
+	// TUI '/' search matches agent_id and detail inspector displays Agent when non-empty.
+	st := &tuiState{logFile: logPath, followTail: true}
+	st.reload(true)
+	st.handleKey(tui.Key{Kind: tui.KeyRune, Rune: '/'}, 10)
+	for _, r := range "agent-recon-1" {
+		st.handleKey(tui.Key{Kind: tui.KeyRune, Rune: r}, 10)
+	}
+	st.handleKey(tui.Key{Kind: tui.KeyEnter}, 10)
+	if len(st.events) != 1 || st.events[0].AgentID != "agent-recon-1" {
+		t.Fatalf("expected TUI '/' filter to match agent-recon-1, got %+v", st.events)
+	}
+
+	st.handleKey(tui.Key{Kind: tui.KeyEnter}, 10)
+	detailView := strings.Join(st.renderLines(120, 24, tui.PlainTheme()), "\n")
+	if !strings.Contains(detailView, "Agent") || !strings.Contains(detailView, "agent-recon-1") {
+		t.Errorf("expected Agent in TUI detail view, got:\n%s", detailView)
+	}
+}

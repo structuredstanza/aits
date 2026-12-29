@@ -178,6 +178,7 @@ type ExecRequest struct {
 	Command    string
 	WorkingDir string
 	Timeout    time.Duration
+	Env        []string
 }
 
 // ExecResult captures the outcome of an in-container command execution.
@@ -507,10 +508,15 @@ func splitRepoTag(ref string) (string, string, bool) {
 	return ref[:idx], ref[idx+1:], true
 }
 
-func buildExecArgs(container, workingDir, command string, timeout time.Duration) []string {
+func buildExecArgs(container, workingDir, command string, timeout time.Duration, env ...string) []string {
 	args := []string{"exec"}
 	if workingDir != "" {
 		args = append(args, "-w", workingDir)
+	}
+	for _, e := range env {
+		if e != "" {
+			args = append(args, "-e", e)
+		}
 	}
 	if timeout > 0 {
 		sec := int((timeout + time.Second - 1) / time.Second)
@@ -533,7 +539,7 @@ func (r *Runtime) Exec(ctx context.Context, req ExecRequest) (*ExecResult, error
 		defer cancel()
 	}
 
-	args := buildExecArgs(req.Container, req.WorkingDir, req.Command, req.Timeout)
+	args := buildExecArgs(req.Container, req.WorkingDir, req.Command, req.Timeout, req.Env...)
 
 	start := time.Now()
 	stdout, stderr, exitCode, err := r.Runner.Run(execCtx, r.Binary, args...)

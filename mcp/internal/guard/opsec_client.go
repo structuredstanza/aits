@@ -38,6 +38,9 @@ type EvalRequest struct {
 	Tool        string   `json:"tool,omitempty"`
 	TargetHosts []string `json:"target_hosts,omitempty"`
 	Mode        string   `json:"mode,omitempty"`
+	AgentID     string   `json:"agent_id,omitempty"`
+	TaintIDs    []string `json:"taint_ids,omitempty"`
+	ApprovalID  string   `json:"approval_id,omitempty"`
 }
 
 // EvalResponse is the policy decision returned by POST /v1/evaluate.
@@ -51,6 +54,10 @@ type EvalResponse struct {
 	MitreIDs          []string `json:"mitre_ids,omitempty"`
 	SaferAlternatives []string `json:"safer_alternatives,omitempty"`
 	Reason            string   `json:"reason"`
+	AgentID           string   `json:"agent_id,omitempty"`
+	Tainted           bool     `json:"tainted,omitempty"`
+	TaintIDs          []string `json:"taint_ids,omitempty"`
+	ApprovalConsumed  string   `json:"approval_consumed,omitempty"`
 }
 
 // ScrubResponse is returned by POST /v1/scrub.

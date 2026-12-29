@@ -135,7 +135,7 @@ Clients send JSON-RPC requests to `POST http://127.0.0.1:8787/mcp` with header `
 5. **Strict `/workspace` File Scoping:** File read/write/list tools canonicalize paths and reject any traversal outside `/workspace`.
 6. **Workflow Variable Injection Defense:** `{{var}}` substitutions reject shell metacharacters (`;`, `|`, `&`, `$`, `` ` ``, `(`, `)`, `{`, `}`, `<`, `>`, quotes, newlines, NUL) unless a variable explicitly sets `allow_shell_meta: true`.
 7. **Process-Group Cleanup & Hard Timeouts:** Timed-out or cancelled commands terminate their process group cleanly so orphaned scanners never linger inside containers.
-8. **Automatic AITS Oracle Fail-Closed Gating (`~/.aits/opsec.sock`):** When `--opsec-socket` (or `AITS_OPSEC_SOCKET`) is configured—or when a live `~/.aits/opsec.sock` daemon is auto-detected at startup (disable with `--no-opsec`)—every command is evaluated via `POST /v1/evaluate` and untrusted outputs are screened via `POST /v1/screen` (`indirect_prompt_injection`) and `POST /v1/scrub`.
+8. **Automatic AITS Oracle Fail-Closed Gating & CaMeL Taint Separation (`~/.aits/opsec.sock`):** When `--opsec-socket` (or `AITS_OPSEC_SOCKET`) is configured—or when a live `~/.aits/opsec.sock` daemon is auto-detected at startup (disable with `--no-opsec`)—every command is evaluated via `POST /v1/evaluate` with per-agent `agent_id`, `taint_ids`, and single-use `approval_id`, while untrusted outputs are screened via `POST /v1/screen` and stamped with deterministic `taint_id` + `screen_status`. Once an agent ingests untrusted output, state-changing or elevated commands require explicit human operator approval (`decision_id`).
 9. **Optional OpSec Redaction & JSON Audit Logging:** Sensitive tokens/hashes can be redacted before leaving the machine, and every call (caller, container, command, exit code, duration) is recorded to the JSON audit log.
 
 ---
@@ -154,10 +154,11 @@ Clients send JSON-RPC requests to `POST http://127.0.0.1:8787/mcp` with header `
 ### Sandboxed Execution & Async Jobs
 | Tool | Description |
 | --- | --- |
-| `exec_command` | Execute a command inside a target container with timeout, concurrency slot, and optional token-aware `parser` (`auto`, `nmap`, `ffuf`, `nuclei`, `netexec`, `raw`). |
-| `start_background_command` | Start a long-running command asynchronously and return a `job_id`. |
-| `poll_job_output` | Read incremental stdout/stderr and status for a background job. |
+| `exec_command` | Execute a command inside a target container with timeout, concurrency slot, optional `agent_id`/`approval_id`, and token-aware `parser` (`auto`, `nmap`, `ffuf`, `nuclei`, `netexec`, `raw`). Stamps `taint_id` and `screen_status`. |
+| `start_job` | Start a long-running command asynchronously (with optional `agent_id`/`approval_id`) and return a `job_id`. |
+| `poll_job_output` | Read incremental stdout/stderr and status for a background job (stamps `taint_id`). |
 | `kill_job` | Terminate a running background job and its process group. |
+| `get_taint_status` | Read-only inspection of an agent's current CaMeL taint state (`tainted`, `taint_ids`, `records`). |
 
 ### Scoped Workspace File Operations
 | Tool | Description |

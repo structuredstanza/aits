@@ -23,8 +23,9 @@
     killChain: [],
     targetMap: { subnets: [], hosts: [], edges: [], creds: [], stats: {} },
     pendingApprovals: {},
+    oracleApprovals: [],
     customizations: { rules: 0, skills: 0, hasBrief: false, hooks: 0 },
-    oracle: { configured: false, enabled: true, judgeEnabled: false, posture: 'STANDALONE', noiseScore: 0, coverageStatus: 'STANDALONE' },
+    oracle: { configured: false, enabled: true, judgeEnabled: false, posture: 'STANDALONE', noiseScore: 0, coverageStatus: 'STANDALONE', pendingApprovals: 0 },
     atlasResults: [],
     atlasDocument: null,
     notice: ''
@@ -253,7 +254,10 @@
 
     if (els.oraclePosture) {
       const hasRtAlerts = o.configured && o.enabled !== false && Array.isArray(o.runtimeAlerts) && o.runtimeAlerts.length > 0;
-      els.oraclePosture.textContent = `ORACLE: ${String(posture).toUpperCase()}${hasRtAlerts ? ` · RT:${o.runtimeAlerts.length}!` : ''}`;
+      const pendingAsk = o.configured && o.enabled !== false && Number(o.pendingApprovals || 0) > 0
+        ? ` · ASK:${Number(o.pendingApprovals)}`
+        : '';
+      els.oraclePosture.textContent = `ORACLE: ${String(posture).toUpperCase()}${hasRtAlerts ? ` · RT:${o.runtimeAlerts.length}!` : ''}${pendingAsk}`;
       els.oraclePosture.title = hasRtAlerts
         ? o.runtimeAlerts.join('\n')
         : (o.runtimeContainers > 0 ? `Runtime containers: ${o.runtimeContainers} (noise=${o.runtimeNoiseScore || 0})` : '');
@@ -274,6 +278,68 @@
     }
 
     els.statusNotice.textContent = appState.notice || 'READY · ZERO TELEMETRY';
+  }
+
+  function renderOracleApprovals() {
+    let banner = document.getElementById('oracle-approvals-banner');
+    const approvals = Array.isArray(appState.oracleApprovals) ? appState.oracleApprovals : [];
+    if (approvals.length === 0) {
+      if (banner) {
+        clearEl(banner);
+        banner.classList.add('hidden');
+      }
+      return;
+    }
+
+    if (!banner) {
+      banner = createEl('div', 'approval-bar');
+      banner.id = 'oracle-approvals-banner';
+      const statusStrip = document.querySelector('.status-strip');
+      if (statusStrip && statusStrip.parentNode) {
+        statusStrip.parentNode.insertBefore(banner, statusStrip.nextSibling);
+      } else {
+        document.body.prepend(banner);
+      }
+    }
+
+    clearEl(banner);
+    banner.classList.remove('hidden');
+
+    for (const appr of approvals) {
+      if (!appr || typeof appr !== 'object') continue;
+      const decisionId = String(appr.decision_id || '');
+      const item = createEl('div', 'approval-bar');
+      const head = createEl('div', 'approval-header');
+      const source = [
+        appr.caller || 'external-agent',
+        appr.agent_id ? `agent:${appr.agent_id}` : '',
+        appr.container || ''
+      ].filter(Boolean).join(' · ');
+      head.appendChild(createEl('span', '', `ORACLE APPROVAL QUEUE · ${source}`));
+      head.appendChild(createEl('span', 'mono', decisionId));
+      item.appendChild(head);
+
+      item.appendChild(createEl('div', 'approval-command', String(appr.command || '')));
+      if (appr.reason) {
+        item.appendChild(createEl('div', 'kc-detail', String(appr.reason)));
+      }
+
+      const actions = createEl('div', 'approval-actions');
+      const approveBtn = createEl('button', 'btn-accent btn-compact', 'Approve');
+      approveBtn.setAttribute('type', 'button');
+      approveBtn.addEventListener('click', () => {
+        vscode.postMessage({ type: 'decideOracleApproval', decisionId, decision: 'approve' });
+      });
+      const denyBtn = createEl('button', 'btn-danger btn-compact', 'Deny');
+      denyBtn.setAttribute('type', 'button');
+      denyBtn.addEventListener('click', () => {
+        vscode.postMessage({ type: 'decideOracleApproval', decisionId, decision: 'deny' });
+      });
+      actions.appendChild(approveBtn);
+      actions.appendChild(denyBtn);
+      item.appendChild(actions);
+      banner.appendChild(item);
+    }
   }
 
   function renderSessionGrid() {
@@ -959,6 +1025,7 @@
 
   function renderAll() {
     renderTopBar();
+    renderOracleApprovals();
     renderSessionGrid();
     renderTargetMap();
     renderKillChain();

@@ -80,15 +80,17 @@ aits-oracle rehydrate --input "Review findings on HOST_01 (DOMAIN_01)"
 | `aits-oracle validate-roe` | Strictly validate a `roe.yml` engagement policy file. |
 | `aits-oracle init-roe` | Generate a starter `roe.yml` policy file with `0600` permissions. |
 | `aits-oracle kb search` | Search the offline OPSEC Knowledge Base by keyword or MITRE ATT&CK ID. |
-| `aits-oracle status` | Query a running `aits-oracle` UDS daemon for engagement, KB, judge, and runtime telemetry summary. |
+| `aits-oracle status` | Query a running `aits-oracle` UDS daemon for engagement, KB, judge, pending approvals, and runtime telemetry summary. |
 | `aits-oracle telemetry` | Display live per-container runtime network behavioral telemetry (`GET /v1/telemetry`). |
+| `aits-oracle approvals` | List, approve, or deny queued taint/operator approval requests (`ls`, `approve <decision_id>`, `deny <decision_id>`). |
 | `aits-oracle session` | Toggle live daemon settings (`on \| off \| status \| tier2 on\|off`). |
-| `aits-oracle tui` | Launch inline live audit-log & status TUI (`o`: oracle, `t`: judge, `f`: verdict filter, `/`: search, `Enter`: inspect). |
+| `aits-oracle tui` | Launch inline live audit-log & status TUI (`o`: oracle, `t`: judge, `f`: verdict filter, `/`: search, `Enter`: inspect, `a`/`x`: approve/deny pending `ASK`). |
 | `aits-oracle version` | Print `aits-oracle` version information. |
 
 ### UDS HTTP/JSON Endpoints (`~/.aits/opsec.sock`, `0600`)
 
-- `POST /v1/evaluate` — Pre-flight command policy, scope, VPN, KB, runtime telemetry, and Tier-2 evaluation
+- `POST /v1/evaluate` — Pre-flight command policy, scope, VPN, KB, runtime telemetry, CaMeL taint-capability gating (`agent_id`, `taint_ids`, `approval_id`), and Tier-2 evaluation
+- `GET /v1/approvals` / `POST /v1/approvals/decide` — Inspect pending/decided approval queue and issue single-use, hash-bound operator approvals or denials
 - `POST /v1/screen` — Untrusted tool-output screening (`indirect_prompt_injection` / `unstructured_sensitive_data`)
 - `POST /v1/scrub` / `POST /v1/rehydrate` — Cloud LLM redaction & reversible local pseudonymization
 - `GET|POST /v1/kb/search` — Offline detection-awareness KB search

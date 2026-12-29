@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net/http"
 	"strings"
 	"sync"
 	"testing"
@@ -183,7 +184,7 @@ func TestServerAllToolsAndGuardrails(t *testing.T) {
 	defer srv.Close()
 	d := srv.Dispatcher()
 
-	// Verify all 14 tools are registered
+	// Verify all 15 tools are registered
 	resp := d.Handle(context.Background(), &protocol.Request{
 		JSONRPC: protocol.JSONRPCVersion,
 		ID:      json.RawMessage("1"),
@@ -192,8 +193,8 @@ func TestServerAllToolsAndGuardrails(t *testing.T) {
 	rb, _ := json.Marshal(resp.Result)
 	var tl protocol.ToolsListResult
 	_ = json.Unmarshal(rb, &tl)
-	if len(tl.Tools) != 14 {
-		t.Fatalf("expected 14 tools, got %d", len(tl.Tools))
+	if len(tl.Tools) != 15 {
+		t.Fatalf("expected 15 tools, got %d", len(tl.Tools))
 	}
 
 	// list_containers only returns allowed aits-acme
@@ -352,5 +353,160 @@ func TestServerRunWorkflowFailureDiagnosticsAndUniqueLogs(t *testing.T) {
 	mr.mu.Unlock()
 	if wfLogs != 2 {
 		t.Fatalf("expected 2 distinct workflow log files with random hex suffix, got %d (%v)", wfLogs, mr.written)
+	}
+}
+
+func TestServerTaintTaggingPropagationAndStatus(t *testing.T) {
+	var (
+		mu       sync.Mutex
+		evalReqs []guard.EvalRequest
+	)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/evaluate", func(w http.ResponseWriter, r *http.Request) {
+		var req guard.EvalRequest
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		evalReqs = append(evalReqs, req)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(guard.EvalResponse{
+			Verdict:          guard.VerdictAllow,
+			DecisionID:       "dec-taint-01",
+			AgentID:          req.AgentID,
+			Tainted:          len(req.TaintIDs) > 0,
+			TaintIDs:         req.TaintIDs,
+			ApprovalConsumed: req.ApprovalID,
+			Reason:           "allowed",
+		})
+	})
+	mux.HandleFunc("/v1/scrub", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Text string `json:"text"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(guard.ScrubResponse{Blocked: false, Scrubbed: req.Text})
+	})
+	mux.HandleFunc("/v1/screen", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(guard.ScreenResponse{Verdict: guard.VerdictAllow, Allow: true})
+	})
+
+	sock := startMockOracleServer(t, mux)
+	client, err := guard.NewOpsecClient(sock, 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewOpsecClient: %v", err)
+	}
+	srv, mr := newOpsecTestServer(t, client)
+	defer srv.Close()
+	d := srv.Dispatcher()
+
+	// 1. exec_command output gets taint_id + screen_status="clean" and marks agent-1 tainted.
+	res := callTool(t, d, "exec_command", map[string]any{
+		"container_name": "aits-acme",
+		"command":        "id",
+		"agent_id":       "agent-1",
+	})
+	if res.IsError {
+		t.Fatalf("exec_command failed: %+v", res)
+	}
+	var execOut map[string]any
+	if err := json.Unmarshal([]byte(res.Content[0].Text), &execOut); err != nil {
+		t.Fatalf("unmarshal exec_command output: %v", err)
+	}
+	taintID, _ := execOut["taint_id"].(string)
+	if !strings.HasPrefix(taintID, "tnt-") || execOut["screen_status"] != "clean" {
+		t.Fatalf("expected taint_id and screen_status=clean, got: %v", execOut)
+	}
+
+	// Verify AITS_AGENT_ID and AITS_OPSEC_DECISION_ID were injected into container exec args.
+	mr.mu.Lock()
+	var sawAgentEnv, sawDecisionEnv bool
+	for _, call := range mr.calls {
+		joined := strings.Join(call, " ")
+		if strings.Contains(joined, "AITS_AGENT_ID=agent-1") && strings.Contains(joined, "AITS_OPSEC_DECISION_ID=dec-taint-01") {
+			sawAgentEnv = true
+			sawDecisionEnv = true
+		}
+	}
+	mr.mu.Unlock()
+	if !sawAgentEnv || !sawDecisionEnv {
+		t.Fatalf("expected AITS_AGENT_ID and AITS_OPSEC_DECISION_ID env flags in exec calls: %+v", mr.calls)
+	}
+
+	// 2. Subsequent exec_command and workspace_write send taint_ids, agent_id, and approval_id to Oracle.
+	res = callTool(t, d, "exec_command", map[string]any{
+		"container_name": "aits-acme",
+		"command":        "uname -a",
+		"agent_id":       "agent-1",
+		"approval_id":    "appr-42",
+	})
+	if res.IsError {
+		t.Fatalf("second exec_command failed: %+v", res)
+	}
+	var execOut2 map[string]any
+	_ = json.Unmarshal([]byte(res.Content[0].Text), &execOut2)
+	taintID2, _ := execOut2["taint_id"].(string)
+
+	res = callTool(t, d, "workspace_write", map[string]any{
+		"container_name": "aits-acme",
+		"path":           "report.txt",
+		"content":        "done",
+		"agent_id":       "agent-1",
+		"approval_id":    "appr-99",
+	})
+	if res.IsError {
+		t.Fatalf("workspace_write failed: %+v", res)
+	}
+
+	mu.Lock()
+	if len(evalReqs) != 3 {
+		mu.Unlock()
+		t.Fatalf("expected 3 evaluate requests, got %d", len(evalReqs))
+	}
+	second := evalReqs[1]
+	third := evalReqs[2]
+	mu.Unlock()
+
+	if second.AgentID != "agent-1" || second.ApprovalID != "appr-42" || len(second.TaintIDs) != 1 || second.TaintIDs[0] != taintID {
+		t.Fatalf("unexpected second evaluate request: %+v (want taintID=%s)", second, taintID)
+	}
+	if third.Tool != "workspace_write" || third.AgentID != "agent-1" || third.ApprovalID != "appr-99" || len(third.TaintIDs) != 2 || third.TaintIDs[0] != taintID || third.TaintIDs[1] != taintID2 {
+		t.Fatalf("unexpected third evaluate request: %+v", third)
+	}
+
+	// 3. get_taint_status reports active taint IDs for agent-1 and clean for untainted peer agent-2.
+	status1 := callTool(t, d, "get_taint_status", map[string]any{"agent_id": "agent-1"})
+	if status1.IsError {
+		t.Fatalf("get_taint_status(agent-1) failed: %+v", status1)
+	}
+	var s1 struct {
+		AgentID  string              `json:"agent_id"`
+		Tainted  bool                `json:"tainted"`
+		TaintIDs []string            `json:"taint_ids"`
+		Records  []guard.TaintRecord `json:"records"`
+	}
+	if err := json.Unmarshal([]byte(status1.Content[0].Text), &s1); err != nil {
+		t.Fatalf("unmarshal get_taint_status: %v", err)
+	}
+	if s1.AgentID != "agent-1" || !s1.Tainted || len(s1.TaintIDs) != 2 || s1.TaintIDs[0] != taintID || s1.TaintIDs[1] != taintID2 || len(s1.Records) != 2 {
+		t.Fatalf("unexpected agent-1 taint status: %+v", s1)
+	}
+
+	status2 := callTool(t, d, "get_taint_status", map[string]any{"agent_id": "agent-2"})
+	if status2.IsError {
+		t.Fatalf("get_taint_status(agent-2) failed: %+v", status2)
+	}
+	var s2 struct {
+		AgentID  string   `json:"agent_id"`
+		Tainted  bool     `json:"tainted"`
+		TaintIDs []string `json:"taint_ids"`
+	}
+	_ = json.Unmarshal([]byte(status2.Content[0].Text), &s2)
+	if s2.AgentID != "agent-2" || s2.Tainted || len(s2.TaintIDs) != 0 {
+		t.Fatalf("expected clean peer agent-2, got: %+v", s2)
 	}
 }

@@ -49,6 +49,7 @@ type Event struct {
 	OpsecDecisionID   string            `json:"opsec_decision_id,omitempty"`
 	OpsecNoiseScore   int               `json:"opsec_noise_score,omitempty"`
 	OpsecContextHash  string            `json:"opsec_context_hash,omitempty"`
+	AgentID           string            `json:"agent_id,omitempty"`
 	PrevEventHash     string            `json:"prev_event_hash,omitempty"`
 	EventHash         string            `json:"event_hash,omitempty"`
 }

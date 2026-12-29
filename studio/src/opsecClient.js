@@ -164,10 +164,16 @@ class OpsecClient {
    * @param {string} [payload.tool]
    * @param {string[]} [payload.target_hosts]
    * @param {string} [payload.mode]
+   * @param {string} [payload.agent_id]
+   * @param {string[]} [payload.taint_ids]
+   * @param {string} [payload.approval_id]
    * @returns {Promise<any>}
    */
   async evaluate(payload) {
     const reqBody = Object.assign({ caller: 'aits-bench' }, payload || {});
+    if (payload && payload.agent_id !== undefined) reqBody.agent_id = payload.agent_id;
+    if (payload && Array.isArray(payload.taint_ids)) reqBody.taint_ids = payload.taint_ids;
+    if (payload && payload.approval_id !== undefined) reqBody.approval_id = payload.approval_id;
     try {
       const res = await this._request('POST', '/v1/evaluate', reqBody);
       if (!res || !res.verdict) {
@@ -275,6 +281,31 @@ class OpsecClient {
       body.judge_enabled = configPatch.judge_enabled;
     }
     return this._request('POST', '/v1/config', body);
+  }
+
+  /**
+   * Queries GET /v1/approvals?status=...
+   * @param {string} [status]
+   * @returns {Promise<any[]>}
+   */
+  async listApprovals(status = 'pending') {
+    const res = await this._request('GET', `/v1/approvals?status=${encodeURIComponent(status)}`);
+    return (res && res.approvals) || [];
+  }
+
+  /**
+   * Calls POST /v1/approvals/decide to approve or deny a pending Oracle decision.
+   * @param {string} decisionId
+   * @param {string} decision
+   * @param {string} [operatorReason]
+   * @returns {Promise<any>}
+   */
+  async decideApproval(decisionId, decision, operatorReason = '') {
+    return this._request('POST', '/v1/approvals/decide', {
+      decision_id: decisionId,
+      decision,
+      operator_reason: operatorReason
+    });
   }
 }
 

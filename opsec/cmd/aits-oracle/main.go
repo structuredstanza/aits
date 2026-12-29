@@ -60,6 +60,8 @@ func run(args []string) int {
 		return cmdTelemetry(args[1:])
 	case "session":
 		return cmdSession(args[1:])
+	case "approvals":
+		return cmdApprovals(args[1:])
 	case "tui":
 		return cmdTUI(args[1:])
 	case "version", "--version", "-v":
@@ -93,6 +95,7 @@ Commands:
   status        Query the running aits-oracle UDS daemon status
   telemetry     Query live container runtime behavioral telemetry from the daemon
   session       Manage session state (on | off | status | tier2 on|off)
+  approvals     List, approve, or deny pending human-approval requests
   tui           Launch opt-in inline live audit-log & status view
   version       Print version information
 `, Version)
@@ -885,6 +888,81 @@ func cmdSession(args []string) int {
 	}
 	fmt.Print(formatStatusTTY(*st, termWidth(), tui.DetectTheme(os.Stdout)))
 	return 0
+}
+
+func cmdApprovals(args []string) int {
+	var flagArgs, posArgs []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.HasPrefix(a, "-") {
+			flagArgs = append(flagArgs, a)
+			if !strings.Contains(a, "=") && (a == "--socket" || a == "-socket" || a == "--reason" || a == "-reason" || a == "--status" || a == "-status") && i+1 < len(args) {
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+			continue
+		}
+		posArgs = append(posArgs, a)
+	}
+
+	fs := flag.NewFlagSet("approvals", flag.ContinueOnError)
+	sock := fs.String("socket", server.DefaultSocketPath(), "Unix domain socket path")
+	reason := fs.String("reason", "", "Optional operator reason for approve/deny")
+	statusFilter := fs.String("status", "", "Filter list by status (pending|approved|denied|consumed|expired|all)")
+	asJSON := fs.Bool("json", false, "Output JSON (also automatic when stdout is not a TTY)")
+	if err := fs.Parse(flagArgs); err != nil {
+		return 1
+	}
+	posArgs = append(posArgs, fs.Args()...)
+
+	action := "ls"
+	if len(posArgs) > 0 {
+		action = strings.ToLower(strings.TrimSpace(posArgs[0]))
+	}
+
+	client := server.NewClient(*sock, 3*time.Second)
+	useJSON := *asJSON || !tui.IsTTY(os.Stdout)
+
+	switch action {
+	case "ls", "list":
+		recs, err := client.ListApprovals(context.Background(), *statusFilter)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		if recs == nil {
+			recs = []eval.ApprovalRecord{}
+		}
+		if useJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(recs)
+			return 0
+		}
+		fmt.Print(formatApprovalsTTY(recs, termWidth(), tui.DetectTheme(os.Stdout)))
+		return 0
+	case "approve", "deny":
+		if len(posArgs) < 2 || strings.TrimSpace(posArgs[1]) == "" {
+			fmt.Fprintf(os.Stderr, "usage: aits-oracle approvals %s <decision_id> [--reason \"...\"] [--socket SOCK] [--json]\n", action)
+			return 1
+		}
+		rec, err := client.DecideApproval(context.Background(), posArgs[1], action, *reason)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error: %v\n", err)
+			return 1
+		}
+		if useJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(rec)
+			return 0
+		}
+		fmt.Print(formatApprovalsTTY([]eval.ApprovalRecord{rec}, termWidth(), tui.DetectTheme(os.Stdout)))
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "unknown approvals action %q (expected ls, approve <id>, or deny <id>)\n", action)
+		return 1
+	}
 }
 
 func readTextInput(flagVal string, positional []string) (string, error) {

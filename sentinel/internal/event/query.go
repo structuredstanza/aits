@@ -17,6 +17,7 @@ type Filter struct {
 	Query         string
 	ExitCode      *int
 	Container     string
+	AgentID       string
 	ArtifactsOnly bool
 }
 
@@ -36,6 +37,7 @@ func Query(logPath string, f Filter) ([]Event, error) {
 		}
 	}
 	containerLower := strings.ToLower(f.Container)
+	agentID := strings.TrimSpace(f.AgentID)
 
 	var results []Event
 	reader := bufio.NewReaderSize(file, 64*1024)
@@ -60,6 +62,7 @@ func Query(logPath string, f Filter) ([]Event, error) {
 			if (!f.ArtifactsOnly || ev.ArtifactID != "") &&
 				(f.ExitCode == nil || ev.ExitCode == *f.ExitCode) &&
 				(containerLower == "" || strings.Contains(strings.ToLower(ev.ContainerName), containerLower)) &&
+				(agentID == "" || strings.EqualFold(ev.AgentID, agentID)) &&
 				(f.Query == "" || matchesQuery(&ev, queryRe, queryLower)) {
 				results = append(results, ev)
 			}
@@ -80,6 +83,7 @@ func matchesQuery(ev *Event, re *regexp.Regexp, lower string) bool {
 		ev.ArtifactID,
 		ev.EventID,
 		ev.OperatorHostUser,
+		ev.AgentID,
 	}
 	for _, field := range fields {
 		if re != nil {

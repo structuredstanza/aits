@@ -555,6 +555,9 @@ func (s *tuiState) renderLines(cols, rows int, theme tui.Theme) []string {
 		if ev.ArtifactID != "" {
 			lines = append(lines, tui.KVLine("Artifact", ev.ArtifactID, 8, cols, theme))
 		}
+		if ev.AgentID != "" {
+			lines = append(lines, tui.KVLine("Agent", ev.AgentID, 8, cols, theme))
+		}
 
 		hashStr := fmt.Sprintf("event=%s  prev=%s", shortHash(ev.EventHash), shortHash(ev.PrevEventHash))
 		lines = append(lines, tui.KVLine("Hash", hashStr, 8, cols, theme))

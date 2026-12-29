@@ -81,6 +81,24 @@ type TelemetryResponse struct {
 	Containers []telemetry.ContainerMetrics `json:"containers"`
 }
 
+// ApprovalsResponse is returned by GET /v1/approvals.
+type ApprovalsResponse struct {
+	Approvals []eval.ApprovalRecord `json:"approvals"`
+}
+
+// ApprovalDecisionRequest is accepted by POST /v1/approvals/decide.
+type ApprovalDecisionRequest struct {
+	DecisionID     string `json:"decision_id"`
+	Decision       string `json:"decision"`
+	OperatorReason string `json:"operator_reason,omitempty"`
+}
+
+// ApprovalDecisionResponse is returned by POST /v1/approvals/decide.
+type ApprovalDecisionResponse struct {
+	Approval eval.ApprovalRecord  `json:"approval"`
+	Receipt  eval.DecisionReceipt `json:"receipt"`
+}
+
 // StatusResponse is returned by GET /v1/status.
 type StatusResponse struct {
 	Status            string   `json:"status"`
@@ -104,6 +122,7 @@ type StatusResponse struct {
 	RuntimeContainers int      `json:"runtime_containers,omitempty"`
 	RuntimeNoiseScore int      `json:"runtime_noise_score,omitempty"`
 	RuntimeAlerts     []string `json:"runtime_alerts,omitempty"`
+	PendingApprovals  int      `json:"pending_approvals,omitempty"`
 }
 
 // Server is the local-only Unix Domain Socket HTTP/JSON daemon (zero TCP exposure).
@@ -153,6 +172,8 @@ func NewServer(socketPath, version string, ev *eval.Evaluator, sc *scrub.Scrubbe
 	mux.HandleFunc("/v1/kb/search", s.handleKBSearch)
 	mux.HandleFunc("/v1/status", s.handleStatus)
 	mux.HandleFunc("/v1/telemetry", s.handleTelemetry)
+	mux.HandleFunc("/v1/approvals", s.handleApprovals)
+	mux.HandleFunc("/v1/approvals/decide", s.handleApprovalsDecide)
 
 	s.httpServer = &http.Server{
 		Handler:           mux,
@@ -385,6 +406,9 @@ func (s *Server) currentStatus() StatusResponse {
 			st.VPNActiveIface = iface
 			st.VPNOK = ok
 		}
+		if s.Evaluator.Approvals != nil {
+			st.PendingApprovals = s.Evaluator.Approvals.PendingCount()
+		}
 	}
 	if s.Telemetry != nil {
 		sum := s.Telemetry.Summary()
@@ -416,6 +440,40 @@ func (s *Server) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 		snap = []telemetry.ContainerMetrics{}
 	}
 	writeJSON(w, http.StatusOK, TelemetryResponse{Containers: snap})
+}
+
+func (s *Server) handleApprovals(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET required"})
+		return
+	}
+	recs := []eval.ApprovalRecord{}
+	if s.Evaluator != nil && s.Evaluator.Approvals != nil {
+		recs = s.Evaluator.Approvals.List(strings.TrimSpace(r.URL.Query().Get("status")))
+	}
+	writeJSON(w, http.StatusOK, ApprovalsResponse{Approvals: recs})
+}
+
+func (s *Server) handleApprovalsDecide(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	var req ApprovalDecisionRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if s.Evaluator == nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "evaluator not configured"})
+		return
+	}
+	rec, rcpt, err := s.Evaluator.DecideApproval(req.DecisionID, req.Decision, req.OperatorReason)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, ApprovalDecisionResponse{Approval: rec, Receipt: rcpt})
 }
 
 func decodeJSON(body io.Reader, dst any) error {
@@ -694,4 +752,68 @@ func (c *Client) Telemetry(ctx context.Context) ([]telemetry.ContainerMetrics, e
 		return nil, err
 	}
 	return out.Containers, nil
+}
+
+// ListApprovals calls GET /v1/approvals over UDS.
+func (c *Client) ListApprovals(ctx context.Context, statusFilter string) ([]eval.ApprovalRecord, error) {
+	u := "http://unix/v1/approvals"
+	if sf := strings.TrimSpace(statusFilter); sf != "" {
+		u += "?status=" + url.QueryEscape(sf)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.HTTP.Do(httpReq)
+	if err != nil {
+		return nil, fmt.Errorf("aits-oracle unreachable at %s: %w", c.SocketPath, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("approvals returned HTTP %d", resp.StatusCode)
+	}
+	var out ApprovalsResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBodyBytes)).Decode(&out); err != nil {
+		return nil, err
+	}
+	if out.Approvals == nil {
+		return []eval.ApprovalRecord{}, nil
+	}
+	return out.Approvals, nil
+}
+
+// DecideApproval calls POST /v1/approvals/decide over UDS.
+func (c *Client) DecideApproval(ctx context.Context, decisionID, decision, reason string) (eval.ApprovalRecord, error) {
+	raw, err := json.Marshal(ApprovalDecisionRequest{
+		DecisionID:     decisionID,
+		Decision:       decision,
+		OperatorReason: reason,
+	})
+	if err != nil {
+		return eval.ApprovalRecord{}, err
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/v1/approvals/decide", bytes.NewReader(raw))
+	if err != nil {
+		return eval.ApprovalRecord{}, err
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.HTTP.Do(httpReq)
+	if err != nil {
+		return eval.ApprovalRecord{}, fmt.Errorf("aits-oracle unreachable at %s: %w", c.SocketPath, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		var errBody map[string]string
+		_ = json.NewDecoder(io.LimitReader(resp.Body, maxBodyBytes)).Decode(&errBody)
+		if msg := errBody["error"]; msg != "" {
+			return eval.ApprovalRecord{}, fmt.Errorf("approvals decide returned HTTP %d: %s", resp.StatusCode, msg)
+		}
+		return eval.ApprovalRecord{}, fmt.Errorf("approvals decide returned HTTP %d", resp.StatusCode)
+	}
+	var out ApprovalDecisionResponse
+	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBodyBytes)).Decode(&out); err != nil {
+		return eval.ApprovalRecord{}, err
+	}
+	return out.Approval, nil
 }

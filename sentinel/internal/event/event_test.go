@@ -450,3 +450,97 @@ func TestVerifyChainAndQueryLargeLineOver4MiB(t *testing.T) {
 		t.Fatalf("unexpected Query result on >4MiB line: len=%d", len(got))
 	}
 }
+
+func TestAgentIDHashChainOmitEmptyAndQuery(t *testing.T) {
+	tmp := t.TempDir()
+	logPath := filepath.Join(tmp, "logs.json")
+
+	// Event without AgentID omits agent_id from JSON for backward compatibility.
+	plain := &Event{
+		TimestampStart:  FormatTimestamp(1700000000_000000000),
+		TimestampEnd:    FormatTimestamp(1700000000_010000000),
+		DurationMS:      10,
+		ContainerName:   "c1",
+		RawCommand:      "whoami",
+		ResolvedCommand: "whoami",
+	}
+	if err := Append(logPath, plain, true); err != nil {
+		t.Fatalf("Append plain: %v", err)
+	}
+
+	// Events with AgentID bind agent_id into SHA-256 hash chain.
+	for _, spec := range []struct {
+		cmd     string
+		agentID string
+	}{
+		{"nmap -sn 10.0.0.0/24", "agent-recon-1"},
+		{"nxc smb 10.0.0.5", "agent-recon-10"},
+	} {
+		ev := &Event{
+			TimestampStart:  FormatTimestamp(1700000001_000000000),
+			TimestampEnd:    FormatTimestamp(1700000001_020000000),
+			DurationMS:      20,
+			ContainerName:   "c1",
+			RawCommand:      spec.cmd,
+			ResolvedCommand: spec.cmd,
+			AgentID:         spec.agentID,
+		}
+		if err := Append(logPath, ev, true); err != nil {
+			t.Fatalf("Append %s: %v", spec.agentID, err)
+		}
+	}
+
+	raw, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read log: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("expected 3 lines, got %d", len(lines))
+	}
+	if strings.Contains(lines[0], "agent_id") {
+		t.Errorf("empty agent_id should be omitted from JSON: %s", lines[0])
+	}
+	if !strings.Contains(lines[1], `"agent_id":"agent-recon-1"`) {
+		t.Errorf("expected agent_id in line 2: %s", lines[1])
+	}
+
+	vr, err := VerifyChain(logPath)
+	if err != nil {
+		t.Fatalf("VerifyChain: %v", err)
+	}
+	if !vr.Valid || vr.TotalEvents != 3 || vr.HashChained != 3 {
+		t.Fatalf("expected valid 3-event chain, got %+v", vr)
+	}
+
+	// Tampering with agent_id breaks SHA-256 chain.
+	tamperPath := filepath.Join(tmp, "tamper-agent.json")
+	if err := os.WriteFile(tamperPath, []byte(strings.Replace(string(raw), "agent-recon-1", "agent-evil-99", 1)), 0o640); err != nil {
+		t.Fatalf("write tampered log: %v", err)
+	}
+	tvr, err := VerifyChain(tamperPath)
+	if err != nil {
+		t.Fatalf("VerifyChain tampered: %v", err)
+	}
+	if tvr.Valid {
+		t.Fatal("expected VerifyChain to fail when tampering with agent_id")
+	}
+
+	// Exact case-insensitive AgentID filter must not match agent-recon-10 for agent-recon-1.
+	got, err := Query(logPath, Filter{AgentID: "AGENT-RECON-1"})
+	if err != nil {
+		t.Fatalf("Query AgentID: %v", err)
+	}
+	if len(got) != 1 || got[0].AgentID != "agent-recon-1" {
+		t.Fatalf("expected 1 event for agent-recon-1, got %+v", got)
+	}
+
+	// General text Query matches AgentID.
+	got, err = Query(logPath, Filter{Query: "recon-10"})
+	if err != nil {
+		t.Fatalf("Query text AgentID: %v", err)
+	}
+	if len(got) != 1 || got[0].AgentID != "agent-recon-10" {
+		t.Fatalf("expected 1 event matching recon-10, got %+v", got)
+	}
+}
