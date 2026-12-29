@@ -18,7 +18,16 @@
 
 ## Quickstart
 
-### 1. Build & Install the CLI Tools
+### 1. Install the CLI Tools
+
+```bash
+# Permanent install (~/.local/share/aits + ~/.local/bin + shell integration)
+curl -fsSL https://exploit.computer/install.sh | bash
+# GitHub mirror: curl -fsSL https://raw.githubusercontent.com/structuredstanza/aits/main/install.sh | bash
+# Optional flags: ... | bash -s -- --codium --vscode --system --uninstall --help
+```
+
+Or build manually from a local clone:
 
 ```bash
 git clone https://github.com/structuredstanza/aits.git && cd aits
