@@ -1,0 +1,65 @@
+name: AITS CI (Vet, Lint, Test & Build)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: aits-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go 1.24
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache: false
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Lint shell scripts & AITS Bench JS
+        run: |
+          make lint-scripts
+          make lint-studio
+
+      - name: Go vet (all 5 modules)
+        env:
+          TMPDIR: /tmp
+        run: make vet
+
+      - name: Unit tests (Go -race, Node studio, Python sidecar)
+        env:
+          TMPDIR: /tmp
+        run: |
+          make test
+          python3 -m unittest opsec/sidecar/test_sidecar.py
+
+      - name: Build binaries & package AITS Bench VSIX
+        run: |
+          make build
+          make package-bench
+          ./bin/aits version
+          ./bin/aits-oracle version
+          test -s dist/aits-bench-0.1.0.vsix
