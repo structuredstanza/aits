@@ -142,12 +142,14 @@ func TestCLIRuntime_DockerAndPodmanRunExecLifecycle(t *testing.T) {
 			commitCall := mx.calls[len(mx.calls)-1]
 			wantCommitArgs := []string{"commit"}
 			if kind == KindPodman {
-				wantCommitArgs = append(wantCommitArgs, "--change", `LABEL aits.commit.message="post-setup snapshot"`)
+				wantCommitArgs = append(wantCommitArgs,
+					"--change", `LABEL aits.commit.message="post-setup snapshot"`,
+					"--change", `LABEL aits.commit.author="operator"`,
+				)
 			} else {
-				wantCommitArgs = append(wantCommitArgs, "-m", "post-setup snapshot")
+				wantCommitArgs = append(wantCommitArgs, "-m", "post-setup snapshot", "-a", "operator")
 			}
 			wantCommitArgs = append(wantCommitArgs,
-				"-a", "operator",
 				"--change", "ENV FOO=bar",
 				"aits-client1",
 				"aits/client1-snap:v1",
@@ -211,5 +213,62 @@ func TestCLIRuntime_ListAndImagesParsing(t *testing.T) {
 	}
 	if info.Name != "aits-web1" || info.IPAddress != "172.17.0.2" || len(info.Mounts) != 1 || info.Labels["aits.workspace"] != "/tmp/ws" {
 		t.Errorf("unexpected Inspect parse: %+v", info)
+	}
+}
+
+func TestExecExecutor_RedactsSecretsInErrors(t *testing.T) {
+	got := redactCLIArgs([]string{
+		"run", "-d",
+		"-e", "AITS_DESKTOP_PASSWORD=SuperSecretVNC!",
+		"-e", "API_TOKEN=tok_12345",
+		"-e", "NORMAL_VAR=visible",
+		"--env=AWS_SECRET=mysecret",
+		"--label", "aits.desktop_password=leakpass",
+		"--label", "aits.name=acme",
+		"--build-arg", "SSH_KEY=privkey",
+	})
+	joined := strings.Join(got, " ")
+	for _, secret := range []string{"SuperSecretVNC!", "tok_12345", "mysecret", "leakpass", "privkey"} {
+		if strings.Contains(joined, secret) {
+			t.Errorf("secret %q leaked in redacted args: %s", secret, joined)
+		}
+	}
+	for _, want := range []string{
+		"AITS_DESKTOP_PASSWORD=[REDACTED]",
+		"API_TOKEN=[REDACTED]",
+		"NORMAL_VAR=visible",
+		"--env=AWS_SECRET=[REDACTED]",
+		"aits.desktop_password=[REDACTED]",
+		"aits.name=acme",
+		"SSH_KEY=[REDACTED]",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("redacted args missing %q: %s", want, joined)
+		}
+	}
+
+	// Verify real ExecExecutor.Run redacts secrets in returned error message.
+	exec := NewExecExecutor()
+	_, err := exec.Run(context.Background(), "/bin/sh", "-c", "echo fail >&2; exit 1", "--", "-e", "AITS_DESKTOP_PASSWORD=Hunter2Secret")
+	if err == nil {
+		t.Fatal("expected error from failing command")
+	}
+	if strings.Contains(err.Error(), "Hunter2Secret") {
+		t.Fatalf("ExecExecutor.Run leaked secret in error: %v", err)
+	}
+	if !strings.Contains(err.Error(), "AITS_DESKTOP_PASSWORD=[REDACTED]") {
+		t.Fatalf("ExecExecutor.Run missing redaction marker: %v", err)
+	}
+
+	// Verify secrets echoed in command stderr are also scrubbed from returned error.
+	_, err = exec.Run(context.Background(), "/bin/sh", "-c", `echo "bad value $2" >&2; exit 1`, "--", "-e", "AITS_DESKTOP_PASSWORD=Hunter2Secret")
+	if err == nil {
+		t.Fatal("expected error from failing command")
+	}
+	if strings.Contains(err.Error(), "Hunter2Secret") {
+		t.Fatalf("ExecExecutor.Run leaked echoed secret in error: %v", err)
+	}
+	if !strings.Contains(err.Error(), "bad value AITS_DESKTOP_PASSWORD=[REDACTED]") {
+		t.Fatalf("ExecExecutor.Run did not scrub echoed secret: %v", err)
 	}
 }

@@ -61,6 +61,10 @@ class MCPBridge extends EventEmitter {
     this._buffer = '';
     /** @type {StringDecoder | null} */
     this._decoder = null;
+    /** @type {((chunk: Buffer | string) => void) | null} */
+    this._onStdoutData = null;
+    /** @type {((err: Error) => void) | null} */
+    this._onStdinError = null;
     /** @type {Map<number, { resolve: (val: any) => void, reject: (err: Error) => void, timer: NodeJS.Timeout }>} */
     this._pending = new Map();
   }
@@ -112,8 +116,14 @@ class MCPBridge extends EventEmitter {
     if (this.transport && this.transport.stdin && this.transport.stdout) {
       this._stdin = this.transport.stdin;
       this._stdout = this.transport.stdout;
+      this._attachStdinError(this._stdin, null);
       this._attachStdout(this._stdout);
-      return this._handshake();
+      try {
+        return await this._handshake();
+      } catch (err) {
+        await this.stop();
+        throw err;
+      }
     }
 
     const child = spawn(this.binaryPath, this.args, {
@@ -126,7 +136,12 @@ class MCPBridge extends EventEmitter {
     this._stdin = child.stdin;
     this._stdout = child.stdout;
 
+    if (child.stdin) {
+      this._attachStdinError(child.stdin, child);
+    }
+
     child.on('error', (err) => {
+      if (this._proc !== child) return;
       this._rejectAllPending(new Error(`MCP process error: ${err.message}`));
       this._started = false;
       this._proc = null;
@@ -136,6 +151,7 @@ class MCPBridge extends EventEmitter {
     });
 
     child.on('exit', (code, signal) => {
+      if (this._proc !== child) return;
       this._rejectAllPending(new Error(`MCP process exited (code=${code}, signal=${signal})`));
       this._started = false;
       this._proc = null;
@@ -152,7 +168,12 @@ class MCPBridge extends EventEmitter {
       this._attachStdout(this._stdout);
     }
 
-    return this._handshake();
+    try {
+      return await this._handshake();
+    } catch (err) {
+      await this.stop();
+      throw err;
+    }
   }
 
   /**
@@ -163,6 +184,8 @@ class MCPBridge extends EventEmitter {
   async stop() {
     this._started = false;
     this._rejectAllPending(new Error('MCPBridge stopped'));
+    this._detachStdout();
+    this._detachStdinError();
 
     if (this.transport) {
       if (typeof this.transport.stop === 'function') {
@@ -416,8 +439,8 @@ class MCPBridge extends EventEmitter {
       return;
     }
 
-    if (this._stdin) {
-      this._stdin.write(JSON.stringify(payload) + '\n', 'utf8');
+    if (this._stdin && !this._stdin.destroyed && this._stdin.writable) {
+      this._stdin.write(JSON.stringify(payload) + '\n', 'utf8', () => {});
     }
   }
 
@@ -479,11 +502,36 @@ class MCPBridge extends EventEmitter {
   }
 
   /**
+   * @param {import('node:stream').Writable} stream
+   * @param {import('node:child_process').ChildProcess | null} child
+   */
+  _attachStdinError(stream, child) {
+    this._detachStdinError();
+    this._onStdinError = (err) => {
+      if (child && this._proc !== child) return;
+      this._rejectAllPending(new Error(`MCP stdin error: ${err.message}`));
+      this._started = false;
+      if (this.listenerCount('error') > 0) {
+        this.emit('error', err);
+      }
+    };
+    stream.on('error', this._onStdinError);
+  }
+
+  _detachStdinError() {
+    if (this._stdin && this._onStdinError) {
+      this._stdin.removeListener('error', this._onStdinError);
+    }
+    this._onStdinError = null;
+  }
+
+  /**
    * @param {import('node:stream').Readable} stream
    */
   _attachStdout(stream) {
+    this._detachStdout();
     this._decoder = new StringDecoder('utf8');
-    stream.on('data', (chunk) => {
+    this._onStdoutData = (chunk) => {
       const text = Buffer.isBuffer(chunk) ? this._decoder.write(chunk) : String(chunk);
       if (this._buffer.length + text.length > this.maxBufferBytes) {
         this._buffer = '';
@@ -500,7 +548,15 @@ class MCPBridge extends EventEmitter {
         }
         this._handleLine(line);
       }
-    });
+    };
+    stream.on('data', this._onStdoutData);
+  }
+
+  _detachStdout() {
+    if (this._stdout && this._onStdoutData) {
+      this._stdout.removeListener('data', this._onStdoutData);
+    }
+    this._onStdoutData = null;
   }
 
   /**

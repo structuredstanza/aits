@@ -92,12 +92,13 @@ func TestTaintTrackerAgentCapEvictionAndSessionTaint(t *testing.T) {
 	}
 
 	totalAgents := maxTrackedAgents + 8
-	var firstAgentID, lastTaintID string
+	var firstAgentID, firstTaintID, lastTaintID string
 	for i := 0; i < totalAgents; i++ {
 		aid := fmt.Sprintf("agent-%03d", i)
 		rec := tr.Record(aid, "aits-acme", "exec_command", fmt.Sprintf("out-%d", i), "clean")
 		if i == 0 {
 			firstAgentID = aid
+			firstTaintID = rec.TaintID
 		}
 		lastTaintID = rec.TaintID
 	}
@@ -105,8 +106,22 @@ func TestTaintTrackerAgentCapEvictionAndSessionTaint(t *testing.T) {
 	if got := tr.TrackedAgentCount(); got != maxTrackedAgents {
 		t.Fatalf("expected tracked agent map capped at %d, got %d", maxTrackedAgents, got)
 	}
-	if tr.IsTainted(firstAgentID) {
-		t.Fatalf("expected oldest agent %s to be evicted from per-agent map", firstAgentID)
+	// C9: Evicting a tainted agent must NEVER lose taint; evicted/unknown agents inherit sticky overflow taint.
+	if !tr.IsTainted(firstAgentID) {
+		t.Fatalf("C9: expected evicted tainted agent %s to remain tainted via overflow bucket", firstAgentID)
+	}
+	var sawFirst bool
+	for _, id := range tr.TaintIDs(firstAgentID) {
+		if id == firstTaintID {
+			sawFirst = true
+			break
+		}
+	}
+	if !sawFirst {
+		t.Fatalf("C9: expected overflow taint IDs for %s to include %s, got %v", firstAgentID, firstTaintID, tr.TaintIDs(firstAgentID))
+	}
+	if !tr.IsTainted("brand-new-eviction-probe") {
+		t.Fatal("C9: expected unknown agent after tainted eviction overflow to inherit sticky overflow taint")
 	}
 	if !tr.IsSessionTainted() {
 		t.Fatal("expected session taint to remain set even after per-agent eviction")
@@ -117,5 +132,27 @@ func TestTaintTrackerAgentCapEvictionAndSessionTaint(t *testing.T) {
 	}
 	if sessionIDs[len(sessionIDs)-1] != lastTaintID {
 		t.Fatalf("expected newest session taint ID %s, got %s", lastTaintID, sessionIDs[len(sessionIDs)-1])
+	}
+}
+
+func TestTaintTrackerSessionKeyIsolationAndOverflow(t *testing.T) {
+	tr := NewTaintTracker()
+	r1 := tr.Record("agent-a", "aits-acme", "exec_command", "out-a", "clean")
+	tr.RecordSession("http-sess:room-1", r1)
+
+	if got := tr.SessionKeyTaintIDs("http-sess:room-1"); len(got) != 1 || got[0] != r1.TaintID {
+		t.Fatalf("expected room-1 session taint %s, got %v", r1.TaintID, got)
+	}
+	if got := tr.SessionKeyTaintIDs("http-sess:room-2"); len(got) != 0 {
+		t.Fatalf("expected room-2 session clean, got %v", got)
+	}
+
+	// Overflowing session buckets preserves evicted taint IDs.
+	for i := 0; i < maxTrackedAgents+2; i++ {
+		rec := TaintRecord{TaintID: fmt.Sprintf("tnt-%012d", i)}
+		tr.RecordSession(fmt.Sprintf("http-sess:overflow-%d", i), rec)
+	}
+	if got := tr.SessionKeyTaintIDs("http-sess:room-1"); len(got) == 0 {
+		t.Fatal("expected evicted session key to retain overflow taint")
 	}
 }

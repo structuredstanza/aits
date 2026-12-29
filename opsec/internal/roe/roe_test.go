@@ -268,3 +268,59 @@ func TestParse_ResolveDNSAndIPHelpers(t *testing.T) {
 		t.Fatal("expected error for invalid resolve_dns boolean")
 	}
 }
+
+func TestParse_TimeWindowSameIndentDaysOvernightAndAllowedPorts(t *testing.T) {
+	// H1.7: same-indent time_window.days list & L1.2: overnight window + days
+	overnightYAML := `
+engagement_name: overnight-shift
+posture: stealth
+in_scope:
+  - 10.10.20.0/24
+allowed_ports: [80, 443]
+time_window:
+  timezone: UTC
+  start: "22:00"
+  end: "06:00"
+  days:
+  - mon
+  - tue
+`
+	r, err := Parse([]byte(overnightYAML))
+	if err != nil {
+		t.Fatalf("Parse overnight YAML with same-indent days failed: %v", err)
+	}
+	if len(r.TimeWindow.Days) != 2 {
+		t.Fatalf("expected 2 days parsed from same-indent list, got %v", r.TimeWindow.Days)
+	}
+	if ok, _ := r.IsPortAllowed(443); !ok {
+		t.Fatal("expected port 443 allowed")
+	}
+	if ok, _ := r.IsPortAllowed(22); ok {
+		t.Fatal("expected port 22 denied when allowed_ports=[80,443]")
+	}
+
+	// Monday 23:00 UTC -> allowed
+	if ok, reason := r.IsWithinTimeWindow(time.Date(2026, 12, 7, 23, 0, 0, 0, time.UTC)); !ok {
+		t.Fatalf("expected Mon 23:00 UTC allowed: %s", reason)
+	}
+	// Tuesday 02:00 UTC belongs to Monday's overnight shift -> allowed
+	if ok, reason := r.IsWithinTimeWindow(time.Date(2026, 12, 8, 2, 0, 0, 0, time.UTC)); !ok {
+		t.Fatalf("expected Tue 02:00 UTC (Mon shift) allowed: %s", reason)
+	}
+	// Wednesday 02:00 UTC belongs to Tuesday's overnight shift -> allowed
+	if ok, reason := r.IsWithinTimeWindow(time.Date(2026, 12, 9, 2, 0, 0, 0, time.UTC)); !ok {
+		t.Fatalf("expected Wed 02:00 UTC (Tue shift) allowed: %s", reason)
+	}
+	// Thursday 02:00 UTC belongs to Wednesday's shift (not in [mon, tue]) -> denied
+	if ok, _ := r.IsWithinTimeWindow(time.Date(2026, 12, 10, 2, 0, 0, 0, time.UTC)); ok {
+		t.Fatal("expected Thu 02:00 UTC (Wed shift) denied")
+	}
+
+	// H1.8: allowed_ports range validation rejects 0 and 70000
+	for _, badPort := range []string{"0", "70000"} {
+		badYAML := "engagement_name: bad-port\nposture: stealth\nin_scope: [10.0.0.0/24]\nallowed_ports: [" + badPort + "]\n"
+		if _, err := Parse([]byte(badYAML)); err == nil {
+			t.Fatalf("expected validation error for allowed_ports=%s", badPort)
+		}
+	}
+}

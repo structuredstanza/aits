@@ -272,3 +272,33 @@ func TestCollector_RapidSameDCSensitiveBurstNotCollapsed(t *testing.T) {
 		t.Fatalf("re-polling identical sockets should stay at 8, got %+v", snap2)
 	}
 }
+
+func TestCollector_SpoofedContainerFallsBackToWorstCase(t *testing.T) {
+	procRoot := t.TempDir()
+	r, err := roe.Parse([]byte("engagement_name: spoof-test\nposture: stealth\nin_scope: [10.10.20.0/24]\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	col := NewCollector(Config{
+		ProcRoot: procRoot,
+		RoE:      r,
+		ListContainers: func(context.Context) ([]ContainerTarget, error) {
+			return []ContainerTarget{
+				{Name: "aits-clean", PID: 5001},
+				{Name: "aits-noisy", PID: 5002},
+			}, nil
+		},
+	})
+	writeProcNetFixture(t, procRoot, 5001, []string{
+		makeProcLine(0, ipv4ToProcHex("10.10.20.14"), 443, 0x01),
+	}, nil, nil, 0, 0)
+	writeProcNetFixture(t, procRoot, 5002, []string{
+		makeProcLine(0, ipv4ToProcHex("8.8.8.8"), 443, 0x01),
+	}, nil, nil, 0, 0)
+	col.PollOnce(context.Background())
+
+	score, alerts, oos := col.ContainerNoise("nonexistent")
+	if score != 95 || len(oos) != 1 || oos[0] != "8.8.8.8" || len(alerts) == 0 {
+		t.Fatalf("spoofed container 'nonexistent' should fall back to worst-case noise/OOS, got score=%d oos=%v alerts=%v", score, oos, alerts)
+	}
+}

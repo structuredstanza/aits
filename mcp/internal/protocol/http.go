@@ -2,7 +2,9 @@ package protocol
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +16,36 @@ import (
 	"strings"
 	"time"
 )
+
+type clientSessionCtxKey struct{}
+
+// WithClientSession attaches an HTTP caller/session taint scope key to ctx.
+func WithClientSession(ctx context.Context, sessionKey string) context.Context {
+	if sessionKey == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, clientSessionCtxKey{}, sessionKey)
+}
+
+// ClientSessionFromContext returns the HTTP caller/session taint scope key if present.
+func ClientSessionFromContext(ctx context.Context) (string, bool) {
+	if ctx == nil {
+		return "", false
+	}
+	v, ok := ctx.Value(clientSessionCtxKey{}).(string)
+	return v, ok && v != ""
+}
+
+func httpSessionKey(r *http.Request) string {
+	if sessID := strings.TrimSpace(r.Header.Get("Mcp-Session-Id")); sessID != "" {
+		return "http-sess:" + sessID
+	}
+	if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
+		sum := sha256.Sum256([]byte(auth))
+		return "http-auth:" + hex.EncodeToString(sum[:8])
+	}
+	return "http-default"
+}
 
 // HTTPConfig configures the Streamable HTTP MCP transport.
 type HTTPConfig struct {
@@ -109,7 +141,8 @@ func NewHTTPHandler(cfg HTTPConfig, d *Dispatcher) http.Handler {
 				})
 				return
 			}
-			resp := d.HandleRaw(r.Context(), body)
+			ctx := WithClientSession(r.Context(), httpSessionKey(r))
+			resp := d.HandleRaw(ctx, body)
 			if resp == nil {
 				// JSON-RPC notification acknowledged per Streamable HTTP spec.
 				w.WriteHeader(http.StatusAccepted)

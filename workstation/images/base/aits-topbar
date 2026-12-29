@@ -202,7 +202,7 @@ detect_net_segment() {
   if [[ -r "$state_file" ]]; then
     local prev_iface prev_ms prev_rx prev_tx
     read -r prev_iface prev_ms prev_rx prev_tx < "$state_file" 2>/dev/null || true
-    if [[ "${prev_iface:-}" == "$iface" && -n "${prev_ms:-}" ]]; then
+    if [[ "${prev_iface:-}" == "$iface" && "${prev_ms:-}" =~ ^[0-9]+$ && "${prev_rx:-}" =~ ^[0-9]+$ && "${prev_tx:-}" =~ ^[0-9]+$ && "$now_ms" =~ ^[0-9]+$ && "$rx" =~ ^[0-9]+$ && "$tx" =~ ^[0-9]+$ ]]; then
       local dt_ms=$(( now_ms - prev_ms ))
       if (( dt_ms > 100 && dt_ms < 60000 )); then
         local drx=$(( rx >= prev_rx ? rx - prev_rx : 0 ))
@@ -212,7 +212,11 @@ detect_net_segment() {
       fi
     fi
   fi
-  printf '%s %s %s %s\n' "$iface" "$now_ms" "$rx" "$tx" > "$state_file" 2>/dev/null || true
+  local tmp_state
+  tmp_state="$(mktemp "${state_file}.XXXXXX" 2>/dev/null || true)"
+  if [[ -n "$tmp_state" ]]; then
+    printf '%s %s %s %s\n' "$iface" "$now_ms" "$rx" "$tx" > "$tmp_state" 2>/dev/null && mv -f "$tmp_state" "$state_file" 2>/dev/null || rm -f "$tmp_state" 2>/dev/null
+  fi
 
   local color="#a9b8c6"
   if (( is_vpn )); then
@@ -242,6 +246,8 @@ short_cloud_policy() {
 
 render_noise_meter() {
   local score="$1" thresh="$2"
+  [[ "$score" =~ ^[0-9]+$ ]] || score=0
+  [[ "$thresh" =~ ^[0-9]+$ ]] || thresh=0
   if (( thresh <= 0 )); then
     return
   fi
@@ -403,6 +409,7 @@ detect_oracle_segment() {
       last_line="$(tail -n 1 "$alog" 2>/dev/null || true)"
       if [[ -n "$last_line" ]] && command -v jq >/dev/null 2>&1; then
         score="$(printf '%s' "$last_line" | jq -r '.noise_score // .receipt.noise_score // 0' 2>/dev/null || echo 0)"
+        [[ "$score" =~ ^[0-9]+$ ]] || score=0
         has_score=1
         break
       fi
@@ -415,6 +422,8 @@ detect_oracle_segment() {
   if [[ "$enabled" == "true" ]]; then
     local thresh
     thresh="$(posture_threshold "$posture")"
+    [[ "$score" =~ ^[0-9]+$ ]] || score=0
+    [[ "$burst" =~ ^[0-9]+$ ]] || burst=0
     if (( ! has_score && burst > 0 )); then
       score=$(( burst * 5 ))
     fi

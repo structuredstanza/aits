@@ -212,6 +212,7 @@ class BenchController extends BenchCore {
         ? vscode.workspace.workspaceFolders[0].uri.fsPath
         : '';
     const workspaceDir = resolvedDeps.workspaceDir !== undefined ? resolvedDeps.workspaceDir : firstFolder;
+    const workspaceTrusted = vscode.workspace ? vscode.workspace.isTrusted !== false : true;
 
     super({
       store: resolvedDeps.store,
@@ -225,6 +226,7 @@ class BenchController extends BenchCore {
       atlasIndex: resolvedDeps.atlasIndex,
       atlasDirs,
       workspaceDir,
+      workspaceTrusted,
       aitsHome: resolvedDeps.aitsHome,
       defaultProvider: config.get('defaultProvider', 'ollama'),
       defaultModel: config.get('defaultModel', 'llama3.1'),
@@ -237,6 +239,8 @@ class BenchController extends BenchCore {
     this.context = context;
     this.deps = resolvedDeps;
     this.config = config;
+    this._builtinAtlasDir = builtinAtlasDir;
+    this._lastAtlasDir = typeof extraAtlasDir === 'string' ? extraAtlasDir.trim() : '';
     /** @type {any} */
     this.panel = null;
 
@@ -251,6 +255,15 @@ class BenchController extends BenchCore {
     };
     this._onTreeChange = () => this.refreshTrees();
     this._onSetApiKey = (provider) => this.setApiKeyCommand(provider);
+  }
+
+  _loadCustomizations() {
+    if (vscode.workspace && vscode.workspace.isTrusted === false) {
+      this.workspaceTrusted = false;
+      return { rules: [], skills: [], brief: '', hooks: {} };
+    }
+    this.workspaceTrusted = true;
+    return super._loadCustomizations();
   }
 
   refreshTrees() {
@@ -268,10 +281,36 @@ class BenchController extends BenchCore {
     this.defaultProvider = config.get('defaultProvider', 'ollama');
     this.defaultModel = config.get('defaultModel', 'llama3.1');
     if (!this.deps.mcpBridge && this.mcpBridge) {
-      this.mcpBridge.binaryPath = config.get('mcpBinaryPath', 'aits-mcp');
+      const nextBinaryPath = config.get('mcpBinaryPath', 'aits-mcp');
+      if (this.mcpBridge.binaryPath !== nextBinaryPath) {
+        if (typeof this.mcpBridge.stop === 'function') {
+          await this.mcpBridge.stop();
+        }
+        this.mcpBridge.binaryPath = nextBinaryPath;
+      }
     }
     if (!this.deps.opsecClient && this.opsecClient && typeof this.opsecClient.setSocketPath === 'function') {
-      this.opsecClient.setSocketPath(config.get('opsecSocket', ''));
+      const nextSocket = String(config.get('opsecSocket', '') || '').trim();
+      this.opsecClient.setSocketPath(nextSocket);
+      if (!nextSocket) {
+        this.resetOracleStandalone();
+      }
+    }
+    if (!this.deps.atlasIndex && this.atlasIndex) {
+      const nextExtraAtlas = String(config.get('atlasDir', '') || '').trim();
+      if (nextExtraAtlas !== this._lastAtlasDir) {
+        this._lastAtlasDir = nextExtraAtlas;
+        const dirs = [this._builtinAtlasDir];
+        if (nextExtraAtlas) dirs.push(nextExtraAtlas);
+        this.atlasIndex.dirs = dirs;
+        try {
+          if (typeof this.atlasIndex.build === 'function') {
+            this.atlasIndex.build();
+          }
+        } catch (_) {
+          // Ignore unreadable custom atlasDir
+        }
+      }
     }
     if (this.llmRouter) {
       this.llmRouter.ollamaUrl = config.get('ollamaUrl', 'http://127.0.0.1:11434');
@@ -447,6 +486,15 @@ function activate(context, deps) {
         if (!e || typeof e.affectsConfiguration !== 'function' || e.affectsConfiguration('aitsBench')) {
           controller.applyConfiguration().catch(() => {});
         }
+      })
+    );
+  }
+
+  if (vscode.workspace && typeof vscode.workspace.onDidGrantWorkspaceTrust === 'function') {
+    subscriptions.push(
+      vscode.workspace.onDidGrantWorkspaceTrust(() => {
+        controller.customizations = controller._loadCustomizations();
+        controller.postState();
       })
     );
   }

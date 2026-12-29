@@ -153,6 +153,77 @@ func TestServer_UDSRoundTripAnd0600Perms(t *testing.T) {
 	}
 }
 
+func TestServer_MalformedEvaluateDoesNotWriteAuditReceipt(t *testing.T) {
+	dir := t.TempDir()
+	r, err := roe.Parse([]byte(roe.Template("bad-eval-json")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := eval.NewEvaluator(r, nil, nil)
+	ev.VPN = alwaysUpVPN{}
+	ev.AuditLogPath = filepath.Join(dir, "audit.ndjson")
+
+	sock := filepath.Join(dir, "opsec.sock")
+	srv := NewServer(sock, "0.1.0-test", ev, nil, nil)
+	if err := srv.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Serve(ctx) }()
+
+	client := NewClient(sock, 2*time.Second)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/v1/evaluate", strings.NewReader("{not-json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.HTTP.Do(req)
+	if err != nil {
+		t.Fatalf("POST /v1/evaluate malformed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want 400", resp.StatusCode)
+	}
+	var evResp eval.Response
+	if err := json.NewDecoder(resp.Body).Decode(&evResp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if evResp.Verdict != eval.VerdictDeny || evResp.Stage != "decode" {
+		t.Fatalf("expected DENY/decode on malformed JSON, got %+v", evResp)
+	}
+	if data, err := os.ReadFile(ev.AuditLogPath); err == nil && strings.Contains(string(data), string(eval.VerdictAllow)) {
+		t.Fatalf("malformed JSON must NOT write ALLOW receipt to audit log: %s", string(data))
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+}
+
+func TestServer_ListenUDSRefusesRegularFile(t *testing.T) {
+	dir := t.TempDir()
+	regFile := filepath.Join(dir, "keep-me.txt")
+	if err := os.WriteFile(regFile, []byte("precious"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r, err := roe.Parse([]byte(roe.Template("uds-refuse")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := NewServer(regFile, "0.1.0-test", eval.NewEvaluator(r, nil, nil), nil, nil)
+	if err := srv.Listen(); err == nil {
+		t.Fatal("expected Listen() to refuse removing an existing regular file")
+	}
+	got, err := os.ReadFile(regFile)
+	if err != nil || string(got) != "precious" {
+		t.Fatalf("regular file was modified/removed: data=%q err=%v", string(got), err)
+	}
+}
+
 func TestServer_ScreenConfigAndJudgeStatus(t *testing.T) {
 	dir := t.TempDir()
 	judgeSock := filepath.Join(dir, "judge.sock")
@@ -476,15 +547,15 @@ func TestServer_HaltEndpointAndRestrictedContainerSocket(t *testing.T) {
 	hostClient := NewClient(hostSock, 2*time.Second)
 	containerClient := NewClient(containerSock, 2*time.Second)
 
-	// Allowed endpoints on restricted container socket return 200.
+	// Allowed endpoints on host & restricted container sockets return 200.
+	if _, err := hostClient.ListApprovals(ctx, ""); err != nil {
+		t.Fatalf("host /v1/approvals failed: %v", err)
+	}
 	if st, err := containerClient.Status(ctx); err != nil || !st.RoELoaded {
 		t.Fatalf("container /v1/status failed: st=%+v err=%v", st, err)
 	}
 	if _, err := containerClient.Telemetry(ctx); err != nil {
 		t.Fatalf("container /v1/telemetry failed: %v", err)
-	}
-	if _, err := containerClient.ListApprovals(ctx, ""); err != nil {
-		t.Fatalf("container /v1/approvals failed: %v", err)
 	}
 	if matches, err := containerClient.KBSearch(ctx, "psexec", 3); err != nil || len(matches) == 0 {
 		t.Fatalf("container /v1/kb/search failed: matches=%d err=%v", len(matches), err)
@@ -507,6 +578,8 @@ func TestServer_HaltEndpointAndRestrictedContainerSocket(t *testing.T) {
 		path   string
 		body   string
 	}{
+		{http.MethodGet, "/v1/approvals", ""},
+		{http.MethodPost, "/v1/approvals", `{}`},
 		{http.MethodPost, "/v1/config", `{"oracle_enabled":false}`},
 		{http.MethodPost, "/v1/rehydrate", `{"text":"hello"}`},
 		{http.MethodPost, "/v1/approvals/decide", `{"decision_id":"dec-1","decision":"approve"}`},

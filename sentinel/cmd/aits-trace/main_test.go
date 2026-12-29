@@ -545,18 +545,44 @@ func TestBashHookPromptCommandTrailingSemicolonAndSpace(t *testing.T) {
 	if err != nil {
 		t.Fatalf("resolve hook path: %v", err)
 	}
+	// H4.5: non-interactive shells skip instrumentation.
+	nonIntCmd := exec.Command("bash", "-c", `PROMPT_COMMAND="history -a; "; source "$1"; printf '%s' "$PROMPT_COMMAND"`, "_", hookPath)
+	nonIntOut, err := nonIntCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("non-interactive source failed: %v\n%s", err, string(nonIntOut))
+	}
+	if string(nonIntOut) != "history -a; " {
+		t.Fatalf("H4.5: expected non-interactive shell to skip hook, got %q", string(nonIntOut))
+	}
+
+	// Interactive shell strips trailing '; ', checks syntax, and resets _AITS_SENTINEL_IN_PROMPT even on early return.
 	script := `PROMPT_COMMAND="history -a; "
 source "$1"
 bash -n -c "$PROMPT_COMMAND"
-printf '%s' "$PROMPT_COMMAND"`
-	cmd := exec.Command("bash", "-c", script, "_", hookPath)
+eval "$PROMPT_COMMAND"
+printf '%s|%s|%s' "$PROMPT_COMMAND" "$_AITS_SENTINEL_USER_PC" "$_AITS_SENTINEL_IN_PROMPT"`
+	cmd := exec.Command("bash", "-ic", script, "_", hookPath)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("sentinel.bash failed with trailing '; ' in PROMPT_COMMAND: %v\noutput: %s", err, string(out))
 	}
 	got := string(out)
-	if strings.Contains(got, "; ;") || got != "_aits_sentinel_prompt_command; history -a; _aits_sentinel_prompt_done" {
-		t.Fatalf("unexpected PROMPT_COMMAND: %q", got)
+	if strings.Contains(got, "; ;") || !strings.Contains(got, "_aits_sentinel_prompt_command") || !strings.Contains(got, "_aits_sentinel_prompt_done") || !strings.HasSuffix(got, "|history -a|0") {
+		t.Fatalf("unexpected interactive PROMPT_COMMAND result: %q", got)
+	}
+
+	// Early return in intervening PROMPT_COMMAND still resets _AITS_SENTINEL_IN_PROMPT=0.
+	earlyScript := `PROMPT_COMMAND="return 1; "
+source "$1"
+eval "$PROMPT_COMMAND"
+printf '%s' "$_AITS_SENTINEL_IN_PROMPT"`
+	earlyCmd := exec.Command("bash", "-ic", earlyScript, "_", hookPath)
+	earlyOut, err := earlyCmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("early return PROMPT_COMMAND test failed: %v\n%s", err, string(earlyOut))
+	}
+	if !strings.HasSuffix(string(earlyOut), "0") {
+		t.Fatalf("H4.5: expected _AITS_SENTINEL_IN_PROMPT=0 after early return, got %q", string(earlyOut))
 	}
 }
 
@@ -619,6 +645,7 @@ func TestTUICursorNavigationFollowTailAndInspector(t *testing.T) {
 		args := []string{
 			"record",
 			"--raw", spec.raw,
+			"--redact=false",
 			"--exit-code", spec.exit,
 			"--shell", "zsh",
 			"--container", "redbox-01",
@@ -930,19 +957,70 @@ func TestTUINewlineSanitizationRowCapHeaderAgentFlagAndErrorBanner(t *testing.T)
 		t.Fatalf("expected 'c' to clear filter and restore 20 events, got agentID=%q len=%d", st.agentID, len(st.events))
 	}
 
-	// 4. Corrupt log line displays reload/parse error in status bar.
+	// 4. Corrupt log line: Query skips corrupt lines gracefully (H4.4), VerifyChain reports FAIL,
+	// and unreadable log file surfaces ERR: in status bar.
 	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o640)
 	if err != nil {
 		t.Fatalf("open log for corruption test: %v", err)
 	}
 	_, _ = f.WriteString("{not valid json\n")
 	_ = f.Close()
-	st.reload(false)
-	if st.loadErr == nil {
-		t.Fatal("expected loadErr on corrupt NDJSON line")
+	st.reload(true)
+	if st.loadErr != nil || len(st.events) != 20 {
+		t.Fatalf("H4.4: expected Query/reload to skip corrupt line and keep 20 valid events, got loadErr=%v len=%d", st.loadErr, len(st.events))
 	}
-	errView := strings.Join(st.renderLines(120, 24, tui.PlainTheme()), "\n")
+	if st.verifyRes == nil || st.verifyRes.Valid {
+		t.Fatalf("expected VerifyChain to fail on corrupt NDJSON line, got %+v", st.verifyRes)
+	}
+	failView := strings.Join(st.renderLines(120, 24, tui.PlainTheme()), "\n")
+	if !strings.Contains(failView, "chain:FAIL") {
+		t.Errorf("expected visible chain:FAIL status on corrupt log line, got:\n%s", failView)
+	}
+
+	stMissing := &tuiState{logFile: filepath.Join(tmp, "does-not-exist.json")}
+	stMissing.reload(false)
+	if stMissing.loadErr == nil {
+		t.Fatal("expected loadErr on missing log file")
+	}
+	errView := strings.Join(stMissing.renderLines(120, 24, tui.PlainTheme()), "\n")
 	if !strings.Contains(errView, "ERR:") {
-		t.Errorf("expected visible ERR: status bar on parse error, got:\n%s", errView)
+		t.Errorf("expected visible ERR: status bar on load error, got:\n%s", errView)
+	}
+}
+
+func TestRecordCommandRedactionAndSanitizeSingleLineH41C11(t *testing.T) {
+	// H4.1: sanitizeSingleLine strips CSI, OSC, C0, DEL, and C1 0x9b control sequences.
+	rawDirty := "cmd \x1b[31mred\x1b[0m \x1b]0;evil-title\x07 \x00\x07\x1f\x7f\x9b[2J\u009bok\nnext\tline"
+	clean := sanitizeSingleLine(rawDirty)
+	if strings.ContainsAny(clean, "\x1b\x00\x07\x1f\x7f\x9b\r\n\t") || strings.Contains(clean, "evil-title") {
+		t.Fatalf("H4.1: control/escape sequence leaked from sanitizeSingleLine: %q", clean)
+	}
+	if !strings.Contains(clean, "cmd red") || !strings.Contains(clean, "ok next line") {
+		t.Fatalf("H4.1: unexpected sanitized text: %q", clean)
+	}
+
+	// C11: aits-trace record --redact=true scrubs inline credentials from RawCommand and ResolvedCommand.
+	tmp := t.TempDir()
+	logPath := filepath.Join(tmp, "logs.json")
+	var out, errBuf bytes.Buffer
+	code := run([]string{
+		"record",
+		"--raw", "nxc smb 10.0.0.5 -u admin -p InlineSecret123!",
+		"--resolved", "nxc smb 10.0.0.5 -u admin -p InlineSecret123!",
+		"--log-file", logPath,
+		"--hash-chain",
+	}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("record failed: %d", code)
+	}
+	events, err := event.Query(logPath, event.Filter{})
+	if err != nil || len(events) != 1 {
+		t.Fatalf("Query failed: err=%v events=%+v", err, events)
+	}
+	if strings.Contains(events[0].RawCommand, "InlineSecret123!") || strings.Contains(events[0].ResolvedCommand, "InlineSecret123!") {
+		t.Fatalf("C11: inline secret leaked in recorded event: %+v", events[0])
+	}
+	if !strings.Contains(events[0].RawCommand, "-p [REDACTED]") {
+		t.Fatalf("C11: expected [REDACTED] in raw_command, got %q", events[0].RawCommand)
 	}
 }

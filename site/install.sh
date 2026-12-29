@@ -5,6 +5,17 @@
 #   curl -fsSL https://raw.githubusercontent.com/structuredstanza/aits/main/install.sh | bash -s -- [flags]
 set -euo pipefail
 
+AITS_TMP_FILE=""
+cleanup_tmp() {
+  if [[ -n "${AITS_TMP_FILE:-}" ]]; then
+    rm -f -- "$AITS_TMP_FILE"
+    AITS_TMP_FILE=""
+  fi
+}
+trap 'cleanup_tmp' EXIT
+trap 'cleanup_tmp; exit 130' INT
+trap 'cleanup_tmp; exit 143' TERM
+
 main() {
   local REPO_URL="${AITS_REPO_URL:-https://github.com/structuredstanza/aits.git}"
   local BRANCH="${AITS_BRANCH:-main}"
@@ -83,6 +94,78 @@ main() {
     printf '%s' "$p"
   }
 
+  resolve_abs_path() {
+    local p
+    p="$(strip_trailing_slashes "$1")"
+    [[ -n "$p" ]] || return 0
+    if [[ "$p" != /* ]]; then
+      p="${PWD%/}/$p"
+    fi
+    if [[ -d "$p" ]]; then
+      (cd "$p" 2>/dev/null && pwd -P) && return 0
+    fi
+    local cur="$p" suffix="" base parent
+    while [[ ! -d "$cur" ]]; do
+      base="${cur##*/}"
+      parent="${cur%/*}"
+      [[ -z "$parent" ]] && parent="/"
+      if [[ -z "$suffix" ]]; then
+        suffix="$base"
+      else
+        suffix="$base/$suffix"
+      fi
+      if [[ "$cur" == "/" || "$cur" == "$parent" ]]; then
+        break
+      fi
+      cur="$parent"
+    done
+    local base_abs
+    if [[ -d "$cur" ]]; then
+      base_abs="$(cd "$cur" 2>/dev/null && pwd -P)" || base_abs="$cur"
+    else
+      base_abs="$cur"
+    fi
+    if [[ -z "$suffix" ]]; then
+      printf '%s' "$base_abs"
+    elif [[ "$base_abs" == "/" ]]; then
+      printf '/%s' "$suffix"
+    else
+      printf '%s/%s' "$base_abs" "$suffix"
+    fi
+  }
+
+  resolve_symlink_target() {
+    local cur="$1" raw dir hops=0
+    while [[ -L "$cur" && "$hops" -lt 16 ]]; do
+      raw="$(readlink "$cur" 2>/dev/null || true)"
+      [[ -n "$raw" ]] || return 1
+      if [[ "$raw" != /* ]]; then
+        dir="$(dirname "$cur")"
+        cur="$dir/$raw"
+      else
+        cur="$raw"
+      fi
+      hops=$((hops + 1))
+    done
+    resolve_abs_path "$cur"
+  }
+
+  is_dangerous_install_dir() {
+    local d
+    d="$(strip_trailing_slashes "${1:-}")"
+    local raw_home abs_home raw_local abs_local
+    raw_home="$(strip_trailing_slashes "${HOME:-}")"
+    abs_home="$(resolve_abs_path "${HOME:-}")"
+    raw_local="${raw_home}/.local"
+    abs_local="${abs_home}/.local"
+    case "$d" in
+      ""|"/"|"."|".."|"/usr"|"/usr/local"|"/opt"|"$raw_home"|"$abs_home"|"$raw_local"|"$abs_local")
+        return 0
+        ;;
+    esac
+    return 1
+  }
+
   usage() {
     cat <<EOF
 AITS (Attacker In The Shell) — Permanent Installer
@@ -151,12 +234,20 @@ EOF
     if [[ "$BIN_DIR_SET" -eq 0 ]]; then BIN_DIR="/usr/local/bin"; fi
   fi
 
-  # Strip all trailing slashes (preserving root "/")
-  INSTALL_DIR="$(strip_trailing_slashes "$INSTALL_DIR")"
-  BIN_DIR="$(strip_trailing_slashes "$BIN_DIR")"
-  HOME_DIR="$(strip_trailing_slashes "$HOME_DIR")"
+  # Canonicalize all path inputs to absolute paths before creating symlinks or RC entries
+  INSTALL_DIR="$(resolve_abs_path "$INSTALL_DIR")"
+  BIN_DIR="$(resolve_abs_path "$BIN_DIR")"
+  HOME_DIR="$(resolve_abs_path "$HOME_DIR")"
+  if [[ -n "$FROM_LOCAL" ]]; then
+    FROM_LOCAL="$(resolve_abs_path "$FROM_LOCAL")"
+  fi
 
-  if [[ "$SYSTEM_MODE" -eq 1 && "${EUID:-$(id -u)}" -ne 0 ]]; then
+  local IS_ROOT=0
+  if [[ "$(id -u)" -eq 0 ]]; then
+    IS_ROOT=1
+  fi
+
+  if [[ "$SYSTEM_MODE" -eq 1 && "$IS_ROOT" -ne 1 ]]; then
     if [[ "$DRY_RUN" -eq 1 ]]; then
       warn "--system requires root privileges (re-run with sudo when applying)"
     else
@@ -165,13 +256,42 @@ EOF
     fi
   fi
 
+  is_system_install() {
+    [[ "$SYSTEM_MODE" -eq 1 && ( "$IS_ROOT" -eq 1 || "$DRY_RUN" -eq 1 ) ]]
+  }
+
   # --- Shell RC helpers ---
+  has_complete_rc_block() {
+    awk '
+      /^# >>> aits >>>$/ { seen_start = 1; next }
+      /^# <<< aits <<<$/ { if (seen_start) { ok = 1; exit 0 } }
+      END { exit(ok ? 0 : 1) }
+    ' "$1" 2>/dev/null
+  }
+
   strip_rc_block() {
     awk '
-      BEGIN { skip = 0; pending_blank = 0 }
-      /^# >>> aits >>>$/ { skip = 1; pending_blank = 0; next }
-      /^# <<< aits <<<$/ { if (skip) { skip = 0; next } }
-      skip { next }
+      BEGIN { in_block = 0; pending_blank = 0; buf_n = 0 }
+      /^# >>> aits >>>$/ {
+        if (!in_block) {
+          in_block = 1
+          buf_n = 0
+          buf[++buf_n] = $0
+          next
+        }
+      }
+      /^# <<< aits <<<$/ {
+        if (in_block) {
+          in_block = 0
+          buf_n = 0
+          pending_blank = 0
+          next
+        }
+      }
+      in_block {
+        buf[++buf_n] = $0
+        next
+      }
       /^[[:space:]]*$/ {
         if (pending_blank) print ""
         pending_blank = 1
@@ -183,6 +303,9 @@ EOF
       }
       END {
         if (pending_blank) print ""
+        if (in_block) {
+          for (i = 1; i <= buf_n; i++) print buf[i]
+        }
       }
     ' "$1"
   }
@@ -191,20 +314,30 @@ EOF
     local file="$1"
     [[ -f "$file" ]] || return 0
     grep -qF '# >>> aits >>>' "$file" 2>/dev/null || return 0
+    if ! has_complete_rc_block "$file"; then
+      warn "Skipping $file: found '# >>> aits >>>' without closing '# <<< aits <<<' marker"
+      return 0
+    fi
     if [[ "$DRY_RUN" -eq 1 ]]; then
       printf '[dry-run] remove AITS block from %s\n' "$file"
       return 0
     fi
     local tmp
     tmp="$(mktemp "${TMPDIR:-/tmp}/aits-install.XXXXXX")"
+    AITS_TMP_FILE="$tmp"
     strip_rc_block "$file" > "$tmp"
     cat "$tmp" > "$file"
     rm -f "$tmp"
+    AITS_TMP_FILE=""
     ok "Removed AITS block from $file"
   }
 
   upsert_rc_block() {
     local file="$1" block="$2"
+    if [[ -f "$file" ]] && grep -qF '# >>> aits >>>' "$file" 2>/dev/null && ! has_complete_rc_block "$file"; then
+      warn "Skipping $file: found '# >>> aits >>>' without closing '# <<< aits <<<' marker"
+      return 0
+    fi
     if [[ "$DRY_RUN" -eq 1 ]]; then
       printf '[dry-run] configure AITS shell block in %s\n' "$file"
       return 0
@@ -212,6 +345,7 @@ EOF
     mkdir -p "$(dirname "$file")"
     local tmp
     tmp="$(mktemp "${TMPDIR:-/tmp}/aits-install.XXXXXX")"
+    AITS_TMP_FILE="$tmp"
     if [[ -f "$file" ]]; then
       strip_rc_block "$file" > "$tmp"
       if [[ -s "$tmp" ]]; then
@@ -225,6 +359,7 @@ EOF
     else
       mv "$tmp" "$file"
     fi
+    AITS_TMP_FILE=""
     ok "Configured shell integration in $file"
   }
 
@@ -235,52 +370,73 @@ EOF
     printf '  Bin dir:     %s\n' "$BIN_DIR"
     printf '  Preserved:   %s (engagement data & config)\n' "$HOME_DIR"
 
-    if [[ "$ASSUME_YES" -eq 0 && "$DRY_RUN" -eq 0 && -t 0 && -t 1 ]]; then
+    if [[ "$ASSUME_YES" -eq 0 && "$DRY_RUN" -eq 0 ]]; then
       local reply=""
-      printf 'Proceed with uninstall? [y/N] '
-      read -r reply || true
+      if [[ -t 0 && -t 1 ]]; then
+        printf 'Proceed with uninstall? [y/N] '
+        read -r reply || true
+      elif [[ -t 1 ]] && { : < /dev/tty; } 2>/dev/null; then
+        printf 'Proceed with uninstall? [y/N] '
+        read -r reply < /dev/tty || true
+      else
+        err "non-interactive uninstall requires confirmation; re-run with -y or --yes"
+        exit 1
+      fi
       case "$reply" in
         [yY]|[yY][eE][sS]) ;;
         *) info "Uninstall cancelled."; exit 0 ;;
       esac
     fi
 
-    local bin target
+    local bin target resolved_target
     for bin in aits aits-hist aih aits-mcp aits-trace aits-oracle aits-bench-web; do
       target="$BIN_DIR/$bin"
       if [[ -L "$target" ]]; then
-        run_cmd rm -f "$target"
-        if [[ "$DRY_RUN" -eq 0 ]]; then ok "Removed symlink $target"; fi
+        resolved_target="$(resolve_symlink_target "$target" || true)"
+        if [[ "$resolved_target" == "$INSTALL_DIR/"* ]]; then
+          run_cmd rm -f "$target"
+          if [[ "$DRY_RUN" -eq 0 ]]; then ok "Removed symlink $target"; fi
+        else
+          warn "Leaving unrelated symlink untouched: $target -> ${resolved_target:-unknown}"
+        fi
       fi
     done
 
-    local ext_dir ext_entry ext_target
-    for ext_dir in "$HOME/.vscode-oss/extensions" "$HOME/.vscode/extensions"; do
-      [[ -d "$ext_dir" ]] || continue
-      for ext_entry in "$ext_dir"/aits.aits-bench-*; do
-        [[ -L "$ext_entry" ]] || continue
-        ext_target="$(readlink "$ext_entry" 2>/dev/null || true)"
-        if [[ "$ext_target" == "$INSTALL_DIR/studio" || "$ext_target" == "$INSTALL_DIR/"* ]]; then
-          run_cmd rm -f "$ext_entry"
-          if [[ "$DRY_RUN" -eq 0 ]]; then ok "Removed extension symlink $ext_entry"; fi
-        fi
+    if ! is_system_install; then
+      local ext_dir ext_entry ext_target
+      for ext_dir in "$HOME/.vscode-oss/extensions" "$HOME/.vscode/extensions"; do
+        [[ -d "$ext_dir" ]] || continue
+        for ext_entry in "$ext_dir"/aits.aits-bench-*; do
+          [[ -L "$ext_entry" ]] || continue
+          ext_target="$(resolve_symlink_target "$ext_entry" || true)"
+          if [[ "$ext_target" == "$INSTALL_DIR/studio" || "$ext_target" == "$INSTALL_DIR/"* ]]; then
+            run_cmd rm -f "$ext_entry"
+            if [[ "$DRY_RUN" -eq 0 ]]; then ok "Removed extension symlink $ext_entry"; fi
+          fi
+        done
       done
-    done
+    fi
 
     if [[ "$NO_RC" -eq 0 ]]; then
-      remove_rc_block "$HOME/.bashrc"
-      remove_rc_block "$HOME/.zshrc"
-      local fish_conf="$HOME/.config/fish/conf.d/aits.fish"
-      if [[ -f "$fish_conf" ]] && grep -qF '# >>> aits >>>' "$fish_conf" 2>/dev/null; then
-        run_cmd rm -f "$fish_conf"
-        if [[ "$DRY_RUN" -eq 0 ]]; then ok "Removed $fish_conf"; fi
+      if is_system_install; then
+        local sys_profile="/etc/profile.d/aits.sh"
+        if [[ -f "$sys_profile" ]] && has_complete_rc_block "$sys_profile"; then
+          run_cmd rm -f "$sys_profile"
+          if [[ "$DRY_RUN" -eq 0 ]]; then ok "Removed $sys_profile"; fi
+        fi
+      else
+        remove_rc_block "$HOME/.bashrc"
+        remove_rc_block "$HOME/.zshrc"
+        local fish_conf="$HOME/.config/fish/conf.d/aits.fish"
+        if [[ -f "$fish_conf" ]] && has_complete_rc_block "$fish_conf"; then
+          run_cmd rm -f "$fish_conf"
+          if [[ "$DRY_RUN" -eq 0 ]]; then ok "Removed $fish_conf"; fi
+        fi
       fi
     fi
 
     if [[ -d "$INSTALL_DIR" ]]; then
-      local norm_home
-      norm_home="$(strip_trailing_slashes "$HOME")"
-      if [[ -z "$INSTALL_DIR" || "$INSTALL_DIR" == "/" || "$INSTALL_DIR" == "." || "$INSTALL_DIR" == ".." || "$INSTALL_DIR" == "$norm_home" ]]; then
+      if is_dangerous_install_dir "$INSTALL_DIR"; then
         err "refusing to remove unsafe install path: $INSTALL_DIR"
         exit 1
       fi
@@ -373,6 +529,11 @@ EOF
 
   # --- Sync / Clone repository ---
   sync_source() {
+    if is_dangerous_install_dir "$INSTALL_DIR"; then
+      err "refusing to install into dangerous directory: $INSTALL_DIR (choose a dedicated subdirectory via --prefix)"
+      exit 1
+    fi
+
     if [[ -n "$FROM_LOCAL" ]]; then
       if [[ ! -d "$FROM_LOCAL" || ! -f "$FROM_LOCAL/workstation/go.mod" ]]; then
         err "--from-local path '$FROM_LOCAL' does not look like an AITS repository (missing workstation/go.mod)"
@@ -382,6 +543,18 @@ EOF
       src_abs="$(cd "$FROM_LOCAL" && pwd -P)"
       if [[ -d "$INSTALL_DIR" ]]; then
         dst_abs="$(cd "$INSTALL_DIR" && pwd -P)"
+      fi
+      if [[ -n "$dst_abs" ]] && is_dangerous_install_dir "$dst_abs"; then
+        err "refusing to install into dangerous directory: $dst_abs (choose a dedicated subdirectory via --prefix)"
+        exit 1
+      fi
+      if [[ -e "$INSTALL_DIR" && ! -d "$INSTALL_DIR" ]]; then
+        err "$INSTALL_DIR already exists and is not a directory (choose another --prefix)"
+        exit 1
+      fi
+      if [[ -d "$INSTALL_DIR" ]] && [[ -n "$(ls -A "$INSTALL_DIR" 2>/dev/null || true)" ]] && [[ ! -f "$INSTALL_DIR/workstation/go.mod" ]]; then
+        err "refusing to sync into non-empty directory '$INSTALL_DIR' that is not an existing AITS checkout (missing workstation/go.mod); choose an empty --prefix or remove it manually"
+        exit 1
       fi
       info "Syncing local checkout ($src_abs -> $INSTALL_DIR)"
       if [[ -n "$dst_abs" && "$src_abs" == "$dst_abs" ]]; then
@@ -524,26 +697,48 @@ EOF
     printf '%s' "${ver:-0.1.0}"
   }
 
+  link_editor_ext() {
+    local label="$1" ext_dir="$2" ver="$3"
+    local link_path="$ext_dir/aits.aits-bench-$ver"
+    info "Installing AITS Bench extension for $label"
+    run_cmd mkdir -p "$ext_dir"
+    if [[ -d "$ext_dir" ]]; then
+      local ext_entry ext_target
+      for ext_entry in "$ext_dir"/aits.aits-bench-*; do
+        [[ -L "$ext_entry" && "$ext_entry" != "$link_path" ]] || continue
+        ext_target="$(resolve_symlink_target "$ext_entry" || true)"
+        if [[ "$ext_target" == "$INSTALL_DIR/studio" ]]; then
+          run_cmd rm -f "$ext_entry"
+          if [[ "$DRY_RUN" -eq 0 ]]; then ok "Removed old extension symlink $ext_entry"; fi
+        fi
+      done
+    fi
+    run_cmd ln -sfn "$INSTALL_DIR/studio" "$link_path"
+    if [[ "$DRY_RUN" -eq 0 ]]; then ok "Linked $link_path"; fi
+  }
+
   install_editor_extensions() {
     [[ "$INSTALL_CODIUM" -eq 1 || "$INSTALL_VSCODE" -eq 1 ]] || return 0
+    if is_system_install; then
+      warn "Skipping per-user editor extension symlinks in --system mode; link as your normal user"
+      return 0
+    fi
     local ver
     ver="$(bench_version)"
     if [[ "$INSTALL_CODIUM" -eq 1 ]]; then
-      info "Installing AITS Bench extension for VSCodium"
-      run_cmd mkdir -p "$HOME/.vscode-oss/extensions"
-      run_cmd ln -sfn "$INSTALL_DIR/studio" "$HOME/.vscode-oss/extensions/aits.aits-bench-$ver"
-      if [[ "$DRY_RUN" -eq 0 ]]; then ok "Linked $HOME/.vscode-oss/extensions/aits.aits-bench-$ver"; fi
+      link_editor_ext "VSCodium" "$HOME/.vscode-oss/extensions" "$ver"
     fi
     if [[ "$INSTALL_VSCODE" -eq 1 ]]; then
-      info "Installing AITS Bench extension for VS Code"
-      run_cmd mkdir -p "$HOME/.vscode/extensions"
-      run_cmd ln -sfn "$INSTALL_DIR/studio" "$HOME/.vscode/extensions/aits.aits-bench-$ver"
-      if [[ "$DRY_RUN" -eq 0 ]]; then ok "Linked $HOME/.vscode/extensions/aits.aits-bench-$ver"; fi
+      link_editor_ext "VS Code" "$HOME/.vscode/extensions" "$ver"
     fi
   }
 
   # --- Config initialization ---
   init_config() {
+    if is_system_install; then
+      info "Skipping per-user config initialization in --system mode (regular users should run 'aits init' as their normal user)"
+      return 0
+    fi
     local cfg_file="$HOME_DIR/config.yml"
     if [[ -f "$cfg_file" ]]; then
       ok "Preserving existing AITS config at $cfg_file"
@@ -564,16 +759,50 @@ EOF
       return 0
     fi
 
+    local q_home q_install q_bin
+    q_home="$(sh_quote "$HOME_DIR")"
+    q_install="$(sh_quote "$INSTALL_DIR")"
+    q_bin="$(sh_quote "$BIN_DIR")"
+
+    if is_system_install; then
+      info "Configuring system-wide shell integration"
+      local sys_profile="/etc/profile.d/aits.sh"
+      local sys_block
+      sys_block="# >>> aits >>>
+export AITS_INSTALL_DIR=${q_install}
+case \":\${PATH}:\" in
+  *:${q_bin}:*) ;;
+  *) export PATH=${q_bin}:\"\${PATH}\" ;;
+esac
+alias aits-up='bash \"\$AITS_INSTALL_DIR/scripts/aits-daemons.sh\" up'
+alias aits-down='bash \"\$AITS_INSTALL_DIR/scripts/aits-daemons.sh\" down'
+alias aits-status='bash \"\$AITS_INSTALL_DIR/scripts/aits-daemons.sh\" status'
+# <<< aits <<<"
+      if [[ -d /etc/profile.d ]]; then
+        if [[ "$DRY_RUN" -eq 1 ]]; then
+          printf '[dry-run] write %s (mode 0644)\n' "$sys_profile"
+        else
+          local tmp
+          tmp="$(mktemp "${TMPDIR:-/tmp}/aits-install.XXXXXX")"
+          AITS_TMP_FILE="$tmp"
+          printf '%s\n' "$sys_block" > "$tmp"
+          chmod 0644 "$tmp"
+          mv "$tmp" "$sys_profile"
+          AITS_TMP_FILE=""
+          ok "Configured system-wide shell integration in $sys_profile (0644)"
+        fi
+      else
+        warn "/etc/profile.d not found; regular users should add $BIN_DIR to PATH and export AITS_INSTALL_DIR=$q_install"
+      fi
+      info "Note: regular users should run 'aits init' (or set AITS_INSTALL_DIR=$q_install) as their normal user."
+      return 0
+    fi
+
     info "Configuring shell integration"
     local active_shell=""
     if [[ -n "${SHELL:-}" ]]; then
       active_shell="$(basename "$SHELL")"
     fi
-
-    local q_home q_install q_bin
-    q_home="$(sh_quote "$HOME_DIR")"
-    q_install="$(sh_quote "$INSTALL_DIR")"
-    q_bin="$(sh_quote "$BIN_DIR")"
 
     local posix_block
     posix_block="# >>> aits >>>

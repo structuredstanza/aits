@@ -1,13 +1,52 @@
 // @ts-check
 'use strict';
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
 const IPV4_RE = /\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b/g;
-const PORT_LIST_RE = /(?:-p|--ports?)\s+([0-9,]+)\b/i;
+const PORT_LIST_RE = /(?:-p|--ports?)(?:\s+|=)([0-9,-]+)\b/i;
 const NDJSON_TAIL_BYTES = 256 * 1024;
+
+/**
+ * Escapes regex metacharacters in a literal string.
+ * @param {string} s
+ * @returns {string}
+ */
+function escapeRegex(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Parses a `-p`/`--ports` port spec (single ports and `start-end` ranges) without truncating ranges.
+ * @param {string} spec
+ * @returns {string[]}
+ */
+function parsePortSpec(spec) {
+  const out = [];
+  for (const part of String(spec || '').split(',')) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const rangeMatch = /^(\d{1,5})-(\d{1,5})$/.exec(trimmed);
+    if (rangeMatch) {
+      const start = Number(rangeMatch[1]);
+      const end = Number(rangeMatch[2]);
+      if (start >= 1 && end <= 65535 && start <= end) {
+        out.push(`${start}-${end}`);
+      }
+      continue;
+    }
+    if (/^\d{1,5}$/.test(trimmed)) {
+      const port = Number(trimmed);
+      if (port >= 1 && port <= 65535) {
+        out.push(String(port));
+      }
+    }
+  }
+  return out;
+}
 
 /**
  * Computes a /24 subnet label for an IPv4 address (or 'DOMAIN / EXTERNAL' for non-IPv4 targets).
@@ -354,10 +393,13 @@ function buildTargetEnvironment(opts = {}) {
         targetKey = ips[0];
         ip = ips[0];
       } else if (node.title) {
-        const hostMatch = /\b([A-Za-z][A-Za-z0-9_-]{1,20}(?:\.[A-Za-z0-9_-]+)*)\b/.exec(node.title);
+        const hostMatch = /\b([A-Za-z][A-Za-z0-9-]{0,62}(?:\.[A-Za-z0-9-]{1,63})+)\b/.exec(node.title);
         if (hostMatch) {
-          targetKey = hostMatch[1];
-          hostname = hostMatch[1];
+          const tld = hostMatch[1].slice(hostMatch[1].lastIndexOf('.') + 1);
+          if (!/^\d+$/.test(tld) && tld.length >= 2) {
+            targetKey = hostMatch[1];
+            hostname = hostMatch[1];
+          }
         }
       }
     }
@@ -414,10 +456,11 @@ function buildTargetEnvironment(opts = {}) {
         ? ev.opsec_noise_score
         : (receipt && typeof receipt.noise_score === 'number' ? receipt.noise_score : 0);
       const verdict = receipt && receipt.verdict ? String(receipt.verdict) : '';
+      const isDeniedOrFailed = verdict.toUpperCase() === 'DENY' || (typeof ev.exit_code === 'number' && ev.exit_code !== 0);
       const mitreIds = receipt && Array.isArray(receipt.mitre_ids) ? receipt.mitre_ids : [];
-      const portMatch = PORT_LIST_RE.exec(cmd);
-      const ports = portMatch ? portMatch[1].split(',').filter(Boolean) : [];
-      const serviceGuess = inferServiceFromCommand(cmd);
+      const portMatch = !isDeniedOrFailed ? PORT_LIST_RE.exec(cmd) : null;
+      const ports = portMatch ? parsePortSpec(portMatch[1]) : [];
+      const serviceGuess = !isDeniedOrFailed ? inferServiceFromCommand(cmd) : '';
 
       // Extract domain\user or domain/user from impacket / netexec commands
       const domMatch = /\b([a-z0-9-]+\.(?:local|lan|corp|internal|ad|lab))\b/i.exec(cmd);
@@ -452,10 +495,21 @@ function buildTargetEnvironment(opts = {}) {
 
   // Link credentials to hosts by domain/notes/service match
   for (const cred of creds) {
+    const notesText = String(cred.notes || '');
+    const notesLow = notesText.toLowerCase();
     for (const host of hostList) {
       const domMatch = cred.domain && host.domain && cred.domain.toLowerCase() === host.domain.toLowerCase();
-      const noteMatch = cred.notes && ((host.ip && cred.notes.includes(host.ip)) || (host.hostname && cred.notes.toLowerCase().includes(host.hostname.toLowerCase())));
-      if (domMatch || noteMatch) {
+      const ipMatch = Boolean(
+        notesText &&
+        host.ip &&
+        new RegExp(`(?<![0-9.])${escapeRegex(host.ip)}(?![0-9.])`).test(notesText)
+      );
+      const hostMatch = Boolean(
+        notesLow &&
+        host.hostname &&
+        new RegExp(`(?<![a-z0-9.-])${escapeRegex(host.hostname.toLowerCase())}(?![a-z0-9.-])`).test(notesLow)
+      );
+      if (domMatch || ipMatch || hostMatch) {
         host.credsCount += 1;
       }
     }
@@ -481,7 +535,7 @@ function buildTargetEnvironment(opts = {}) {
       os: h.os,
       domain: h.domain,
       notes: h.notes,
-      ports: Array.from(h.ports).sort((a, b) => Number(a) - Number(b)),
+      ports: Array.from(h.ports).sort((a, b) => parseInt(a, 10) - parseInt(b, 10) || a.localeCompare(b)),
       services: Array.from(h.services).sort(),
       stages: Array.from(h.stages),
       mitre: Array.from(h.mitre).sort(),
@@ -586,7 +640,12 @@ function collectHistoryCreds(historyPaths) {
     const cList = Array.isArray(data.creds) ? data.creds : [];
     for (const c of cList) {
       if (!c || !c.username) continue;
-      const dedupeKey = `${c.domain || ''}|${c.username}|${c.service || ''}|${Boolean(c.password)}|${Boolean(c.nt_hash)}`;
+      const secretDisc = crypto
+        .createHash('sha256')
+        .update(`${c.password || ''}\0${c.nt_hash || ''}`)
+        .digest('hex')
+        .slice(0, 16);
+      const dedupeKey = `${c.domain || ''}|${c.username}|${c.service || ''}|${Boolean(c.password)}|${Boolean(c.nt_hash)}|${secretDisc}`;
       if (seenCredKeys.has(dedupeKey)) continue;
       seenCredKeys.add(dedupeKey);
       const secret = c.password ? String(c.password) : (c.nt_hash ? String(c.nt_hash) : '');

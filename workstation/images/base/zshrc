@@ -115,7 +115,7 @@ aih() {
         eval "${_out}"
         if [[ -n "${TMUX:-}" ]] && command -v tmux >/dev/null 2>&1; then
           local _v
-          for _v in TARGET IP DOMAIN USER AITS_CRED_ID; do
+          for _v in TARGET IP DOMAIN USER AITS_CRED_ID AITS_PIVOT AITS_SOCKS_ADDR PROXYCHAINS_CONF_FILE KRB5CCNAME; do
             if [[ -n "${(P)_v:-}" ]]; then
               command tmux setenv "${_v}" "${(P)_v}" >/dev/null 2>&1
             else

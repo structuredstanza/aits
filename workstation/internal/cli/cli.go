@@ -722,7 +722,11 @@ func (a *App) cmdStart(ctx context.Context, st Styler, args []string) error {
 			fmt.Fprintf(a.Stdout, "  Workspace: %s -> /workspace\n", meta.WorkspaceHost)
 		}
 		if meta.DesktopEnabled {
-			fmt.Fprintf(a.Stdout, "  Desktop:   http://127.0.0.1:%d/vnc.html (password: %s)\n", meta.DesktopPort, st.Yellow(meta.DesktopPassword))
+			if meta.DesktopPassword != "" {
+				fmt.Fprintf(a.Stdout, "  Desktop:   http://127.0.0.1:%d/vnc.html (password: %s)\n", meta.DesktopPort, st.Yellow(meta.DesktopPassword))
+			} else {
+				fmt.Fprintf(a.Stdout, "  Desktop:   http://127.0.0.1:%d/vnc.html\n", meta.DesktopPort)
+			}
 		}
 	}
 	return nil
@@ -843,17 +847,21 @@ func (a *App) cmdCommit(ctx context.Context, st Styler, args []string) error {
 		ctrName = container.ContainerName(engName)
 	}
 
+	desktopEnabled := info.Labels[container.LabelDesktop] == "true"
+	var changes []string
 	if clean {
 		if !strings.EqualFold(info.State, "running") {
 			return fmt.Errorf("container %s is %s; start it first (`aits start %s`) or pass --clean=false", engName, info.State, engName)
 		}
+		cleanScript := "find /tmp -mindepth 1 -maxdepth 1 ! -name 'tmux-*' ! -name '.X11-unix' ! -name 'runtime-aits' ! -name '.aits.Xauthority' -exec rm -rf -- {} + 2>/dev/null || true; " +
+			"rm -rf /var/tmp/* /var/run/aits/wg0.conf /var/run/aits/desktop.info /var/log/aits/vpn.log /var/log/aits/setup.log /var/log/aits/desktop.log /var/lib/aits/.setup-done /root/.bash_history /root/.zsh_history /root/.local/share/fish/fish_history /var/log/aits/sentinel/* 2>/dev/null || true"
+		if desktopEnabled {
+			cleanScript += "; passwd -l root >/dev/null 2>&1 || true"
+			changes = append(changes, "ENV AITS_DESKTOP_PASSWORD=")
+		}
 		if err := mgr.Runtime.Exec(ctx, runtime.ExecSpec{
 			Container: ctrName,
-			Command: []string{
-				"/bin/sh",
-				"-c",
-				"rm -rf /tmp/* /tmp/.[!.]* /tmp/..?* /var/tmp/* /var/run/aits/wg0.conf /var/log/aits/vpn.log /var/log/aits/setup.log /var/log/aits/desktop.log /var/lib/aits/.setup-done /root/.bash_history /root/.zsh_history /root/.local/share/fish/fish_history /var/log/aits/sentinel/* 2>/dev/null || true",
-			},
+			Command:   []string{"/bin/sh", "-c", cleanScript},
 		}); err != nil {
 			return fmt.Errorf("clean container %s before commit: %w", engName, err)
 		}
@@ -863,6 +871,7 @@ func (a *App) cmdCommit(ctx context.Context, st Styler, args []string) error {
 		Container: ctrName,
 		Image:     targetImage,
 		Message:   message,
+		Changes:   changes,
 	})
 	if err != nil {
 		return err
@@ -1048,9 +1057,8 @@ func (a *App) cmdInfo(ctx context.Context, st Styler, args []string) error {
 	}
 	if info.Labels[container.LabelDesktop] == "true" {
 		port := info.Labels[container.LabelDesktopPort]
-		pass := info.Labels[container.LabelDesktopPass]
 		kv("Desktop URL", fmt.Sprintf("http://127.0.0.1:%s/vnc.html", port))
-		kv("Desktop Pass:", th.Warn(pass))
+		kv("Desktop Auth", "PAM password printed at container start (not stored in labels)")
 	}
 	if info.Labels[container.LabelLog] == "true" {
 		kv("Logging", fmt.Sprintf("%s (/workspace/logs)", info.Labels[container.LabelLogMethod]))

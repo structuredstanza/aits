@@ -11,9 +11,11 @@ import stat
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from pathlib import Path
 from typing import Any, Dict, List, Tuple
+from unittest import mock
 
 SIDECAR_DIR = Path(__file__).resolve().parent
 if str(SIDECAR_DIR) not in sys.path:
@@ -304,6 +306,138 @@ class SidecarServerTests(unittest.TestCase):
         # First chunk starts with first interior token; last chunk ends with last interior token
         self.assertEqual(chunks[0][0][1], 1000)
         self.assertEqual(chunks[-1][0][-2], 2797)
+
+    def test_non_finite_logits_and_allow_nan_false_fail_closed(self) -> None:
+        cfg = server.DEFAULT_HEAD_CONFIGS[server.HEAD_INDIRECT_PI]
+        for bad_logits in (
+            [float("nan"), 1.0],
+            [float("inf"), 0.0],
+            [0.0, float("-inf")],
+        ):
+            risk, conf = server.calibrate_logits(bad_logits, cfg)
+            self.assertEqual(risk, 1.0)
+            self.assertEqual(conf, 1.0)
+            allow, verdict, reason = server.verdict_from_risk(
+                risk, cfg.tau_low, cfg.tau_high, server.HEAD_INDIRECT_PI
+            )
+            self.assertFalse(allow)
+            self.assertEqual(verdict, "DENY")
+            self.assertIn("risk_score", reason)
+
+        allow_nan, verdict_nan, reason_nan = server.verdict_from_risk(
+            float("nan"), cfg.tau_low, cfg.tau_high, server.HEAD_INDIRECT_PI
+        )
+        self.assertFalse(allow_nan)
+        self.assertEqual(verdict_nan, "DENY")
+        self.assertIn("non-finite", reason_nan)
+
+        # Handler fail-closes non-finite backend scores to DENY (1.0) and never emits NaN JSON.
+        class NaNBackend(MockClassifierBackend):
+            def classify(self, head: str, text: str) -> server.ClassificationResult:
+                return server.ClassificationResult(
+                    allow=True,
+                    verdict="ALLOW",
+                    risk_score=float("nan"),
+                    calibrated_confidence=float("inf"),
+                    tau_low=cfg.tau_low,
+                    tau_high=cfg.tau_high,
+                    model="mock-nan.onnx",
+                    latency_ms=0.5,
+                    reason="bad",
+                )
+
+        nan_sock = os.path.join(self.tmpdir.name, "nan-judge.sock")
+        nan_srv = server.ThreadingUnixHTTPServer(nan_sock, NaNBackend(), verbose=False)
+        t = threading.Thread(target=nan_srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True)
+        t.start()
+        try:
+            conn = UnixHTTPConnection(nan_sock)
+            body = json.dumps({"head": server.HEAD_INDIRECT_PI, "text": "hello"}).encode("utf-8")
+            try:
+                conn.request("POST", "/v1/classify", body=body, headers={"Content-Type": "application/json", "Content-Length": str(len(body))})
+                resp = conn.getresponse()
+                raw = resp.read().decode("utf-8")
+            finally:
+                conn.close()
+            self.assertEqual(resp.status, 200)
+            self.assertNotIn("NaN", raw)
+            self.assertNotIn("Infinity", raw)
+            parsed = json.loads(raw)
+            self.assertFalse(parsed["allow"])
+            self.assertEqual(parsed["verdict"], "DENY")
+            self.assertEqual(parsed["risk_score"], 1.0)
+        finally:
+            nan_srv.shutdown()
+            nan_srv.server_close()
+            t.join(timeout=2.0)
+
+    def test_threshold_only_probes_json_does_not_overwrite_deberta(self) -> None:
+        model_dir = Path(self.tmpdir.name) / "models"
+        model_dir.mkdir()
+        for fname in (
+            "deberta-v3-base-pi-int8.onnx",
+            "deberta-v3-base-pi-tokenizer.json",
+            "modernbert-encoder-int8.onnx",
+            "modernbert-tokenizer.json",
+        ):
+            (model_dir / fname).write_bytes(b"stub")
+        (model_dir / "probes.json").write_text(
+            json.dumps(
+                {
+                    server.HEAD_INDIRECT_PI: {
+                        "temperature": 2.5,
+                        "tau_low": 0.41,
+                        "tau_high": 0.72,
+                    },
+                    server.HEAD_COMMAND_NOISE: {
+                        "temperature": 1.8,
+                        "tau_low": 0.30,
+                        "tau_high": 0.60,
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        class FakeOutput:
+            shape = (1, 2)
+
+        class FakeSession:
+            def __init__(self, path: str, **_: Any) -> None:
+                self.path = path
+
+            def get_outputs(self) -> List[FakeOutput]:
+                return [FakeOutput()]
+
+        class FakeTokenizer:
+            def __init__(self, path: str) -> None:
+                self.path = path
+
+            @classmethod
+            def from_file(cls, path: str) -> "FakeTokenizer":
+                return cls(path)
+
+            def no_truncation(self) -> None:
+                return None
+
+        fake_ort = types.SimpleNamespace(
+            SessionOptions=lambda: types.SimpleNamespace(inter_op_num_threads=1, intra_op_num_threads=1),
+            InferenceSession=FakeSession,
+        )
+        fake_tok_mod = types.SimpleNamespace(Tokenizer=FakeTokenizer)
+        fake_np = types.SimpleNamespace()
+
+        with mock.patch.dict(
+            sys.modules,
+            {"numpy": fake_np, "onnxruntime": fake_ort, "tokenizers": fake_tok_mod},
+        ):
+            backend = server.ONNXBackend(model_dir)
+
+        info = backend.models_info()
+        self.assertEqual(info[server.HEAD_INDIRECT_PI]["model"], "deberta-v3-base-pi-int8.onnx")
+        self.assertFalse(info[server.HEAD_INDIRECT_PI]["has_probe"])
+        self.assertEqual(info[server.HEAD_COMMAND_NOISE]["model"], "modernbert-encoder-int8.onnx")
+        self.assertAlmostEqual(info[server.HEAD_COMMAND_NOISE]["tau_low"], 0.30, places=4)
 
 
 if __name__ == "__main__":

@@ -368,6 +368,11 @@ func (m *Manager) BuildRunSpec(opts StartOptions) (*runtime.RunSpec, *Engagement
 	if vpnPath != "" && strings.EqualFold(network, "host") {
 		return nil, nil, errors.New("isolation error: --vpn cannot be combined with --network host (VPN must run in an isolated network namespace)")
 	}
+	// Isolation guard: Desktop noVNC/websockify binds 0.0.0.0 inside the container,
+	// so combining --desktop with --network host would expose it on all host interfaces.
+	if desktopEnabled && strings.EqualFold(network, "host") {
+		return nil, nil, errors.New("isolation error: --desktop cannot be combined with --network host (desktop VNC/noVNC must run in an isolated network namespace)")
+	}
 
 	// Workspace path resolution.
 	var workspaceHost string
@@ -396,6 +401,22 @@ func (m *Manager) BuildRunSpec(opts StartOptions) (*runtime.RunSpec, *Engagement
 		{Source: workspaceHost, Target: "/workspace", ReadOnly: false},
 		{Source: m.Config.Paths.MyResources, Target: "/opt/my-resources", ReadOnly: false},
 		{Source: m.Config.Paths.Resources, Target: "/opt/resources", ReadOnly: true},
+	}
+
+	// Mount host per-engagement sentinel log directory so container traces persist on the host.
+	if sentinelBase := strings.TrimSpace(m.Config.Paths.Sentinel); sentinelBase != "" {
+		sentinelEngDir := filepath.Join(sentinelBase, engName)
+		if err := m.MkdirAll(sentinelEngDir, 0o750); err != nil {
+			return nil, nil, fmt.Errorf("create sentinel directory %s: %w", sentinelEngDir, err)
+		}
+		mounts = append(mounts, runtime.MountSpec{
+			Source:   sentinelEngDir,
+			Target:   "/var/log/aits/sentinel",
+			ReadOnly: false,
+		})
+		if _, exists := env["AITS_SENTINEL_LOG"]; !exists {
+			env["AITS_SENTINEL_LOG"] = "/var/log/aits/sentinel/logs.json"
+		}
 	}
 
 	// Auto-wire host AITS Oracle UDS socket, audit log, and RoE when present under ~/.aits
@@ -523,7 +544,6 @@ func (m *Manager) BuildRunSpec(opts StartOptions) (*runtime.RunSpec, *Engagement
 		env["AITS_DESKTOP_PASSWORD"] = desktopPass
 		labels[LabelDesktop] = "true"
 		labels[LabelDesktopPort] = strconv.Itoa(desktopPort)
-		labels[LabelDesktopPass] = desktopPass
 	}
 
 	// Shell session logging.
@@ -933,10 +953,9 @@ func metaFromContainerInfo(ci *runtime.ContainerInfo) *EngagementMeta {
 		WorkspaceHost:   ci.Labels[LabelWorkspace],
 		ProfileName:     ci.Labels[LabelProfile],
 		GUIMode:         ci.Labels[LabelGUI],
-		DesktopEnabled:  ci.Labels[LabelDesktop] == "true",
-		DesktopPort:     port,
-		DesktopPassword: ci.Labels[LabelDesktopPass],
-		Shell:           ci.Labels[LabelShell],
+		DesktopEnabled: ci.Labels[LabelDesktop] == "true",
+		DesktopPort:    port,
+		Shell:          ci.Labels[LabelShell],
 	}
 }
 

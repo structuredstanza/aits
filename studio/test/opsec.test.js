@@ -968,3 +968,171 @@ test('OpsecClient.setHalt and BenchCore toggleHalt sync halted state, call kill_
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('C13: toggleHalt(true) enforces hard local block in standalone mode, after /oracle off, and when setHalt throws', async () => {
+  // 1. Standalone mode (no Oracle configured)
+  const tmpStandalone = fs.mkdtempSync(path.join(os.tmpdir(), 'aits-bench-halt-standalone-'));
+  try {
+    const execCalls = [];
+    const core = new BenchCore({
+      aitsHome: tmpStandalone,
+      storageDir: tmpStandalone,
+      opsecSocket: '',
+      listContainers: async () => [{ name: 'aits-kali', status: 'running' }],
+      mcpBridge: {
+        isRunning: true,
+        callTool: async () => ({ killed: 1 }),
+        execCommand: async (_c, cmd) => {
+          execCalls.push(cmd);
+          return { stdout: 'ok', exit_code: 0 };
+        }
+      },
+      llmRouter: {
+        chat: async () => ({ content: '```bash\nid\n```' })
+      }
+    });
+
+    const sess = core.getActiveRoom().sessions[0];
+    core.store.updateSessionSettings(sess.id, { mode: 'ask', container: 'aits-kali' });
+
+    // Queue an approval before HALT is activated
+    await core.handleMessage({ type: 'runCommand', sessionId: sess.id, command: 'whoami' });
+    const queuedId = Array.from(core.pendingApprovals.keys())[0];
+    assert.ok(queuedId);
+
+    // Activate HALT in standalone mode
+    await core.handleMessage({ type: 'toggleHalt', halted: true, reason: 'standalone panic' });
+    assert.equal(core.buildStateSnapshot().oracle.halted, true);
+
+    // Subsequent approveCommand, runCommand, and sendPrompt (even in bypass mode) must all block locally
+    await core.handleMessage({ type: 'approveCommand', approvalId: queuedId });
+    await core.handleMessage({ type: 'runCommand', sessionId: sess.id, command: 'uname -a' });
+    core.store.updateSessionSettings(sess.id, { mode: 'bypass' });
+    await core.handleMessage({ type: 'sendPrompt', sessionId: sess.id, prompt: 'run id' });
+
+    assert.equal(execCalls.length, 0, 'HALT must block approveCommand, runCommand, and sendPrompt in standalone mode');
+  } finally {
+    fs.rmSync(tmpStandalone, { recursive: true, force: true });
+  }
+
+  // 2. After /oracle off + when opsecClient.setHalt(true) throws + syncOracleStatus must NOT clear halted
+  const tmpOracle = fs.mkdtempSync(path.join(os.tmpdir(), 'aits-bench-halt-err-'));
+  const srv = await startMockUdsServer((req, _body, res) => {
+    if (req.url === '/v1/halt' && req.method === 'POST') {
+      res.writeHead(500, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'halt endpoint failed' }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.url === '/v1/status' && req.method === 'GET') {
+      res.end(JSON.stringify({
+        status: 'ok',
+        oracle_enabled: false,
+        posture: 'stealth',
+        vpn_ok: true,
+        kb_rule_count: 10,
+        judge_enabled: false,
+        roe_loaded: true,
+        halted: false,
+        halt_reason: ''
+      }));
+      return;
+    }
+    if (req.url && req.url.startsWith('/v1/approvals?status=pending')) {
+      res.end(JSON.stringify({ approvals: [] }));
+      return;
+    }
+    res.end('{}');
+  });
+
+  try {
+    const client = new OpsecClient({ socketPath: srv.socketPath });
+    const execCalls = [];
+    const core = new BenchCore({
+      aitsHome: tmpOracle,
+      storageDir: tmpOracle,
+      opsecClient: client,
+      listContainers: async () => [{ name: 'aits-kali', status: 'running' }],
+      mcpBridge: {
+        isRunning: false,
+        execCommand: async (_c, cmd) => {
+          execCalls.push(cmd);
+          return { stdout: 'ok', exit_code: 0 };
+        }
+      },
+      llmRouter: {
+        chat: async () => ({ content: '```bash\nwhoami\n```' }),
+        setOracleEnabled() {}
+      }
+    });
+
+    const sess = core.getActiveRoom().sessions[0];
+    core.store.updateSessionSettings(sess.id, { mode: 'auto', container: 'aits-kali' });
+
+    // Disable Oracle via /oracle off first
+    await core.handleMessage({ type: 'sendPrompt', sessionId: sess.id, prompt: '/oracle off' });
+    assert.equal(core.oracleState.oracleEnabled, false);
+
+    // Queue an approval in ask mode while unhalted
+    core.store.updateSessionSettings(sess.id, { mode: 'ask' });
+    await core.handleMessage({ type: 'runCommand', sessionId: sess.id, command: 'pwd' });
+    const queuedId = Array.from(core.pendingApprovals.keys())[0];
+    assert.ok(queuedId);
+
+    // toggleHalt(true) hits HTTP 500 -> opsecClient.setHalt throws -> local halt override engages
+    await core.handleMessage({ type: 'toggleHalt', halted: true, reason: 'uds halt error fallback' });
+    assert.equal(core.oracleState.halted, true);
+    assert.equal(core.oracleState.haltReason, 'uds halt error fallback');
+
+    // syncOracleStatus() and /oracle status returning { halted: false } must NOT clear local halt!
+    await core.syncOracleStatus();
+    assert.equal(core.oracleState.halted, true, 'syncOracleStatus() must not clear local halt override');
+
+    await core.handleMessage({ type: 'sendPrompt', sessionId: sess.id, prompt: '/oracle status' });
+    assert.equal(core.oracleState.halted, true, '/oracle status must not clear local halt override');
+
+    // Subsequent execution paths remain hard-blocked even with oracleEnabled=false and mode=bypass
+    core.store.updateSessionSettings(sess.id, { mode: 'bypass' });
+    await core.handleMessage({ type: 'approveCommand', approvalId: queuedId });
+    await core.handleMessage({ type: 'runCommand', sessionId: sess.id, command: 'id' });
+    await core.handleMessage({ type: 'sendPrompt', sessionId: sess.id, prompt: 'run whoami' });
+
+    assert.equal(execCalls.length, 0, 'HALT must enforce hard local block after /oracle off and setHalt failure');
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpOracle, { recursive: true, force: true });
+  }
+});
+
+test('H5.3: OpsecClient.screen() fails closed (blocked: true) on ASK and lowercase deny verdicts', async () => {
+  let payload = { blocked: false, verdict: 'ALLOW', reason: '' };
+  const srv = await startMockUdsServer((req, _body, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.url === '/v1/screen') {
+      res.end(JSON.stringify(payload));
+      return;
+    }
+    res.end('{}');
+  });
+
+  try {
+    const client = new OpsecClient({ socketPath: srv.socketPath });
+
+    payload = { blocked: false, verdict: 'ASK', reason: 'suspicious payload' };
+    const askRes = await client.screen('indirect_prompt_injection', 'maybe prompt injection');
+    assert.equal(askRes.blocked, true);
+    assert.equal(askRes.verdict, 'ASK');
+
+    payload = { blocked: false, verdict: 'deny', reason: 'lowercase deny' };
+    const denyRes = await client.screen('indirect_prompt_injection', 'evil payload');
+    assert.equal(denyRes.blocked, true);
+    assert.equal(denyRes.verdict, 'DENY');
+
+    payload = { blocked: false, verdict: 'ALLOW', reason: '' };
+    const allowRes = await client.screen('indirect_prompt_injection', 'benign output');
+    assert.equal(allowRes.blocked, false);
+    assert.equal(allowRes.verdict, 'ALLOW');
+  } finally {
+    await srv.close();
+  }
+});

@@ -9,7 +9,8 @@ BIN_DIR="${AITS_BIN_DIR:-$ROOT_DIR/bin}"
 IMG="${AITS_E2E_IMAGE:-aits/base:latest}"
 ENG_NAME="e2e-$$-$(date +%s)"
 CTR="aits-${ENG_NAME}"
-TMP="$(mktemp -d /tmp/aits-e2e-XXXXXX)"
+TMP_BASE="${TMPDIR:-/tmp}"
+TMP="$(mktemp -d "${TMP_BASE%/}/aits-e2e-XXXXXX")"
 
 ORACLE_PID=""
 WEB_PID=""
@@ -93,7 +94,8 @@ for _ in $(seq 1 50); do
   sleep 0.1
 done
 [[ -S "$TMP/opsec.sock" ]] || fail "aits-oracle socket failed to start (see $TMP/oracle.log)"
-[[ "$(stat -c '%a' "$TMP/opsec.sock")" == "600" ]] || fail "opsec.sock permissions are not 0600"
+sock_mode="$(stat -c '%a' "$TMP/opsec.sock" 2>/dev/null || stat -f '%Lp' "$TMP/opsec.sock" 2>/dev/null || true)"
+[[ "$sock_mode" == "600" ]] || fail "opsec.sock permissions are not 0600 (got: ${sock_mode:-unknown})"
 
 log "2/7 Verifying aits-oracle evaluate (ALLOW/ASK/DENY) and scrub/rehydrate..."
 allow_json="$("$BIN_DIR/aits-oracle" evaluate --socket "$TMP/opsec.sock" --command 'nmap -sS -T2 -p 22,80,443 10.10.20.14' --json)"
@@ -249,24 +251,30 @@ HOME="$TMP/bench-home" node "$ROOT_DIR/studio/bin/aits-bench-web.js" \
 WEB_PID=$!
 
 python3 - "$WEB_PORT" <<'PY'
-import http.client, json, sys, time
+import http.client, json, re, sys, time
 
 port = int(sys.argv[1])
 host_hdr = f"127.0.0.1:{port}"
+index_html = ""
 
 for _ in range(50):
     try:
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=2)
         conn.request("GET", "/", headers={"Host": host_hdr})
         resp = conn.getresponse()
-        resp.read()
+        body = resp.read().decode("utf-8", errors="replace")
         conn.close()
         if resp.status == 200:
+            index_html = body
             break
     except OSError:
         time.sleep(0.1)
 else:
     raise AssertionError("aits-bench-web failed to listen")
+
+m = re.search(r'<meta\s+name="aits-bench-token"\s+content="([^"]+)"', index_html)
+assert m, "missing aits-bench-token meta tag in GET / HTML"
+token = m.group(1)
 
 # 1. Evil Origin -> 403
 c1 = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
@@ -274,6 +282,7 @@ c1.request("POST", "/api/message", body=json.dumps({"type": "ready"}), headers={
     "Host": host_hdr,
     "Origin": "https://evil.example",
     "Content-Type": "application/json",
+    "X-Aits-Token": token,
 })
 r1 = c1.getresponse()
 r1.read()
@@ -286,6 +295,7 @@ c2.request("POST", "/api/message", body=json.dumps({"type": "ready"}), headers={
     "Host": host_hdr,
     "Origin": f"http://{host_hdr}",
     "Content-Type": "application/json",
+    "X-Aits-Token": token,
 })
 r2 = c2.getresponse()
 body2 = r2.read().decode("utf-8")

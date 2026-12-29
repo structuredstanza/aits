@@ -47,7 +47,7 @@ DEFAULT_TAU_HIGH = 0.65
 MAX_TOKENS = 512
 CHUNK_TOKENS = 384
 CHUNK_STRIDE = 256
-MAX_CHUNKS = 4
+MAX_CHUNKS = 6
 MAX_REQUEST_BYTES = 1024 * 1024  # 1 MiB
 
 
@@ -198,20 +198,26 @@ def calibrate_logits(
     config: ThresholdConfig,
 ) -> Tuple[float, float]:
     """Apply temperature scaling and return (risk_score, calibrated_confidence)."""
-    temp = config.temperature if config.temperature > 0 else 1.0
+    if not logits:
+        raise ValueError("Empty logits vector")
+    if any(not math.isfinite(v) for v in logits):
+        return 1.0, 1.0
+    temp = config.temperature if (math.isfinite(config.temperature) and config.temperature > 0) else 1.0
     if len(logits) == 1:
         risk = _sigmoid(logits[0] / temp)
         conf = max(risk, 1.0 - risk)
+        if not math.isfinite(risk) or not math.isfinite(conf):
+            return 1.0, 1.0
         return risk, conf
-    if len(logits) >= 2:
-        scaled = [v / temp for v in logits]
-        probs = _softmax(scaled)
-        # Convention: index 1 is positive/risk class for binary; for >2 classes,
-        # risk is 1 - P(class 0) (non-benign probability).
-        risk = probs[1] if len(probs) == 2 else max(0.0, min(1.0, 1.0 - probs[0]))
-        conf = max(probs)
-        return risk, conf
-    raise ValueError("Empty logits vector")
+    scaled = [v / temp for v in logits]
+    probs = _softmax(scaled)
+    # Convention: index 1 is positive/risk class for binary; for >2 classes,
+    # risk is 1 - P(class 0) (non-benign probability).
+    risk = probs[1] if len(probs) == 2 else max(0.0, min(1.0, 1.0 - probs[0]))
+    conf = max(probs)
+    if not math.isfinite(risk) or not math.isfinite(conf):
+        return 1.0, 1.0
+    return risk, conf
 
 
 def verdict_from_risk(
@@ -221,6 +227,8 @@ def verdict_from_risk(
     head: str,
 ) -> Tuple[bool, str, str]:
     """Map calibrated risk_score to (allow, verdict, reason) via Conformal Risk Control."""
+    if not math.isfinite(risk_score):
+        return False, "DENY", f"{head}: non-finite risk_score (fail-closed)"
     if risk_score < tau_low:
         return True, "ALLOW", f"{head}: risk_score {risk_score:.4f} < tau_low {tau_low:.4f}"
     if risk_score < tau_high:
@@ -268,7 +276,10 @@ class ONNXBackend:
             import numpy as np  # noqa: F401
             import onnxruntime as ort
             from tokenizers import Tokenizer
-        except ImportError:
+        except ImportError as exc:
+            sys.stderr.write(
+                f"[sidecar] warning: ONNX runtime/tokenizer dependencies unavailable ({exc}); running fail-closed with zero loaded heads\n"
+            )
             return
 
         sess_opts = ort.SessionOptions()
@@ -307,18 +318,23 @@ class ONNXBackend:
 
             for head in VALID_HEADS:
                 probe = probes.get(head)
-                if probe is not None or (
+                has_weight = isinstance(probe, dict) and probe.get("weight") is not None
+                if has_weight or (
                     head != HEAD_INDIRECT_PI and self._is_direct_classifier(mb_session)
                 ):
                     self._sessions[head] = mb_session
                     self._tokenizers[head] = mb_tok
                     self._model_names[head] = mb_model_path.name
-                    if probe is not None:
+                    if has_weight:
                         self._probes[head] = probe
+                    if isinstance(probe, dict):
+                        cur_cfg = self._configs.get(
+                            head, DEFAULT_HEAD_CONFIGS.get(head, ThresholdConfig())
+                        )
                         self._configs[head] = ThresholdConfig(
-                            temperature=float(probe.get("temperature", 1.0)),
-                            tau_low=float(probe.get("tau_low", DEFAULT_TAU_LOW)),
-                            tau_high=float(probe.get("tau_high", DEFAULT_TAU_HIGH)),
+                            temperature=float(probe.get("temperature", cur_cfg.temperature)),
+                            tau_low=float(probe.get("tau_low", cur_cfg.tau_low)),
+                            tau_high=float(probe.get("tau_high", cur_cfg.tau_high)),
                         )
 
     @staticmethod
@@ -448,9 +464,14 @@ class ONNXBackend:
                 logits = [float(x) for x in np.ravel(raw[idx_c] if raw.ndim >= 2 else raw)]
 
             c_risk, c_conf = calibrate_logits(logits, cfg)
+            if not math.isfinite(c_risk) or not math.isfinite(c_conf):
+                best_risk, best_conf = 1.0, 1.0
+                break
             if c_risk > best_risk:
                 best_risk, best_conf = c_risk, c_conf
 
+        if best_risk < 0.0 or not math.isfinite(best_risk) or not math.isfinite(best_conf):
+            best_risk, best_conf = 1.0, 1.0
         risk_score, conf = best_risk, best_conf
         allow, verdict, reason = verdict_from_risk(risk_score, cfg.tau_low, cfg.tau_high, head)
         latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -499,7 +520,7 @@ class SidecarHTTPHandler(http.server.BaseHTTPRequestHandler):
             sys.stderr.write(f"[sidecar] {format % args}\n")
 
     def _send_json(self, status_code: int, payload: Dict[str, Any]) -> None:
-        body = json.dumps(payload, separators=(",", ":")).encode("utf-8")
+        body = json.dumps(payload, separators=(",", ":"), allow_nan=False).encode("utf-8")
         self.send_response(status_code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
@@ -606,6 +627,18 @@ class SidecarHTTPHandler(http.server.BaseHTTPRequestHandler):
             )
             return
 
+        if not math.isfinite(result.risk_score) or not math.isfinite(result.calibrated_confidence):
+            elapsed = (time.perf_counter() - t0) * 1000.0
+            self._send_json(
+                200,
+                _fail_closed_payload(
+                    f"{head}: non-finite inference score (fail-closed)",
+                    head=head,
+                    model=result.model,
+                    latency_ms=elapsed,
+                ),
+            )
+            return
         self._send_json(200, result.to_dict())
 
 

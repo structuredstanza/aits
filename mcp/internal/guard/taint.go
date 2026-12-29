@@ -41,17 +41,59 @@ func ComputeTaintID(container, tool, output string) string {
 // TaintTracker is a thread-safe per-agent and session-level registry of untrusted output taint records.
 // shortcut: in-memory taint tracker clears on aits-mcp restart; upgrade to persistent session store if long-lived cross-restart agent sessions are required.
 type TaintTracker struct {
-	mu             sync.RWMutex
-	records        map[string][]TaintRecord
-	agentOrder     []string
-	sessionRecords []TaintRecord
+	mu              sync.RWMutex
+	records         map[string][]TaintRecord
+	agentOrder      []string
+	sessionRecords  []TaintRecord
+	overflowRecords []TaintRecord
+	sessions        map[string][]TaintRecord
+	sessionOrder    []string
+	sessionOverflow []TaintRecord
 }
 
 // NewTaintTracker constructs an empty session taint tracker.
 func NewTaintTracker() *TaintTracker {
 	return &TaintTracker{
-		records: make(map[string][]TaintRecord),
+		records:  make(map[string][]TaintRecord),
+		sessions: make(map[string][]TaintRecord),
 	}
+}
+
+func recordBoundedLRU(m map[string][]TaintRecord, order *[]string, overflow *[]TaintRecord, key string, rec TaintRecord) {
+	if _, exists := m[key]; exists {
+		*order = touchLRU(*order, key)
+	} else {
+		for len(m) >= maxTrackedAgents && len(*order) > 0 {
+			evictIdx := 0
+			for i, candidate := range *order {
+				if len(m[candidate]) == 0 {
+					evictIdx = i
+					break
+				}
+			}
+			victim := (*order)[evictIdx]
+			*order = append((*order)[:evictIdx], (*order)[evictIdx+1:]...)
+			if evicted := m[victim]; len(evicted) > 0 {
+				for _, er := range evicted {
+					*overflow = appendCapped(*overflow, er, maxTaintRecordsPerAgent)
+				}
+			}
+			delete(m, victim)
+		}
+		*order = append(*order, key)
+	}
+	m[key] = appendCapped(m[key], rec, maxTaintRecordsPerAgent)
+}
+
+func touchLRU(order []string, key string) []string {
+	for i, id := range order {
+		if id == key {
+			copy(order[i:], order[i+1:])
+			order[len(order)-1] = key
+			return order
+		}
+	}
+	return append(order, key)
 }
 
 // Record stores a taint observation for agentID, evicting the oldest record if over the per-agent cap
@@ -73,31 +115,52 @@ func (t *TaintTracker) Record(agentID, container, tool, output, screenStatus str
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if _, exists := t.records[norm]; exists {
-		t.touchAgentLocked(norm)
-	} else {
-		for len(t.records) >= maxTrackedAgents && len(t.agentOrder) > 0 {
-			oldest := t.agentOrder[0]
-			t.agentOrder = t.agentOrder[1:]
-			delete(t.records, oldest)
-		}
-		t.agentOrder = append(t.agentOrder, norm)
-	}
-
-	t.records[norm] = appendCapped(t.records[norm], rec, maxTaintRecordsPerAgent)
+	recordBoundedLRU(t.records, &t.agentOrder, &t.overflowRecords, norm, rec)
 	t.sessionRecords = appendCapped(t.sessionRecords, rec, maxTaintRecordsPerAgent)
 	return rec
 }
 
-func (t *TaintTracker) touchAgentLocked(norm string) {
-	for i, id := range t.agentOrder {
-		if id == norm {
-			copy(t.agentOrder[i:], t.agentOrder[i+1:])
-			t.agentOrder[len(t.agentOrder)-1] = norm
-			return
-		}
+// RecordSession binds rec to an HTTP client/session scope so agent_id rotation within the
+// same HTTP session cannot shed accrued taint while distinct HTTP sessions stay isolated.
+func (t *TaintTracker) RecordSession(sessionKey string, rec TaintRecord) {
+	if t == nil || strings.TrimSpace(sessionKey) == "" {
+		return
 	}
-	t.agentOrder = append(t.agentOrder, norm)
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.sessions == nil {
+		t.sessions = make(map[string][]TaintRecord)
+	}
+	recordBoundedLRU(t.sessions, &t.sessionOrder, &t.sessionOverflow, sessionKey, rec)
+}
+
+// SessionKeyTaintIDs returns active taint IDs bound to sessionKey (or overflow if evicted).
+func (t *TaintTracker) SessionKeyTaintIDs(sessionKey string) []string {
+	if t == nil || strings.TrimSpace(sessionKey) == "" {
+		return []string{}
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if list, ok := t.sessions[sessionKey]; ok {
+		return extractTaintIDs(list)
+	}
+	return extractTaintIDs(t.sessionOverflow)
+}
+
+// SessionKeyRecords returns active taint records bound to sessionKey (or overflow if evicted).
+func (t *TaintTracker) SessionKeyRecords(sessionKey string) []TaintRecord {
+	if t == nil || strings.TrimSpace(sessionKey) == "" {
+		return []TaintRecord{}
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	list, ok := t.sessions[sessionKey]
+	if !ok {
+		list = t.sessionOverflow
+	}
+	out := make([]TaintRecord, len(list))
+	copy(out, list)
+	return out
 }
 
 func appendCapped(list []TaintRecord, rec TaintRecord, limit int) []TaintRecord {
@@ -110,6 +173,7 @@ func appendCapped(list []TaintRecord, rec TaintRecord, limit int) []TaintRecord 
 }
 
 // TaintIDs returns a copy of active taint IDs for agentID.
+// If agentID was evicted or is unknown after a tainted eviction overflow, returns sticky overflow taint IDs.
 func (t *TaintTracker) TaintIDs(agentID string) []string {
 	if t == nil {
 		return []string{}
@@ -117,7 +181,10 @@ func (t *TaintTracker) TaintIDs(agentID string) []string {
 	norm := NormalizeAgentID(agentID)
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return extractTaintIDs(t.records[norm])
+	if list, ok := t.records[norm]; ok {
+		return extractTaintIDs(list)
+	}
+	return extractTaintIDs(t.overflowRecords)
 }
 
 // SessionTaintIDs returns a copy of active taint IDs recorded across the entire MCP server session.
@@ -130,7 +197,7 @@ func (t *TaintTracker) SessionTaintIDs() []string {
 	return extractTaintIDs(t.sessionRecords)
 }
 
-// Records returns a copy of taint records for agentID.
+// Records returns a copy of taint records for agentID (falling back to sticky overflow records if evicted/unknown).
 func (t *TaintTracker) Records(agentID string) []TaintRecord {
 	if t == nil {
 		return []TaintRecord{}
@@ -138,7 +205,10 @@ func (t *TaintTracker) Records(agentID string) []TaintRecord {
 	norm := NormalizeAgentID(agentID)
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	list := t.records[norm]
+	list, ok := t.records[norm]
+	if !ok {
+		list = t.overflowRecords
+	}
 	out := make([]TaintRecord, len(list))
 	copy(out, list)
 	return out
@@ -156,7 +226,7 @@ func (t *TaintTracker) SessionRecords() []TaintRecord {
 	return out
 }
 
-// IsTainted reports whether agentID has any recorded taint observations.
+// IsTainted reports whether agentID has any recorded (or sticky overflow) taint observations.
 func (t *TaintTracker) IsTainted(agentID string) bool {
 	if t == nil {
 		return false
@@ -164,7 +234,10 @@ func (t *TaintTracker) IsTainted(agentID string) bool {
 	norm := NormalizeAgentID(agentID)
 	t.mu.RLock()
 	defer t.mu.RUnlock()
-	return len(t.records[norm]) > 0
+	if list, ok := t.records[norm]; ok {
+		return len(list) > 0
+	}
+	return len(t.overflowRecords) > 0
 }
 
 // IsSessionTainted reports whether any caller in this server session has recorded taint observations.

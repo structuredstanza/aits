@@ -584,6 +584,14 @@ func cmdScrub(args []string) int {
 		return 1
 	}
 
+	pol := roe.CloudLLMPolicy(strings.ToLower(strings.TrimSpace(*policy)))
+	switch pol {
+	case "", roe.CloudPolicyLocalOnly, roe.CloudPolicyPseudonymize, roe.CloudPolicyRedactOnly:
+	default:
+		fmt.Fprintf(os.Stderr, "error: invalid --policy %q (must be pseudonymize, redact_only, or local_only)\n", *policy)
+		return 2
+	}
+
 	text, err := readTextInput(*input, fs.Args())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error reading input: %v\n", err)

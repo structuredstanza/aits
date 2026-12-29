@@ -18,6 +18,7 @@ const (
 	DefaultInterval      = 2 * time.Second
 	DefaultWindow        = 60 * time.Second
 	DefaultAlertCooldown = 30 * time.Second
+	maxTrackedEntries    = 4096
 )
 
 // SensitivePorts are high-telemetry AD, lateral movement, and exfil/recon destination ports.
@@ -130,42 +131,89 @@ func (c *Collector) Run(ctx context.Context) {
 	}
 }
 
+type pollSample struct {
+	name    string
+	pid     int
+	sockets []SocketEntry
+	sockErr error
+	rx      uint64
+	tx      uint64
+	devOK   bool
+}
+
 // PollOnce discovers active managed containers and updates rolling 60s metrics.
 func (c *Collector) PollOnce(ctx context.Context) {
-	targets, err := c.listContainers(ctx)
-	if err != nil {
-		return
-	}
 	now := c.now().UTC()
 	cutoff := now.Add(-c.window)
 
-	activeNames := make(map[string]bool, len(targets))
-	var pendingAlerts []ContainerMetrics
+	targets, err := c.listContainers(ctx)
+	if err != nil {
+		// Still expire stale 60s entries (including OOS IPs) when container listing transiently fails.
+		c.mu.Lock()
+		for name, st := range c.states {
+			pruneStringMap(st.destIPs, cutoff)
+			prunePortMap(st.destPorts, cutoff)
+			pruneStringMap(st.conns, cutoff)
+			pruneStringMap(st.sensConns, cutoff)
+			pruneStringMap(st.oosIPs, cutoff)
+			oos := sortedKeys(st.oosIPs)
+			m := st.metrics
+			m.Container = name
+			m.UniqueDestIPs60s = len(st.destIPs)
+			m.UniqueDestPorts60s = len(st.destPorts)
+			m.ActiveSYNSent = 0
+			m.NewConns60s = len(st.conns)
+			m.SensitivePortHits60s = len(st.sensConns)
+			m.OutOfScopeIPs = oos
+			scoreMetrics(&m)
+			st.metrics = m
+		}
+		c.mu.Unlock()
+		return
+	}
 
-	c.mu.Lock()
+	// Read /proc outside c.mu so slow filesystem I/O never stalls readers of ContainerNoise/Snapshot.
+	samples := make([]pollSample, 0, len(targets))
 	for _, tgt := range targets {
 		name := strings.TrimSpace(tgt.Name)
 		if name == "" || tgt.PID <= 0 {
 			continue
 		}
-		activeNames[name] = true
-		st, exists := c.states[name]
-		if !exists || st.pid != tgt.PID {
+		sockets, sockErr := ReadProcNetSockets(c.procRoot, tgt.PID)
+		rx, tx, devOK := ReadProcNetDev(c.procRoot, tgt.PID)
+		samples = append(samples, pollSample{
+			name:    name,
+			pid:     tgt.PID,
+			sockets: sockets,
+			sockErr: sockErr,
+			rx:      rx,
+			tx:      tx,
+			devOK:   devOK,
+		})
+	}
+
+	activeNames := make(map[string]bool, len(samples))
+	var pendingAlerts []ContainerMetrics
+
+	c.mu.Lock()
+	for _, smp := range samples {
+		activeNames[smp.name] = true
+		st, exists := c.states[smp.name]
+		if !exists || st.pid != smp.pid {
 			st = &containerState{
-				pid:       tgt.PID,
+				pid:       smp.pid,
 				destIPs:   make(map[string]time.Time),
 				destPorts: make(map[uint16]time.Time),
 				conns:     make(map[string]time.Time),
 				sensConns: make(map[string]time.Time),
 				oosIPs:    make(map[string]time.Time),
 			}
-			c.states[name] = st
+			c.states[smp.name] = st
 		}
 
-		sockets, sockErr := ReadProcNetSockets(c.procRoot, tgt.PID)
 		activeSYN := 0
-		if sockErr == nil {
-			for _, s := range sockets {
+		if smp.sockErr == nil {
+			for _, s := range smp.sockets {
 				ipStr := s.RemoteIP.String()
 				st.destIPs[ipStr] = now
 				st.destPorts[s.RemotePort] = now
@@ -191,34 +239,36 @@ func (c *Collector) PollOnce(ctx context.Context) {
 		pruneStringMap(st.sensConns, cutoff)
 		pruneStringMap(st.oosIPs, cutoff)
 
+		capStringMap(st.destIPs, maxTrackedEntries)
+		capPortMap(st.destPorts, maxTrackedEntries)
+		capStringMap(st.conns, maxTrackedEntries)
+		capStringMap(st.sensConns, maxTrackedEntries)
+		capStringMap(st.oosIPs, maxTrackedEntries)
+
 		var rxRate, txRate uint64
-		if rx, tx, ok := ReadProcNetDev(c.procRoot, tgt.PID); ok {
+		if smp.devOK {
 			if st.hasPrevDev {
 				dt := now.Sub(st.prevDevTime).Seconds()
 				if dt > 0.05 {
-					if rx >= st.prevRx {
-						rxRate = uint64(float64(rx-st.prevRx) / dt)
+					if smp.rx >= st.prevRx {
+						rxRate = uint64(float64(smp.rx-st.prevRx) / dt)
 					}
-					if tx >= st.prevTx {
-						txRate = uint64(float64(tx-st.prevTx) / dt)
+					if smp.tx >= st.prevTx {
+						txRate = uint64(float64(smp.tx-st.prevTx) / dt)
 					}
 				}
 			}
 			st.hasPrevDev = true
-			st.prevRx = rx
-			st.prevTx = tx
+			st.prevRx = smp.rx
+			st.prevTx = smp.tx
 			st.prevDevTime = now
 		}
 
-		oos := make([]string, 0, len(st.oosIPs))
-		for ip := range st.oosIPs {
-			oos = append(oos, ip)
-		}
-		sort.Strings(oos)
+		oos := sortedKeys(st.oosIPs)
 
 		m := ContainerMetrics{
-			Container:            name,
-			PID:                  tgt.PID,
+			Container:            smp.name,
+			PID:                  smp.pid,
 			UpdatedAt:            now.Format(time.RFC3339),
 			UniqueDestIPs60s:     len(st.destIPs),
 			UniqueDestPorts60s:   len(st.destPorts),
@@ -361,7 +411,8 @@ func (c *Collector) Summary() Summary {
 
 // ContainerNoise implements eval.TelemetryProvider.
 // When container is specified, it matches exact name or the "aits-<name>" prefix;
-// when container is empty, it returns the highest active runtime noise across all watched containers.
+// when container is empty or unrecognized (fail-closed against spoofed container names),
+// it returns the worst-case runtime noise and OOS IPs across all watched containers.
 func (c *Collector) ContainerNoise(container string) (score int, alerts []string, outOfScope []string) {
 	if c == nil {
 		return 0, nil, nil
@@ -379,16 +430,36 @@ func (c *Collector) ContainerNoise(container string) (score int, alerts []string
 				return st.metrics.RuntimeNoiseScore, append([]string(nil), st.metrics.Alerts...), append([]string(nil), st.metrics.OutOfScopeIPs...)
 			}
 		}
-		return 0, nil, nil
 	}
 
 	var best ContainerMetrics
+	oosSet := make(map[string]struct{})
 	for _, st := range c.states {
-		if st.metrics.RuntimeNoiseScore > best.RuntimeNoiseScore {
-			best = st.metrics
+		m := st.metrics
+		for _, ip := range m.OutOfScopeIPs {
+			oosSet[ip] = struct{}{}
+		}
+		better := false
+		if len(m.OutOfScopeIPs) > 0 && len(best.OutOfScopeIPs) == 0 {
+			better = true
+		} else if (len(m.OutOfScopeIPs) > 0) == (len(best.OutOfScopeIPs) > 0) {
+			if m.RuntimeNoiseScore > best.RuntimeNoiseScore ||
+				(m.RuntimeNoiseScore == best.RuntimeNoiseScore && (best.Container == "" || m.Container < best.Container)) {
+				better = true
+			}
+		}
+		if better {
+			best = m
 		}
 	}
-	return best.RuntimeNoiseScore, append([]string(nil), best.Alerts...), append([]string(nil), best.OutOfScopeIPs...)
+	if len(oosSet) > 0 {
+		outOfScope = make([]string, 0, len(oosSet))
+		for ip := range oosSet {
+			outOfScope = append(outOfScope, ip)
+		}
+		sort.Strings(outOfScope)
+	}
+	return best.RuntimeNoiseScore, append([]string(nil), best.Alerts...), outOfScope
 }
 
 func cloneMetrics(m ContainerMetrics) ContainerMetrics {
@@ -410,6 +481,58 @@ func prunePortMap(m map[uint16]time.Time, cutoff time.Time) {
 		if ts.Before(cutoff) {
 			delete(m, k)
 		}
+	}
+}
+
+func sortedKeys(m map[string]time.Time) []string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func capStringMap(m map[string]time.Time, limit int) {
+	if len(m) <= limit {
+		return
+	}
+	type kv struct {
+		k  string
+		ts time.Time
+	}
+	items := make([]kv, 0, len(m))
+	for k, ts := range m {
+		items = append(items, kv{k, ts})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].ts.Before(items[j].ts)
+	})
+	for i := 0; i < len(items)-limit; i++ {
+		delete(m, items[i].k)
+	}
+}
+
+func capPortMap(m map[uint16]time.Time, limit int) {
+	if len(m) <= limit {
+		return
+	}
+	type kv struct {
+		k  uint16
+		ts time.Time
+	}
+	items := make([]kv, 0, len(m))
+	for k, ts := range m {
+		items = append(items, kv{k, ts})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		return items[i].ts.Before(items[j].ts)
+	})
+	for i := 0; i < len(items)-limit; i++ {
+		delete(m, items[i].k)
 	}
 }
 

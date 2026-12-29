@@ -114,3 +114,88 @@ func TestGenerate_CSVFormulaInjectionAndMaskedCredsAndHTMLXSS(t *testing.T) {
 		t.Errorf("expected HTML-escaped username in report:\n%s", html)
 	}
 }
+
+func TestGenerate_HardeningRedactionCSVSanitizationChainAndTraversal(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. Reject traversal engagement names.
+	for _, bad := range []string{"../evil", "a/b", `a\b`, ".."} {
+		if _, err := Generate(Options{Engagement: bad, BaseDir: tmp}); err == nil {
+			t.Errorf("expected Generate(%q) to fail", bad)
+		}
+	}
+
+	// 2. SanitizeCSVCell protects leading newline and whitespace-prefixed formulas.
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"\n=cmd|'calc'!A0", "'\n=cmd|'calc'!A0"},
+		{"  =SUM(A1:A2)", "'  =SUM(A1:A2)"},
+		{" \t+1+1", "' \t+1+1"},
+		{"safe command", "safe command"},
+	} {
+		if got := SanitizeCSVCell(tc.in); got != tc.want {
+			t.Errorf("SanitizeCSVCell(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	// 3. Redact secrets from ResolvedCommand in soc-deconfliction.csv while preserving port specs;
+	//    also verify ChainValid fails when unchained event precedes a chained event.
+	ws := filepath.Join(tmp, "workspaces", "sec")
+	sent := filepath.Join(tmp, "sentinel", "sec")
+	if err := os.MkdirAll(ws, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(sent, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	histJSON := `{"version":1,"creds":[{"id":"c1","username":"admin","password":"VaultOnlySecret!99"}],"hosts":[]}`
+	if err := os.WriteFile(filepath.Join(ws, ".aits-history.json"), []byte(histJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// First event is unchained, second event has a valid self-hash with empty prev_event_hash -> ChainValid must be false.
+	ev2 := sentinelEvent{
+		EventID:         "ev2",
+		TimestampStart:  "2026-12-29T10:01:00Z",
+		ContainerName:   "aits-sec",
+		ResolvedCommand: `nxc smb 10.0.0.1 -u admin -p 'S3cr3tPass!' -H 31d6cfe0d16ae931b73c59d7e0c089c0`,
+	}
+	h2, err := computeEventHash(ev2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev2.EventHash = h2
+
+	traceLines := strings.Join([]string{
+		`{"event_id":"ev1","timestamp_start":"2026-12-29T10:00:00Z","container_name":"aits-sec","resolved_command":"nmap -p 445,3389 10.0.0.1 && curl -H 'Authorization: Bearer myjwttoken123' https://api.local && evil-tool --custom VaultOnlySecret!99"}`,
+		`{"event_id":"ev2","timestamp_start":"2026-12-29T10:01:00Z","container_name":"aits-sec","resolved_command":"nxc smb 10.0.0.1 -u admin -p 'S3cr3tPass!' -H 31d6cfe0d16ae931b73c59d7e0c089c0","event_hash":"` + h2 + `"}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(sent, "logs.json"), []byte(traceLines), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	outDir := filepath.Join(tmp, "out")
+	sum, err := Generate(Options{Engagement: "sec", Format: "csv", OutDir: outDir, BaseDir: tmp})
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if sum.ChainValid {
+		t.Errorf("expected ChainValid=false when unchained event precedes chained event")
+	}
+
+	csvRaw, err := os.ReadFile(filepath.Join(outDir, "soc-deconfliction.csv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	csvText := string(csvRaw)
+	for _, secret := range []string{"S3cr3tPass!", "31d6cfe0d16ae931b73c59d7e0c089c0", "myjwttoken123", "VaultOnlySecret!99"} {
+		if strings.Contains(csvText, secret) {
+			t.Errorf("soc-deconfliction.csv leaked secret %q:\n%s", secret, csvText)
+		}
+	}
+	if !strings.Contains(csvText, "nmap -p 445,3389 10.0.0.1") {
+		t.Errorf("expected nmap port list preserved in CSV:\n%s", csvText)
+	}
+}

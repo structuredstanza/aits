@@ -122,7 +122,9 @@ func Append(logPath string, ev *Event, hashChain bool, groupGID ...int) error {
 	return nil
 }
 
-// readLastEventHash reads the last non-empty NDJSON line in f and returns its event_hash.
+// readLastEventHash scans backwards from the end of f in O(L) chunks, skipping
+// blank/whitespace lines and recovering past corrupt trailing lines so Append
+// is never permanently wedged.
 func readLastEventHash(f *os.File) (string, error) {
 	info, err := f.Stat()
 	if err != nil {
@@ -134,7 +136,7 @@ func readLastEventHash(f *os.File) (string, error) {
 	}
 
 	const chunkSize int64 = 64 * 1024
-	var buf []byte
+	var pendingRev [][]byte
 	offset := size
 	for offset > 0 {
 		readSize := chunkSize
@@ -146,22 +148,57 @@ func readLastEventHash(f *os.File) (string, error) {
 		if _, err := f.ReadAt(chunk, offset); err != nil && err != io.EOF {
 			return "", err
 		}
-		buf = append(chunk, buf...)
 
-		trimmed := bytes.TrimRight(buf, "\r\n")
-		if len(trimmed) == 0 {
-			continue
+		end := len(chunk)
+		for end > 0 {
+			nl := bytes.LastIndexByte(chunk[:end], '\n')
+			if nl < 0 {
+				pendingRev = append(pendingRev, chunk[:end])
+				end = 0
+				break
+			}
+			line := assembleReversed(chunk[nl+1:end], pendingRev)
+			pendingRev = nil
+			end = nl
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) == 0 {
+				continue
+			}
+			hash, parseErr := parseEventHash(trimmed)
+			if parseErr == nil {
+				return hash, nil
+			}
+			fmt.Fprintf(os.Stderr, "aits-trace: warning: skipping corrupt trailing log line while reading hash chain: %v\n", parseErr)
 		}
-		idx := bytes.LastIndexByte(trimmed, '\n')
-		if idx >= 0 {
-			line := trimmed[idx+1:]
-			return parseEventHash(line)
-		}
-		if offset == 0 {
-			return parseEventHash(trimmed)
+	}
+
+	if len(pendingRev) > 0 {
+		trimmed := bytes.TrimSpace(assembleReversed(nil, pendingRev))
+		if len(trimmed) > 0 {
+			hash, parseErr := parseEventHash(trimmed)
+			if parseErr == nil {
+				return hash, nil
+			}
+			fmt.Fprintf(os.Stderr, "aits-trace: warning: skipping corrupt trailing log line while reading hash chain: %v\n", parseErr)
 		}
 	}
 	return "", nil
+}
+
+func assembleReversed(head []byte, revChunks [][]byte) []byte {
+	if len(revChunks) == 0 {
+		return head
+	}
+	total := len(head)
+	for _, c := range revChunks {
+		total += len(c)
+	}
+	out := make([]byte, 0, total)
+	out = append(out, head...)
+	for i := len(revChunks) - 1; i >= 0; i-- {
+		out = append(out, revChunks[i]...)
+	}
+	return out
 }
 
 func parseEventHash(line []byte) (string, error) {

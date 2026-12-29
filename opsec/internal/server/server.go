@@ -206,7 +206,7 @@ func NewServer(socketPath, version string, ev *eval.Evaluator, sc *scrub.Scrubbe
 	containerMux := http.NewServeMux()
 	containerMux.HandleFunc("/v1/status", s.handleStatus)
 	containerMux.HandleFunc("/v1/telemetry", s.handleTelemetry)
-	containerMux.HandleFunc("/v1/approvals", s.handleApprovals)
+	containerMux.HandleFunc("/v1/approvals", handleContainerForbidden)
 	containerMux.HandleFunc("/v1/kb/search", s.handleKBSearch)
 	containerMux.HandleFunc("/v1/evaluate", s.handleEvaluate)
 	containerMux.HandleFunc("/v1/screen", s.handleScreen)
@@ -237,8 +237,8 @@ func listenUDS(socketPath string) (net.Listener, error) {
 		return nil, fmt.Errorf("create socket dir %s: %w", dir, err)
 	}
 	if fi, err := os.Lstat(socketPath); err == nil {
-		if fi.IsDir() {
-			return nil, fmt.Errorf("socket path %s is a directory", socketPath)
+		if fi.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("refusing to remove non-socket path %s (mode %s)", socketPath, fi.Mode())
 		}
 		if err := os.Remove(socketPath); err != nil {
 			return nil, fmt.Errorf("remove stale socket %s: %w", socketPath, err)
@@ -285,8 +285,13 @@ func (s *Server) Serve(ctx context.Context) error {
 			return err
 		}
 	}
+	serveCtx, cancelServe := context.WithCancel(ctx)
+	defer cancelServe()
+
+	watchDone := make(chan struct{})
 	go func() {
-		<-ctx.Done()
+		defer close(watchDone)
+		<-serveCtx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 		defer cancel()
 		_ = s.Shutdown(shutCtx)
@@ -294,6 +299,8 @@ func (s *Server) Serve(ctx context.Context) error {
 
 	if s.containerListener == nil {
 		err := s.httpServer.Serve(s.listener)
+		cancelServe()
+		<-watchDone
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
@@ -306,10 +313,13 @@ func (s *Server) Serve(ctx context.Context) error {
 
 	var firstErr error
 	for i := 0; i < 2; i++ {
-		if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) && firstErr == nil {
+		err := <-errCh
+		if err != nil && !errors.Is(err, http.ErrServerClosed) && firstErr == nil {
 			firstErr = err
 		}
+		cancelServe()
 	}
+	<-watchDone
 	return firstErr
 }
 
@@ -344,10 +354,22 @@ func (s *Server) handleEvaluate(w http.ResponseWriter, r *http.Request) {
 	}
 	var req eval.Request
 	if err := decodeJSON(r.Body, &req); err != nil {
-		resp := s.Evaluator.Evaluate(eval.Request{Caller: "invalid-json"})
-		resp.Verdict = eval.VerdictDeny
-		resp.Reason = fmt.Sprintf("fail-closed: malformed evaluate request: %v", err)
-		writeJSON(w, http.StatusBadRequest, resp)
+		now := time.Now().UTC()
+		decID := fmt.Sprintf("dec-badreq-%d", now.UnixNano())
+		receipt := eval.DecisionReceipt{
+			DecisionID: decID,
+			Timestamp:  now.Format(time.RFC3339Nano),
+			Caller:     "invalid-json",
+			Verdict:    eval.VerdictDeny,
+		}
+		receipt.ReceiptHash = eval.ComputeReceiptHash(receipt, "")
+		writeJSON(w, http.StatusBadRequest, eval.Response{
+			Verdict:    eval.VerdictDeny,
+			Stage:      "decode",
+			DecisionID: decID,
+			Reason:     fmt.Sprintf("fail-closed: malformed evaluate request: %v", err),
+			Receipt:    receipt,
+		})
 		return
 	}
 	resp := s.Evaluator.Evaluate(req)

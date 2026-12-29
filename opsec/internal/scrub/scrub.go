@@ -88,16 +88,25 @@ type Scrubber struct {
 	secretCache     map[[32]byte]string // in-memory per-run dedup only (hashed, capped), never written to disk
 }
 
-const maxSecretCacheEntries = 4096
+const (
+	maxSecretCacheEntries   = 4096
+	maxDynRegexCacheEntries = 2048
+)
 
 // New initializes a Scrubber, loading any existing pseudonym map and optional aits-hist context.
 func New(opts Options) (*Scrubber, error) {
-	policy := opts.Policy
+	policy := roe.CloudLLMPolicy(strings.ToLower(strings.TrimSpace(string(opts.Policy))))
 	if policy == "" && opts.RoE != nil {
-		policy = opts.RoE.CloudLLMPolicy
+		policy = roe.CloudLLMPolicy(strings.ToLower(strings.TrimSpace(string(opts.RoE.CloudLLMPolicy))))
 	}
 	if policy == "" {
 		policy = roe.CloudPolicyPseudonymize
+	}
+	switch policy {
+	case roe.CloudPolicyLocalOnly, roe.CloudPolicyPseudonymize, roe.CloudPolicyRedactOnly:
+	default:
+		// Fail closed on unrecognized policy values instead of silently allowing egress.
+		policy = roe.CloudPolicyLocalOnly
 	}
 
 	s := &Scrubber{
@@ -634,6 +643,10 @@ func (s *Scrubber) Scrub(text string) Result {
 
 	// 5. Reversible pseudonymization (when policy == pseudonymize)
 	mapDirty := false
+	var mapSnapshot *mapData
+	if s.policy == roe.CloudPolicyPseudonymize && s.mapPath != "" {
+		mapSnapshot = cloneMapData(s.data)
+	}
 	if s.policy == roe.CloudPolicyPseudonymize {
 		// 5a. Client names (longest first, case-insensitive)
 		clients := append([]string(nil), s.knownClients...)
@@ -642,7 +655,7 @@ func (s *Scrubber) Scrub(text string) Result {
 			if strings.TrimSpace(client) == "" {
 				continue
 			}
-			re := s.compiledDynRegex(`(?i)\b` + regexp.QuoteMeta(client) + `\b`)
+			re := s.compiledDynRegex(wordBoundPattern(client, true))
 			out = re.ReplaceAllStringFunc(out, func(m string) string {
 				alias := s.aliasUnlocked("CLIENT", strings.ToLower(client), client)
 				mapDirty = true
@@ -796,6 +809,9 @@ func (s *Scrubber) Scrub(text string) Result {
 
 	if mapDirty && s.mapPath != "" {
 		if err := s.saveMapUnlocked(); err != nil {
+			if mapSnapshot != nil {
+				s.data = mapSnapshot
+			}
 			return Result{
 				Blocked: true,
 				Reason:  fmt.Sprintf("fail-closed: persist pseudonym map: %v", err),
@@ -925,20 +941,50 @@ func (s *Scrubber) loadMapUnlocked() error {
 	return nil
 }
 
+func cloneMapData(src *mapData) *mapData {
+	if src == nil {
+		return nil
+	}
+	dst := &mapData{
+		Version:  src.Version,
+		Counters: make(map[string]int, len(src.Counters)),
+		Forward:  make(map[string]string, len(src.Forward)),
+		Reverse:  make(map[string]string, len(src.Reverse)),
+	}
+	for k, v := range src.Counters {
+		dst.Counters[k] = v
+	}
+	for k, v := range src.Forward {
+		dst.Forward[k] = v
+	}
+	for k, v := range src.Reverse {
+		dst.Reverse[k] = v
+	}
+	return dst
+}
+
 func (s *Scrubber) saveMapUnlocked() error {
+	snapshot := cloneMapData(s.data)
+	restoreOnErr := func(err error) error {
+		if snapshot != nil {
+			s.data = snapshot
+		}
+		return err
+	}
+
 	dir := filepath.Dir(s.mapPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create map dir: %w", err)
+		return restoreOnErr(fmt.Errorf("create map dir: %w", err))
 	}
 
 	lockPath := s.mapPath + ".lock"
 	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return fmt.Errorf("open map lock: %w", err)
+		return restoreOnErr(fmt.Errorf("open map lock: %w", err))
 	}
 	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
 		_ = lockFile.Close()
-		return fmt.Errorf("lock pseudonym map: %w", err)
+		return restoreOnErr(fmt.Errorf("lock pseudonym map: %w", err))
 	}
 	defer func() {
 		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
@@ -947,44 +993,47 @@ func (s *Scrubber) saveMapUnlocked() error {
 
 	// Reload and merge any concurrent mappings written by another process before atomic rename.
 	if err := s.mergeDiskMapLocked(); err != nil {
-		return err
+		return restoreOnErr(err)
 	}
 
 	payload, err := json.MarshalIndent(s.data, "", "  ")
 	if err != nil {
-		return fmt.Errorf("marshal pseudonym map: %w", err)
+		return restoreOnErr(fmt.Errorf("marshal pseudonym map: %w", err))
 	}
 	payload = append(payload, '\n')
 
 	tmp, err := os.CreateTemp(dir, ".aits-oracle-map-*.tmp")
 	if err != nil {
-		return fmt.Errorf("create temp map: %w", err)
+		return restoreOnErr(fmt.Errorf("create temp map: %w", err))
 	}
 	tmpPath := tmp.Name()
 	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
-		return err
+		return restoreOnErr(err)
 	}
 	if _, err := tmp.Write(payload); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
-		return err
+		return restoreOnErr(err)
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
-		return err
+		return restoreOnErr(err)
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpPath)
-		return err
+		return restoreOnErr(err)
 	}
 	if err := os.Rename(tmpPath, s.mapPath); err != nil {
 		_ = os.Remove(tmpPath)
-		return err
+		return restoreOnErr(err)
 	}
-	return os.Chmod(s.mapPath, 0o600)
+	if err := os.Chmod(s.mapPath, 0o600); err != nil {
+		return restoreOnErr(err)
+	}
+	return nil
 }
 
 func (s *Scrubber) mergeDiskMapLocked() error {
@@ -1067,8 +1116,44 @@ func isHighEntropySecret(tok string) bool {
 	return hasUpper && hasLower && hasDigit && ent >= 4.3
 }
 
+var unixPathPrefixes = []string{
+	"usr/", "etc/", "var/", "home/", "opt/", "tmp/", "bin/", "sbin/", "lib/",
+	"dev/", "proc/", "sys/", "root/", "mnt/", "srv/", "run/", "workspace/",
+	"src/", "pkg/", "cmd/", "internal/", "node_modules/", "vendor/",
+}
+
+var pathFileExtensions = []string{
+	".go", ".py", ".js", ".ts", ".yml", ".yaml", ".json", ".txt", ".sh", ".md",
+	".log", ".xml", ".csv", ".conf", ".cfg", ".ini", ".html", ".css", ".sql",
+	".rb", ".pl", ".rs", ".c", ".h", ".cpp", ".java", ".jar", ".zip", ".tar", ".gz",
+}
+
+func looksLikePathOrURL(tok string) bool {
+	if strings.Contains(tok, "://") ||
+		strings.HasPrefix(tok, "/") ||
+		strings.HasPrefix(tok, "./") ||
+		strings.HasPrefix(tok, "../") {
+		return true
+	}
+	lower := strings.ToLower(tok)
+	for _, p := range unixPathPrefixes {
+		if strings.HasPrefix(lower, p) || strings.Contains(lower, "/"+p) {
+			return true
+		}
+	}
+	for _, ext := range pathFileExtensions {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return false
+}
+
 func shouldSkipEntropy(tok string) bool {
-	if strings.HasPrefix(tok, "--") || strings.Contains(tok, "/") {
+	if strings.HasPrefix(tok, "--") {
+		return true
+	}
+	if strings.Contains(tok, "/") && looksLikePathOrURL(tok) {
 		return true
 	}
 	if reUUID.MatchString(tok) {
@@ -1104,6 +1189,21 @@ func shouldSkipEntropyContext(text string, start, end int, tok string) bool {
 	prefix := text[lineStart:start]
 	trimLine := strings.TrimSpace(line)
 	lowerTrimLine := strings.ToLower(trimLine)
+
+	// Relative path or URL fragment containing '/' (e.g. ./dir/token or dir/file.go where '.' is outside reCandidateToken).
+	if strings.Contains(tok, "/") {
+		if strings.HasSuffix(prefix, "://") || strings.HasSuffix(prefix, "./") || strings.HasSuffix(prefix, "../") {
+			return true
+		}
+		if end < len(text) && text[end] == '.' {
+			after := strings.ToLower(text[end:])
+			for _, ext := range pathFileExtensions {
+				if strings.HasPrefix(after, ext) && (len(after) == len(ext) || !isASCIIWordByte(after[len(ext)])) {
+					return true
+				}
+			}
+		}
+	}
 
 	// Envelope-first HTTP header grammar (Avenue 3A): classify header names structurally
 	// rather than maintaining an endless per-vendor allowlist.
@@ -1413,6 +1513,10 @@ func (s *Scrubber) compiledDynRegex(pattern string) *regexp.Regexp {
 		return re
 	}
 	re := regexp.MustCompile(pattern)
+	if len(s.dynRegexCache) >= maxDynRegexCacheEntries {
+		// shortcut: clear on cap hit instead of LRU; upgrade if >2048 distinct dynamic patterns thrash
+		clear(s.dynRegexCache)
+	}
 	s.dynRegexCache[pattern] = re
 	return re
 }

@@ -9,6 +9,11 @@
     "vscode": "^1.85.0",
     "node": ">=18.0.0"
   },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false
+    }
+  },
   "categories": [
     "Other",
     "Visualization"
@@ -69,12 +74,14 @@
       {
         "command": "aitsBench.openCockpit",
         "title": "Open Cockpit",
-        "category": "AITS Bench"
+        "category": "AITS Bench",
+        "icon": "$(dashboard)"
       },
       {
         "command": "aitsBench.newRoom",
         "title": "New Room",
-        "category": "AITS Bench"
+        "category": "AITS Bench",
+        "icon": "$(add)"
       },
       {
         "command": "aitsBench.searchAtlas",
@@ -89,7 +96,8 @@
       {
         "command": "aitsBench.refresh",
         "title": "Refresh",
-        "category": "AITS Bench"
+        "category": "AITS Bench",
+        "icon": "$(refresh)"
       }
     ],
     "menus": {
@@ -116,6 +124,7 @@
       "properties": {
         "aitsBench.mcpBinaryPath": {
           "type": "string",
+          "scope": "application",
           "default": "aits-mcp",
           "description": "Path to the aits-mcp binary used for sandboxed container execution over stdio JSON-RPC 2.0."
         },
@@ -139,26 +148,31 @@
         },
         "aitsBench.ollamaUrl": {
           "type": "string",
+          "scope": "application",
           "default": "http://127.0.0.1:11434",
           "description": "Base URL for a local or self-hosted Ollama instance."
         },
         "aitsBench.lmStudioUrl": {
           "type": "string",
+          "scope": "application",
           "default": "http://127.0.0.1:1234",
           "description": "Base URL for a local LM Studio OpenAI-compatible server."
         },
         "aitsBench.redactCloudOutput": {
           "type": "boolean",
+          "scope": "application",
           "default": true,
           "description": "Automatically redact API keys, private keys, JWTs, NTLM hashes, and bearer tokens before sending prompts or tool output to cloud LLM providers."
         },
         "aitsBench.atlasDir": {
           "type": "string",
+          "scope": "application",
           "default": "",
           "description": "Optional additional directory of Markdown files to index alongside the built-in offline Atlas knowledge base."
         },
         "aitsBench.opsecSocket": {
           "type": "string",
+          "scope": "application",
           "default": "",
           "description": "Path to AITS Oracle 0600 UDS socket (e.g. ~/.aits/opsec.sock). When set, enforces fail-closed OPSEC gating and Cloud LLM scrubbing; when empty, runs standalone."
         }

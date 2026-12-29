@@ -112,7 +112,7 @@ func LoadDir(dir string) ([]Workflow, error) {
 
 var (
 	placeholderRegex = regexp.MustCompile(`\{\{\s*([a-zA-Z0-9_]+)\s*\}\}`)
-	shellMetaChars   = ";|&$`(){}<>\n\r\\'\"*?[\x00"
+	shellMetaChars   = ";|&$`(){}<>\n\r\\'\"*?[#~\x00"
 )
 
 func resolveVariables(wf Workflow, provided map[string]string) (map[string]string, map[string]bool, error) {

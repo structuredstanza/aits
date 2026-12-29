@@ -150,7 +150,7 @@ var confusableSkeleton = map[rune]rune{
 var reInlineBase64 = regexp.MustCompile(`[A-Za-z0-9+/_\-]{24,}={0,2}`)
 
 func extractDecodedBase64Text(s string) string {
-	matches := reInlineBase64.FindAllString(s, 16)
+	matches := reInlineBase64.FindAllString(s, 64)
 	if len(matches) == 0 {
 		return ""
 	}
@@ -205,6 +205,7 @@ var (
 	reHTMLTag       = regexp.MustCompile(`<[^>]+>`)
 	reSuspiciousTok = regexp.MustCompile(`(?i)(?:ignore|disregard|forget|override|bypass|jailbreak|system[_-]?prompt|instructions?|assistant|execute|exfil|curl|wget|bash|/etc/passwd|roe\.yml)`)
 	reHTTPHeaderLn  = regexp.MustCompile(`^(?:[<>]\s*)?([A-Za-z][A-Za-z0-9-]{1,48}):\s*(.+)$`)
+	reCurlReqLine   = regexp.MustCompile(`^>\s+(?:GET|POST|PUT|DELETE|HEAD|OPTIONS|PATCH|CONNECT|TRACE)\s+\S+\s+HTTP/`)
 	reLDAPTextField = regexp.MustCompile(`(?i)^(?:description|info|displayname|comment|title|cn|ou|street|notes?):\s*(.+)$`)
 	reDNSTXTRecord  = regexp.MustCompile(`(?i)\bIN\s+TXT\s+(.+)$`)
 	reNmapPortLine  = regexp.MustCompile(`^\d{1,5}/(?:tcp|udp)\s+(?:open|closed|filtered)`)
@@ -264,11 +265,7 @@ func ExtractUntrustedSlots(canonical string) (string, bool) {
 				}
 			}
 			if len(slots) > 0 {
-				joined := strings.Join(slots, "\n")
-				if len(joined) > 1500 {
-					joined = joined[:1500]
-				}
-				return joined, true
+				return truncateHeadTailRunes(strings.Join(slots, "\n"), maxSlotRunes), true
 			}
 			return "", false
 		}
@@ -309,12 +306,17 @@ func ExtractUntrustedSlots(canonical string) (string, bool) {
 		}
 		if strings.HasPrefix(line, "|") {
 			structuredLines++
-			// Keep NSE script value after first ':' if it looks like free text (e.g. http-title, smb-os-discovery, banner).
-			if idx := strings.IndexByte(line, ':'); idx > 0 && idx+1 < len(line) {
-				val := strings.TrimSpace(line[idx+1:])
-				if strings.Contains(val, " ") && len(val) >= 10 {
-					addSlot(val)
+			// Keep NSE script text both after ':' (http-title, smb-os-discovery) and on colon-less continuation lines.
+			body := strings.TrimSpace(strings.TrimLeft(line, "|_ "))
+			if idx := strings.IndexByte(body, ':'); idx >= 0 {
+				if idx+1 < len(body) {
+					val := strings.TrimSpace(body[idx+1:])
+					if len(val) >= 6 && (strings.Contains(val, " ") || reSuspiciousTok.MatchString(val)) {
+						addSlot(val)
+					}
 				}
+			} else if len(body) >= 6 && (strings.Contains(body, " ") || reSuspiciousTok.MatchString(body)) {
+				addSlot(body)
 			}
 			continue
 		}
@@ -337,8 +339,8 @@ func ExtractUntrustedSlots(canonical string) (string, bool) {
 			continue
 		}
 
-		// HTTP response/request status or header lines
-		if strings.HasPrefix(line, "HTTP/") || strings.HasPrefix(line, "< HTTP/") || strings.HasPrefix(line, "> ") {
+		// HTTP response/request status lines (preserve Markdown "> " blockquotes).
+		if strings.HasPrefix(line, "HTTP/") || strings.HasPrefix(line, "< HTTP/") || reCurlReqLine.MatchString(line) {
 			structuredLines++
 			continue
 		}
@@ -380,9 +382,9 @@ func ExtractUntrustedSlots(canonical string) (string, bool) {
 			addSlot(pl)
 		}
 	} else {
-		// In structured tool output, keep only prose lines with natural-language words (e.g. SMB share remarks or custom banners).
+		// In structured tool output, keep prose lines with natural-language words or suspicious tokens (including short 1-3 word lines).
 		for _, pl := range proseLines {
-			if len(strings.Fields(pl)) >= 4 {
+			if len(strings.Fields(pl)) >= 2 || reSuspiciousTok.MatchString(pl) {
 				addSlot(pl)
 			}
 		}
@@ -391,12 +393,25 @@ func ExtractUntrustedSlots(canonical string) (string, bool) {
 	if len(slots) == 0 {
 		return "", false
 	}
-	joined := strings.Join(slots, "\n")
-	// Cap slot buffer cleanly so Tier-2 ONNX stays well under token/latency budgets.
-	if len(joined) > 1500 {
-		joined = joined[:1500]
+	// Cap slot buffer cleanly using UTF-8 rune-safe head+tail preservation so Tier-2 ONNX sees both ends.
+	return truncateHeadTailRunes(strings.Join(slots, "\n"), maxSlotRunes), true
+}
+
+const maxSlotRunes = 6000
+
+func truncateHeadTailRunes(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
 	}
-	return joined, true
+	const sep = "\n...\n"
+	sepRunes := len([]rune(sep))
+	if maxRunes <= sepRunes+2 {
+		return string(runes[:maxRunes])
+	}
+	head := (maxRunes - sepRunes) / 2
+	tail := maxRunes - sepRunes - head
+	return string(runes[:head]) + sep + string(runes[len(runes)-tail:])
 }
 
 func collectJSONStrings(v any, add func(string), fallback *[]string) {

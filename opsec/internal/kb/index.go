@@ -81,6 +81,17 @@ func (idx *Index) upsertRule(r Rule) {
 	cr := compileRule(r)
 	pos, exists := idx.byID[r.ID]
 	if exists {
+		old := idx.rules[pos]
+		if len(old.toolTokens) == 0 && len(old.toolPrefixes) == 0 {
+			idx.unscoped = removeInt(idx.unscoped, pos)
+		} else {
+			for _, tok := range old.toolTokens {
+				idx.byTool[tok] = removeInt(idx.byTool[tok], pos)
+			}
+			for _, pref := range old.toolPrefixes {
+				idx.byPrefix[pref] = removeInt(idx.byPrefix[pref], pos)
+			}
+		}
 		idx.rules[pos] = cr
 	} else {
 		pos = len(idx.rules)
@@ -88,7 +99,7 @@ func (idx *Index) upsertRule(r Rule) {
 		idx.rules = append(idx.rules, cr)
 	}
 	if len(cr.toolTokens) == 0 && len(cr.toolPrefixes) == 0 {
-		idx.unscoped = append(idx.unscoped, pos)
+		idx.unscoped = appendUniqueInt(idx.unscoped, pos)
 		return
 	}
 	if idx.byTool == nil {
@@ -101,11 +112,30 @@ func (idx *Index) upsertRule(r Rule) {
 		if _, seen := idx.byTool[tok]; !seen && strings.Contains(tok, ".") {
 			idx.dotTools = append(idx.dotTools, tok)
 		}
-		idx.byTool[tok] = append(idx.byTool[tok], pos)
+		idx.byTool[tok] = appendUniqueInt(idx.byTool[tok], pos)
 	}
 	for _, pref := range cr.toolPrefixes {
-		idx.byPrefix[pref] = append(idx.byPrefix[pref], pos)
+		idx.byPrefix[pref] = appendUniqueInt(idx.byPrefix[pref], pos)
 	}
+}
+
+func appendUniqueInt(s []int, v int) []int {
+	for _, x := range s {
+		if x == v {
+			return s
+		}
+	}
+	return append(s, v)
+}
+
+func removeInt(s []int, target int) []int {
+	out := s[:0]
+	for _, x := range s {
+		if x != target {
+			out = append(out, x)
+		}
+	}
+	return out
 }
 
 func stripBinaryExt(tok string) string {
@@ -704,7 +734,7 @@ func applyBehavioralModifiers(tokens, lowerTokens, cmdPositions []string, matche
 	certipyOnly := certipyReadOnly && singlePrimaryTool("certipy", "certipy-ad")
 	lowRateThrottle := false
 	if singlePrimaryTool("nuclei", "ffuf", "gobuster", "feroxbuster", "dirsearch", "wfuzz", "httpx", "httpx-toolkit") {
-		if rl, ok := flagIntVal("-rl", "--rate-limit", "--rate"); ok && rl > 0 && rl <= 5 {
+		if rl, ok := flagIntVal("-rl", "--rate-limit", "--rate", "-rate"); ok && rl > 0 && rl <= 5 {
 			c, hasC := flagIntVal("-c", "--concurrency", "-t", "--threads")
 			if !hasC || (c > 0 && c <= 5) {
 				lowRateThrottle = true
@@ -964,8 +994,20 @@ func tokenizeCommandDepth(cmd string, depth int) (tokens, lowerTokens, basenames
 		}
 	}
 
+	var subExprs []string
+
 	for i := 0; i < len(cmd); i++ {
 		c := cmd[i]
+		// Outside single quotes, handle POSIX backslash escapes for quote/subst metacharacters
+		// without corrupting unquoted Windows paths like C:\Windows\Temp\...
+		if !inSingle && c == '\\' && i+1 < len(cmd) {
+			next := cmd[i+1]
+			if next == '\\' || next == '"' || next == '$' || next == '`' || (!inDouble && next == '\'') {
+				cur.WriteByte(next)
+				i++
+				continue
+			}
+		}
 		if c == '\'' && !inDouble {
 			inSingle = !inSingle
 			continue
@@ -974,13 +1016,37 @@ func tokenizeCommandDepth(cmd string, depth int) (tokens, lowerTokens, basenames
 			inDouble = !inDouble
 			continue
 		}
-		if !inSingle && !inDouble {
-			if c == '$' && i+1 < len(cmd) && cmd[i+1] == '(' {
-				flushSeg()
-				i++
+		// POSIX executes $(...) and `...` even inside double quotes; only single quotes suppress execution.
+		if !inSingle {
+			if (c == '$' || (!inDouble && (c == '<' || c == '>'))) && i+1 < len(cmd) && cmd[i+1] == '(' {
+				if !inDouble {
+					flushSeg()
+				} else {
+					flushToken()
+				}
+				inner, endIdx := scanBalancedSubshell(cmd, i+2)
+				if strings.TrimSpace(inner) != "" {
+					subExprs = append(subExprs, inner)
+				}
+				i = endIdx
 				continue
 			}
-			if c == ';' || c == '|' || c == '&' || c == '\n' || c == '`' || c == ')' {
+			if c == '`' {
+				if !inDouble {
+					flushSeg()
+				} else {
+					flushToken()
+				}
+				inner, endIdx := scanBacktickSubshell(cmd, i+1)
+				if strings.TrimSpace(inner) != "" {
+					subExprs = append(subExprs, inner)
+				}
+				i = endIdx
+				continue
+			}
+		}
+		if !inSingle && !inDouble {
+			if c == ';' || c == '|' || c == '&' || c == '\n' || c == ')' {
 				flushSeg()
 				continue
 			}
@@ -1092,7 +1158,74 @@ func tokenizeCommandDepth(cmd string, depth int) (tokens, lowerTokens, basenames
 		}
 	}
 
+	if depth < 4 {
+		for _, sub := range subExprs {
+			subToks, subLowers, subBases, subCmds := tokenizeCommandDepth(sub, depth+1)
+			tokens = append(tokens, subToks...)
+			lowerTokens = append(lowerTokens, subLowers...)
+			basenames = append(basenames, subBases...)
+			for _, sc := range subCmds {
+				addCmdPos(sc)
+			}
+		}
+	}
+
 	return tokens, lowerTokens, basenames, cmdPositions
+}
+
+func scanBalancedSubshell(cmd string, start int) (string, int) {
+	depth := 1
+	var innerQuote byte
+	j := start
+	for ; j < len(cmd) && depth > 0; j++ {
+		ch := cmd[j]
+		if (innerQuote == 0 || innerQuote == '"') && ch == '\\' && j+1 < len(cmd) {
+			next := cmd[j+1]
+			if next == '\\' || next == '"' || next == '$' || next == '`' || (innerQuote == 0 && (next == '\'' || next == '(' || next == ')')) {
+				j++
+				continue
+			}
+		}
+		if ch == '\'' || ch == '"' {
+			if innerQuote == 0 {
+				innerQuote = ch
+			} else if innerQuote == ch {
+				innerQuote = 0
+			}
+			continue
+		}
+		if innerQuote == 0 {
+			if ch == '(' {
+				depth++
+			} else if ch == ')' {
+				depth--
+				if depth == 0 {
+					return cmd[start:j], j
+				}
+			}
+		}
+	}
+	return cmd[start:], len(cmd) - 1
+}
+
+func scanBacktickSubshell(cmd string, start int) (string, int) {
+	var b strings.Builder
+	for j := start; j < len(cmd); j++ {
+		ch := cmd[j]
+		if ch == '\\' && j+1 < len(cmd) {
+			next := cmd[j+1]
+			if next == '`' || next == '\\' || next == '$' || next == '"' {
+				b.WriteByte(next)
+				j++
+				continue
+			}
+		}
+		if ch == '`' {
+			return b.String(), j
+		}
+		b.WriteByte(ch)
+	}
+	return b.String(), len(cmd) - 1
 }
 
 // Search performs keyword and MITRE ATT&CK ID search across all rules in the index.

@@ -24,16 +24,22 @@ function parseArgs(argv) {
   const out = {
     host: '127.0.0.1',
     port: 8788,
+    allowRemote: false,
     workspaceDir: process.cwd(),
     aitsHome: path.join(os.homedir(), '.aits'),
     opsecSocket: ''
   };
   for (let i = 2; i < argv.length; i += 1) {
     const a = argv[i];
-    if (a === '--port' && argv[i + 1]) {
-      out.port = Number(argv[++i]) || 8788;
+    if (a === '--port' && argv[i + 1] !== undefined) {
+      const p = Number(argv[++i]);
+      if (Number.isInteger(p) && p >= 0 && p <= 65535) {
+        out.port = p;
+      }
     } else if (a === '--host' && argv[i + 1]) {
       out.host = String(argv[++i]);
+    } else if (a === '--allow-remote') {
+      out.allowRemote = true;
     } else if (a === '--workspace' && argv[i + 1]) {
       out.workspaceDir = path.resolve(argv[++i]);
     } else if (a === '--opsec-socket' && argv[i + 1]) {
@@ -47,6 +53,36 @@ function parseArgs(argv) {
     }
   }
   return out;
+}
+
+/**
+ * Strips optional IPv6 brackets and lowercases a host string.
+ * @param {string} host
+ * @returns {string}
+ */
+function normalizeHost(host) {
+  const h = String(host || '').trim().toLowerCase();
+  return h.startsWith('[') && h.endsWith(']') ? h.slice(1, -1) : h;
+}
+
+/**
+ * Returns true if the bind host is strictly loopback (127.0.0.1, localhost, or ::1).
+ * @param {string} host
+ * @returns {boolean}
+ */
+function isLoopbackHost(host) {
+  const h = normalizeHost(host);
+  return h === '127.0.0.1' || h === 'localhost' || h === '::1';
+}
+
+/**
+ * Brackets IPv6 host literals for safe `new URL(...)` / Host header construction.
+ * @param {string} host
+ * @returns {string}
+ */
+function formatHostForUrl(host) {
+  const h = normalizeHost(host || '127.0.0.1');
+  return h.includes(':') ? `[${h}]` : h;
 }
 
 /**
@@ -133,7 +169,7 @@ function buildAllowedHosts(configuredHost, port) {
     `127.0.0.1:${port}`,
     `localhost:${port}`,
     `[::1]:${port}`,
-    `${String(configuredHost || '127.0.0.1').trim().toLowerCase()}:${port}`
+    `${formatHostForUrl(configuredHost)}:${port}`
   ]);
 }
 
@@ -172,7 +208,17 @@ function verifySessionToken(expected, provided) {
 }
 
 function createStandaloneServer(opts) {
-  const sessionToken = crypto.randomBytes(32).toString('hex');
+  const bindHost = String((opts && opts.host) || '127.0.0.1').trim();
+  const isLoopback = isLoopbackHost(bindHost);
+  if (!isLoopback && !(opts && opts.allowRemote)) {
+    throw new Error(`Refusing to bind non-loopback host "${bindHost}" without --allow-remote`);
+  }
+  const envToken = typeof process.env.AITS_BENCH_TOKEN === 'string' ? process.env.AITS_BENCH_TOKEN.trim() : '';
+  const explicitToken = opts && typeof opts.token === 'string' ? opts.token.trim() : '';
+  if (!isLoopback && !explicitToken && !envToken) {
+    throw new Error('Non-loopback bind requires AITS_BENCH_TOKEN environment variable');
+  }
+  const sessionToken = explicitToken || envToken || crypto.randomBytes(32).toString('hex');
   const aitsHome = opts.aitsHome || path.join(os.homedir(), '.aits');
   const secretStore = new FileSecretStore(path.join(aitsHome, 'bench-keys.json'));
   const core = new BenchCore({
@@ -192,7 +238,7 @@ function createStandaloneServer(opts) {
   const server = http.createServer((req, res) => {
     const addr = server.address();
     const activePort = addr && typeof addr === 'object' && addr.port ? addr.port : opts.port;
-    const allowedHosts = buildAllowedHosts(opts.host, activePort);
+    const allowedHosts = buildAllowedHosts(bindHost, activePort);
     const reqHost = String(req.headers.host || '').trim().toLowerCase();
 
     if (!allowedHosts.has(reqHost)) {
@@ -202,7 +248,7 @@ function createStandaloneServer(opts) {
 
     let reqUrl;
     try {
-      reqUrl = new URL(req.url || '/', `http://${opts.host}:${activePort}`);
+      reqUrl = new URL(req.url || '/', `http://${formatHostForUrl(bindHost)}:${activePort}`);
     } catch (_) {
       sendJson(res, 400, { error: 'Malformed URL' });
       return;
@@ -215,19 +261,21 @@ function createStandaloneServer(opts) {
         scriptUri: '/media/bench.js',
         iconUri: '/media/icon.svg'
       });
-      const standaloneHtml = html
+      let standaloneHtml = html
         .replace(
           "default-src 'none';",
           "default-src 'none'; connect-src 'self';"
         )
         .replace(
-          '<title>AITS Bench Cockpit</title>',
-          `<meta name="aits-bench-token" content="${sessionToken}">\n  <title>AITS Bench Cockpit</title>`
-        )
-        .replace(
           `<script nonce="${nonce}" src="/media/bench.js"></script>`,
           `<script nonce="${nonce}" src="/media/web-bridge.js"></script>\n  <script nonce="${nonce}" src="/media/bench.js"></script>`
         );
+      if (isLoopback) {
+        standaloneHtml = standaloneHtml.replace(
+          '<title>AITS Bench Cockpit</title>',
+          `<meta name="aits-bench-token" content="${sessionToken}">\n  <title>AITS Bench Cockpit</title>`
+        );
+      }
       const httpCsp = `default-src 'none'; connect-src 'self'; style-src 'self'; script-src 'nonce-${nonce}'; img-src 'self' data:; frame-ancestors 'none';`;
       res.writeHead(200, {
         'Content-Type': 'text/html; charset=utf-8',
@@ -344,17 +392,41 @@ function createStandaloneServer(opts) {
     res.end('Not found');
   });
 
+  server.on('close', () => {
+    if (core.mcpBridge && typeof core.mcpBridge.stop === 'function') {
+      Promise.resolve(core.mcpBridge.stop()).catch(() => {});
+    }
+  });
+
   return server;
 }
 
 if (require.main === module) {
   const opts = parseArgs(process.argv);
   const server = createStandaloneServer(opts);
+  let shuttingDown = false;
+  const shutdown = () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    server.close(() => {
+      process.exit(0);
+    });
+    if (typeof server.closeAllConnections === 'function') {
+      server.closeAllConnections();
+    }
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
   server.listen(opts.port, opts.host, () => {
-    process.stdout.write(`AITS Bench Web listening on http://${opts.host}:${opts.port} (opsec=${opts.opsecSocket || 'standalone'})\n`);
+    const addr = server.address();
+    const boundPort = addr && typeof addr === 'object' ? addr.port : opts.port;
+    process.stdout.write(`AITS Bench Web listening on http://${formatHostForUrl(opts.host)}:${boundPort} (opsec=${opts.opsecSocket || 'standalone'})\n`);
   });
 }
 
 module.exports = {
-  createStandaloneServer
+  createStandaloneServer,
+  parseArgs,
+  isLoopbackHost,
+  formatHostForUrl
 };

@@ -168,7 +168,8 @@ func (jm *JobManager) StartJob(ctx context.Context, req ExecRequest) (string, er
 	}
 	jobCtx, cancel := context.WithTimeout(context.Background(), hostTimeout)
 
-	args := buildExecArgs(req.Container, req.WorkingDir, req.Command, timeout, req.Env...)
+	id := newJobID()
+	args := buildJobExecArgs(req.Container, req.WorkingDir, req.Command, id, timeout, req.Env...)
 
 	stdoutBuf := NewRingBuffer(jm.bufferSize)
 	stderrBuf := NewRingBuffer(jm.bufferSize)
@@ -180,7 +181,6 @@ func (jm *JobManager) StartJob(ctx context.Context, req ExecRequest) (string, er
 		return "", fmt.Errorf("start background job: %w", err)
 	}
 
-	id := newJobID()
 	job := &backgroundJob{
 		id:        id,
 		container: req.Container,
@@ -194,6 +194,15 @@ func (jm *JobManager) StartJob(ctx context.Context, req ExecRequest) (string, er
 	}
 
 	jm.mu.Lock()
+	if jm.closed {
+		jm.mu.Unlock()
+		jm.killInContainer(req.Container, id)
+		cancel()
+		_ = proc.Kill()
+		_, _ = proc.Wait()
+		release()
+		return "", errors.New("job manager is shutting down")
+	}
 	jm.jobs[id] = job
 	jm.mu.Unlock()
 
@@ -208,7 +217,7 @@ func (jm *JobManager) StartJob(ctx context.Context, req ExecRequest) (string, er
 		if job.killed {
 			job.state = JobKilled
 		} else if errors.Is(jobCtx.Err(), context.DeadlineExceeded) ||
-			(timeout > 0 && (exitCode == 124 || (exitCode == 137 && elapsed >= timeout))) {
+			isWrapperTimeoutExit(jm.runtime.Runner, timeout, elapsed, exitCode) {
 			job.state = JobTimedOut
 		} else if waitErr != nil || exitCode != 0 {
 			job.state = JobFailed
@@ -313,7 +322,18 @@ func (jm *JobManager) ListJobs() []JobSummary {
 	return out
 }
 
-// KillJob terminates a running background job and its process group.
+const inContainerKillScript = `pid=$(cat "$1" 2>/dev/null); if [ -n "$pid" ]; then kill -TERM -"$pid" "$pid" 2>/dev/null; sleep 0.15; kill -KILL -"$pid" "$pid" 2>/dev/null; fi; rm -f "$1"`
+
+func (jm *JobManager) killInContainer(container, jobID string) {
+	if jm.runtime == nil || jm.runtime.Runner == nil || container == "" || jobID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, _, _, _ = jm.runtime.Runner.Run(ctx, jm.runtime.Binary, "exec", container, "sh", "-c", inContainerKillScript, "_", jobPIDFile(jobID))
+}
+
+// KillJob terminates a running background job inside the container and its host process group.
 func (jm *JobManager) KillJob(jobID string) error {
 	jm.mu.RLock()
 	job, ok := jm.jobs[jobID]
@@ -322,11 +342,17 @@ func (jm *JobManager) KillJob(jobID string) error {
 		return fmt.Errorf("unknown job_id %q", jobID)
 	}
 	job.mu.Lock()
+	if job.state != JobRunning || job.killed {
+		job.mu.Unlock()
+		return nil
+	}
 	job.killed = true
+	container := job.container
 	cancel := job.cancel
 	proc := job.proc
 	job.mu.Unlock()
 
+	jm.killInContainer(container, jobID)
 	if cancel != nil {
 		cancel()
 	}
@@ -336,7 +362,7 @@ func (jm *JobManager) KillJob(jobID string) error {
 	return nil
 }
 
-// KillAll terminates all running background jobs and their process groups cleanly,
+// KillAll terminates all running background jobs inside their containers and their host process groups cleanly,
 // returning the number of terminated jobs.
 func (jm *JobManager) KillAll() int {
 	jm.mu.RLock()
@@ -346,26 +372,43 @@ func (jm *JobManager) KillAll() int {
 	}
 	jm.mu.RUnlock()
 
-	killed := 0
+	type killTarget struct {
+		id        string
+		container string
+		cancel    context.CancelFunc
+		proc      Process
+	}
+	var targets []killTarget
 	for _, j := range jobs {
 		j.mu.Lock()
 		if j.state == JobRunning && !j.killed {
 			j.killed = true
-			cancel := j.cancel
-			proc := j.proc
-			j.mu.Unlock()
-			if cancel != nil {
-				cancel()
-			}
-			if proc != nil {
-				_ = proc.Kill()
-			}
-			killed++
-		} else {
-			j.mu.Unlock()
+			targets = append(targets, killTarget{
+				id:        j.id,
+				container: j.container,
+				cancel:    j.cancel,
+				proc:      j.proc,
+			})
 		}
+		j.mu.Unlock()
 	}
-	return killed
+
+	var wg sync.WaitGroup
+	for _, t := range targets {
+		wg.Add(1)
+		go func(t killTarget) {
+			defer wg.Done()
+			jm.killInContainer(t.container, t.id)
+			if t.cancel != nil {
+				t.cancel()
+			}
+			if t.proc != nil {
+				_ = t.proc.Kill()
+			}
+		}(t)
+	}
+	wg.Wait()
+	return len(targets)
 }
 
 // Close kills all active background jobs cleanly on server exit.

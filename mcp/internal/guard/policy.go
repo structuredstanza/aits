@@ -41,7 +41,7 @@ var hardSafetyPatterns = []struct {
 	name    string
 	pattern string
 }{
-	{"rm_root", `(?i)\brm\s+[^\n]*(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|--recursive[^\n]*--force|--force[^\n]*--recursive|--no-preserve-root)[^\n]*(\s+/(\s|$|\*|;|\||&)|--no-preserve-root)`},
+	{"rm_root", `(?i)\brm\s+[^\n]*(-[a-z]*r[a-z]*f|-[a-z]*f[a-z]*r|(-[a-z]*r[a-z]*|--recursive)\s+[^\n]*(-[a-z]*f[a-z]*|--force)|(-[a-z]*f[a-z]*|--force)\s+[^\n]*(-[a-z]*r[a-z]*|--recursive)|--no-preserve-root)[^\n]*(\s+/(\s|$|\*|;|\||&)|--no-preserve-root)`},
 	{"rm_root_flag_order", `(?i)\brm\s+[^\n]*--no-preserve-root`},
 	{"privileged_flag", `(?i)--privileged\b`},
 	{"nsenter_escape", `(?i)\bnsenter\b`},
@@ -51,7 +51,7 @@ var hardSafetyPatterns = []struct {
 	{"host_chroot", `(?i)\bchroot\s+/host\b`},
 	{"sysrq_trigger", `(?i)/proc/sysrq-trigger`},
 	{"raw_disk_dd", `(?i)\bdd\b[^\n]*\bof=/dev/(sd[a-z]|nvme[0-9]|vd[a-z]|hd[a-z]|xvd[a-z])`},
-	{"mkfs_disk", `(?i)\bmkfs(\.[a-z0-9]+)?\s+/dev/`},
+	{"mkfs_disk", `(?i)\bmkfs(\.[a-z0-9]+)?\s+[^\n]*/dev/`},
 	{"unshare_escape", `(?i)\bunshare\s+[^\n]*(-r|--map-root-user|--mount|--pid)`},
 }
 
@@ -133,13 +133,15 @@ func (p *Policy) ValidateCommand(cmd string) error {
 	if strings.ContainsRune(cmd, '\x00') {
 		return errors.New("command contains NUL byte")
 	}
+	normalized := strings.ReplaceAll(cmd, "\\\r\n", "")
+	normalized = strings.ReplaceAll(normalized, "\\\n", "")
 	for _, r := range p.hardRules {
-		if r.re.MatchString(cmd) {
+		if r.re.MatchString(cmd) || (normalized != cmd && r.re.MatchString(normalized)) {
 			return fmt.Errorf("command blocked by safety floor (%s)", r.name)
 		}
 	}
 	for _, r := range p.extraRules {
-		if r.re.MatchString(cmd) {
+		if r.re.MatchString(cmd) || (normalized != cmd && r.re.MatchString(normalized)) {
 			return fmt.Errorf("command blocked by denylist (%s)", r.name)
 		}
 	}

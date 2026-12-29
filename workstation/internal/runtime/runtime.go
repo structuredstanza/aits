@@ -54,12 +54,73 @@ func (e *ExecExecutor) Run(ctx context.Context, binary string, args ...string) (
 		if errMsg == "" {
 			errMsg = strings.TrimSpace(stdout.String())
 		}
+		redactedArgs, secrets := redactCLIArgsAndSecrets(args)
+		redacted := strings.Join(redactedArgs, " ")
 		if errMsg != "" {
-			return stdout.Bytes(), fmt.Errorf("%s %s: %w: %s", binary, strings.Join(args, " "), err, errMsg)
+			for _, s := range secrets {
+				errMsg = strings.ReplaceAll(errMsg, s, "[REDACTED]")
+			}
+			return stdout.Bytes(), fmt.Errorf("%s %s: %w: %s", binary, redacted, err, errMsg)
 		}
-		return stdout.Bytes(), fmt.Errorf("%s %s: %w", binary, strings.Join(args, " "), err)
+		return stdout.Bytes(), fmt.Errorf("%s %s: %w", binary, redacted, err)
 	}
 	return stdout.Bytes(), nil
+}
+
+func isSecretKey(key string) bool {
+	u := strings.ToUpper(key)
+	return strings.Contains(u, "PASS") ||
+		strings.Contains(u, "TOKEN") ||
+		strings.Contains(u, "SECRET") ||
+		strings.Contains(u, "KEY")
+}
+
+func redactKVArg(kv string) (string, string) {
+	idx := strings.IndexByte(kv, '=')
+	if idx <= 0 {
+		return kv, ""
+	}
+	k, v := kv[:idx], kv[idx+1:]
+	if isSecretKey(k) {
+		return k + "=[REDACTED]", v
+	}
+	return kv, ""
+}
+
+func redactCLIArgsAndSecrets(args []string) ([]string, []string) {
+	out := make([]string, len(args))
+	copy(out, args)
+	var secrets []string
+	record := func(redacted, secret string) string {
+		if secret != "" {
+			secrets = append(secrets, secret)
+		}
+		return redacted
+	}
+	for i := 0; i < len(out); i++ {
+		a := out[i]
+		switch {
+		case a == "-e" || a == "--env" || a == "--label" || a == "-l" || a == "--build-arg":
+			if i+1 < len(out) {
+				out[i+1] = record(redactKVArg(out[i+1]))
+				i++
+			}
+		default:
+			for _, prefix := range []string{"-e=", "--env=", "--label=", "-l=", "--build-arg="} {
+				if strings.HasPrefix(a, prefix) {
+					out[i] = prefix + record(redactKVArg(strings.TrimPrefix(a, prefix)))
+					break
+				}
+			}
+		}
+	}
+	sort.Slice(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
+	return out, secrets
+}
+
+func redactCLIArgs(args []string) []string {
+	out, _ := redactCLIArgsAndSecrets(args)
+	return out
 }
 
 func (e *ExecExecutor) RunInteractive(ctx context.Context, binary string, args ...string) error {
@@ -438,7 +499,12 @@ func (r *CLIRuntime) BuildCommitArgs(spec CommitSpec) []string {
 		}
 	}
 	if spec.Author != "" {
-		args = append(args, "-a", spec.Author)
+		if r.kind == KindPodman {
+			// Podman defaults to OCI image format, which rejects -a; preserve author as a label.
+			args = append(args, "--change", "LABEL aits.commit.author="+strconv.Quote(spec.Author))
+		} else {
+			args = append(args, "-a", spec.Author)
+		}
 	}
 	for _, c := range spec.Changes {
 		args = append(args, "--change", c)

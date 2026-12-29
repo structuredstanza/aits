@@ -137,6 +137,36 @@ func TestRecipeValidationRejectsBadInputsAndSecrets(t *testing.T) {
 			want:   "invalid uv entry",
 		},
 		{
+			name:   "apt leading dash option injection",
+			recipe: Recipe{Name: "ok-1", From: "base", Apt: []string{"-o=APT::Update::Pre-Invoke::=id"}},
+			want:   "invalid apt entry",
+		},
+		{
+			name:   "go hash comment injection",
+			recipe: Recipe{Name: "ok-1", From: "base", Go: []string{"example.com/tool#comment"}},
+			want:   "invalid go entry",
+		},
+		{
+			name:   "uv leading dash",
+			recipe: Recipe{Name: "ok-1", From: "base", UV: []string{"--index-url=http://evil"}},
+			want:   "invalid uv entry",
+		},
+		{
+			name:   "apt glob char",
+			recipe: Recipe{Name: "ok-1", From: "base", Apt: []string{"nmap*"}},
+			want:   "glob characters",
+		},
+		{
+			name:   "go glob char",
+			recipe: Recipe{Name: "ok-1", From: "base", Go: []string{"example.com/cmd/[a]"}},
+			want:   "glob characters",
+		},
+		{
+			name:   "label key with equals",
+			recipe: Recipe{Name: "ok-1", From: "base", Labels: map[string]string{"a=b": "c"}},
+			want:   "invalid label key",
+		},
+		{
 			name:   "bad env key",
 			recipe: Recipe{Name: "ok-1", From: "base", Env: map[string]string{"1BAD": "x"}},
 			want:   "invalid env key",
@@ -192,7 +222,7 @@ func TestRenderContainerfileAndExportHostManifest(t *testing.T) {
 		From: "web",
 		Apt:  []string{"gobuster", "nikto"},
 		Go:   []string{"github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest", "github.com/ffuf/ffuf/v2@latest"},
-		UV:   []string{"impacket==0.12.0", "certipy-ad==4.8.2"},
+		UV:   []string{"impacket[extras]==0.12.0", "certipy-ad==4.8.2"},
 		Env:  map[string]string{"AITS_CUSTOM": "1"},
 		Labels: map[string]string{
 			"org.aits.purpose": "web",
@@ -208,8 +238,8 @@ func TestRenderContainerfileAndExportHostManifest(t *testing.T) {
 		`LABEL aits.image.recipe="web-custom"`,
 		`LABEL org.aits.purpose="web"`,
 		`ENV AITS_CUSTOM="1"`,
-		"RUN apt-get update && apt-get install -y --no-install-recommends gobuster nikto && rm -rf /var/lib/apt/lists/*",
-		"RUN uv tool install --python 3.12 impacket==0.12.0 && uv tool install --python 3.12 certipy-ad==4.8.2 && uv cache clean",
+		"RUN apt-get update && apt-get install -y --no-install-recommends -- gobuster nikto && rm -rf /var/lib/apt/lists/*",
+		"RUN uv tool install --python 3.12 -- 'impacket[extras]==0.12.0' && uv tool install --python 3.12 -- 'certipy-ad==4.8.2' && uv cache clean",
 		"RUN go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest && go install github.com/ffuf/ffuf/v2@latest && go clean -cache -modcache",
 		"/etc/aits/tool-manifest.json",
 		"python3 -c",
@@ -266,7 +296,7 @@ func TestRenderContainerfileAndExportHostManifest(t *testing.T) {
 	if byName["ffuf"].Source != "go" {
 		t.Errorf("expected ffuf stem from v2 module path, got %+v", byName)
 	}
-	if byName["impacket"].Source != "uv" || byName["impacket"].Package != "impacket==0.12.0" {
+	if byName["impacket"].Source != "uv" || byName["impacket"].Package != "impacket[extras]==0.12.0" {
 		t.Errorf("unexpected impacket entry: %+v", byName["impacket"])
 	}
 	if byName["certipy-ad"].Source != "uv" {

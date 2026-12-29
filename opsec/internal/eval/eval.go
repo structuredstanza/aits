@@ -278,7 +278,7 @@ func (e *Evaluator) Evaluate(req Request) Response {
 	activeIface := ""
 	judgeEnabled := e.Judge != nil && e.Judge.Enabled()
 	tainted := len(req.TaintIDs) > 0
-	bindingHash := ComputeApprovalBindingHash(req.Command, req.Tool, req.AgentID, req.Container, roeHash)
+	bindingHash := ComputeApprovalBindingHash(req.Command, req.Tool, req.AgentID, req.Container, roeHash, req.TaintIDs...)
 	finalize := func(resp Response) Response {
 		resp.DecisionID = newDecisionID()
 		resp.RoEHash = roeHash
@@ -882,10 +882,10 @@ func (e *Evaluator) appendAuditLogLocked(receipt *DecisionReceipt, req Request) 
 	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN) }()
 
 	// Re-seed under the exclusive flock so concurrent processes never split the SHA-256 chain.
-	e.lastReceiptHash = readLastReceiptHash(f)
+	prevHash := readLastReceiptHash(f)
+	e.lastReceiptHash = prevHash
 	e.receiptSeeded = true
-	receipt.ReceiptHash = ComputeReceiptHash(*receipt, e.lastReceiptHash)
-	e.lastReceiptHash = receipt.ReceiptHash
+	receipt.ReceiptHash = ComputeReceiptHash(*receipt, prevHash)
 
 	entry := struct {
 		DecisionReceipt
@@ -904,7 +904,10 @@ func (e *Evaluator) appendAuditLogLocked(receipt *DecisionReceipt, req Request) 
 	if _, err := f.Seek(0, io.SeekEnd); err != nil {
 		return
 	}
-	_, _ = f.Write(line)
+	if _, err := f.Write(line); err != nil {
+		return
+	}
+	e.lastReceiptHash = receipt.ReceiptHash
 }
 
 func newDecisionID() string {
@@ -1114,6 +1117,13 @@ func checkScopePolicy(r *roe.RoE, command string, targetHosts []string, mode str
 		if !ok {
 			return VerdictDeny, "", fmt.Sprintf("unparseable URL %q (fail-closed)", trimmed)
 		}
+		if len(r.AllowedPorts) > 0 {
+			if port, hasPort := extractURLPort(trimmed); hasPort {
+				if ok, reason := r.IsPortAllowed(port); !ok {
+					return VerdictDeny, "", reason
+				}
+			}
+		}
 		if host == "" {
 			continue
 		}
@@ -1156,15 +1166,37 @@ func checkScopePolicy(r *roe.RoE, command string, targetHosts []string, mode str
 		}
 	}
 
-	// 6. Validate domain-like and IP tokens in command (excluding file paths, flags, JSONPath/field expressions, and non-DNS extensions)
-	fields := strings.Fields(stripped)
-	for _, tok := range fields {
-		if strings.HasPrefix(tok, "-") {
-			continue
+	// 6. Validate domain-like and IP tokens in command (excluding file paths, non-DNS extensions, and JSONPath/field expressions).
+	// Split on shell separators so chained tokens like `dig evil.com;true` or `curl evil.com&&id` yield clean targets.
+	fields := splitScopeTokens(stripped)
+	checkCandidate := func(raw string) (Verdict, string, string) {
+		clean := strings.Trim(raw, `"'(),;`)
+		if clean == "" || strings.HasPrefix(clean, "-") || strings.HasPrefix(clean, ".") {
+			return VerdictAllow, "", ""
 		}
-		clean := strings.Trim(tok, `"'(),;`)
-		if clean == "" || strings.HasPrefix(clean, "-") || strings.HasPrefix(clean, ".") || strings.Contains(clean, "://") {
-			continue
+		if strings.Contains(clean, "://") {
+			host, ok := extractURLHost(clean)
+			if !ok {
+				return VerdictDeny, "", fmt.Sprintf("unparseable URL %q (fail-closed)", clean)
+			}
+			if len(r.AllowedPorts) > 0 {
+				if port, hasPort := extractURLPort(clean); hasPort {
+					if ok, reason := r.IsPortAllowed(port); !ok {
+						return VerdictDeny, "", reason
+					}
+				}
+			}
+			if host == "" {
+				return VerdictAllow, "", ""
+			}
+			return validateTargetWithDNS(r, host, checkDomain)
+		}
+		// Strip ?query / #fragment suffixes before checking CIDRs, hosts, or ports.
+		if qIdx := strings.IndexAny(clean, "?#"); qIdx >= 0 {
+			clean = clean[:qIdx]
+		}
+		if clean == "" || strings.HasPrefix(clean, "-") || strings.HasPrefix(clean, ".") {
+			return VerdictAllow, "", ""
 		}
 		// Check bare CIDRs (including IPv6 CIDRs like 2001:db8::/32) before path/port stripping.
 		if strings.Contains(clean, "/") {
@@ -1172,30 +1204,84 @@ func checkScopePolicy(r *roe.RoE, command string, targetHosts []string, mode str
 				if ok, reason := r.IsCIDRAllowed(clean); !ok {
 					return VerdictDeny, "", reason
 				}
-				continue
+				return VerdictAllow, "", ""
 			}
 		}
 		// Extract host from UNC/SMB paths (//host/share or \\host\share) and non-local host/path tokens.
 		if strings.HasPrefix(clean, "//") || strings.HasPrefix(clean, `\\`) {
 			rest := clean[2:]
 			if rest == "" || strings.HasPrefix(rest, "/") || strings.HasPrefix(rest, `\`) {
-				continue
+				return VerdictAllow, "", ""
 			}
 			if idx := strings.IndexAny(rest, `/\`); idx >= 0 {
 				rest = rest[:idx]
 			}
 			clean = rest
 		} else if strings.HasPrefix(clean, "/") || strings.HasPrefix(clean, "~") {
-			continue
+			return VerdictAllow, "", ""
 		} else if slashIdx := strings.IndexByte(clean, '/'); slashIdx > 0 {
 			clean = clean[:slashIdx]
 		} else if strings.Contains(clean, `\`) {
-			continue
+			return VerdictAllow, "", ""
 		}
 		// Handle bracketed IPv6 literals ([2001:db8::1] or [2001:db8::1]:8080).
 		if strings.HasPrefix(clean, "[") {
 			if closeIdx := strings.IndexByte(clean, ']'); closeIdx > 1 {
+				if len(r.AllowedPorts) > 0 && closeIdx+2 <= len(clean) && clean[closeIdx+1] == ':' {
+					if port, ok := parsePortNumber(clean[closeIdx+2:]); ok {
+						if allowed, reason := r.IsPortAllowed(port); !allowed {
+							return VerdictDeny, "", reason
+						}
+					}
+				}
 				if ip := parseIPToken(clean[1:closeIdx]); ip != nil {
+					if !ip.IsLoopback() && !ip.IsUnspecified() {
+						if ok, reason := r.IsIPAllowed(ip); !ok {
+							return VerdictDeny, "", reason
+						}
+					}
+					return VerdictAllow, "", ""
+				}
+			}
+		}
+		if strings.ContainsAny(clean, "[]{}=*$") {
+			return VerdictAllow, "", ""
+		}
+		if idx := strings.LastIndex(clean, "@"); idx >= 0 {
+			clean = clean[idx+1:]
+		}
+		// Check bare IPs (including IPv6 and decimal/hex/octal IPv4) before colon splitting, since IPv6 contains multiple colons.
+		if ip := parseIPToken(clean); ip != nil {
+			if !ip.IsLoopback() && !ip.IsUnspecified() {
+				if ok, reason := r.IsIPAllowed(ip); !ok {
+					return VerdictDeny, "", reason
+				}
+			}
+			return VerdictAllow, "", ""
+		}
+		// Handle single- or multi-colon tokens (host:port, Header:host, --resolve host:port:ip, TCP:host:port).
+		if strings.Contains(clean, ":") {
+			// Check for trailing IPv6 literal after a colon prefix (e.g. host:80:2001:db8::99).
+			for ci := 0; ci < len(clean); ci++ {
+				if clean[ci] == ':' && ci+1 < len(clean) {
+					if ip := parseIPToken(clean[ci+1:]); ip != nil {
+						if !ip.IsLoopback() && !ip.IsUnspecified() {
+							if ok, reason := r.IsIPAllowed(ip); !ok {
+								return VerdictDeny, "", reason
+							}
+						}
+					}
+				}
+			}
+			parts := strings.Split(clean, ":")
+			hasHostOrIP := false
+			for _, part := range parts {
+				p := strings.Trim(part, `"'`)
+				if p == "" {
+					continue
+				}
+				if ip := parseIPToken(p); ip != nil {
+					hasHostOrIP = true
 					if !ip.IsLoopback() && !ip.IsUnspecified() {
 						if ok, reason := r.IsIPAllowed(ip); !ok {
 							return VerdictDeny, "", reason
@@ -1203,48 +1289,63 @@ func checkScopePolicy(r *roe.RoE, command string, targetHosts []string, mode str
 					}
 					continue
 				}
-			}
-		}
-		if strings.ContainsAny(clean, "[]{}=*$") {
-			continue
-		}
-		if idx := strings.LastIndex(clean, "@"); idx >= 0 {
-			clean = clean[idx+1:]
-		}
-		// Check bare IPs (including IPv6 and decimal/hex/octal IPv4) before stripping :port, since IPv6 contains multiple colons.
-		if ip := parseIPToken(clean); ip != nil {
-			if !ip.IsLoopback() && !ip.IsUnspecified() {
-				if ok, reason := r.IsIPAllowed(ip); !ok {
-					return VerdictDeny, "", reason
+				pDom := strings.TrimRight(p, ".")
+				if pDom != "" && reDomainToken.MatchString(pDom) && looksLikeHostname(pDom, r) {
+					hasHostOrIP = true
+					if stop, v, st, rs := record(checkDomain(pDom)); stop {
+						return v, st, rs
+					}
 				}
 			}
-			continue
-		}
-		if idx := strings.LastIndex(clean, ":"); idx > 0 && strings.Count(clean, ":") == 1 {
-			if isAllDigits(clean[idx+1:]) {
-				clean = clean[:idx]
-			}
-		}
-		if ip := parseIPToken(clean); ip != nil {
-			if !ip.IsLoopback() && !ip.IsUnspecified() {
-				if ok, reason := r.IsIPAllowed(ip); !ok {
-					return VerdictDeny, "", reason
+			if len(r.AllowedPorts) > 0 && hasHostOrIP {
+				for _, part := range parts[1:] {
+					if port, ok := parsePortNumber(part); ok {
+						if allowed, reason := r.IsPortAllowed(port); !allowed {
+							return VerdictDeny, "", reason
+						}
+					}
 				}
 			}
-			continue
+			return VerdictAllow, "", ""
 		}
 		clean = strings.TrimRight(clean, ".")
 		if clean == "" {
-			continue
+			return VerdictAllow, "", ""
 		}
 		if !reDomainToken.MatchString(clean) {
-			continue
+			return VerdictAllow, "", ""
 		}
 		if !looksLikeHostname(clean, r) {
+			return VerdictAllow, "", ""
+		}
+		return checkDomain(clean)
+	}
+
+	for _, tok := range fields {
+		if strings.HasPrefix(tok, "-") {
+			// Inspect --flag=value and attached short flags like -xevil.com:8080 or -HHost:evil.com.
+			if eq := strings.IndexByte(tok, '='); eq > 0 && eq+1 < len(tok) {
+				if stop, v, st, rs := record(checkCandidate(tok[eq+1:])); stop {
+					return v, st, rs
+				}
+				continue
+			}
+			if len(tok) > 2 && tok[1] != '-' {
+				if stop, v, st, rs := record(checkCandidate(tok[2:])); stop {
+					return v, st, rs
+				}
+			}
 			continue
 		}
-		if stop, v, st, rs := record(checkDomain(clean)); stop {
+		if stop, v, st, rs := record(checkCandidate(tok)); stop {
 			return v, st, rs
+		}
+	}
+
+	// 7. Enforce RoE allowed_ports when configured (explicit -p/--port flags and target_hosts :port).
+	if len(r.AllowedPorts) > 0 {
+		if ok, reason := checkAllowedPorts(r, command, targetHosts); !ok {
+			return VerdictDeny, "", reason
 		}
 	}
 
@@ -1252,6 +1353,168 @@ func checkScopePolicy(r *roe.RoE, command string, targetHosts []string, mode str
 		return VerdictAsk, "scope_dns", askReason
 	}
 	return VerdictAllow, "", ""
+}
+
+func splitScopeTokens(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool {
+		switch r {
+		case ' ', '\t', '\n', '\r', ';', '&', '|', '(', ')', '<', '>', '`':
+			return true
+		}
+		return false
+	})
+}
+
+func extractURLPort(raw string) (int, bool) {
+	if u, err := url.Parse(raw); err == nil {
+		if ps := u.Port(); ps != "" {
+			return parsePortNumber(ps)
+		}
+		return 0, false
+	}
+	idx := strings.Index(raw, "://")
+	if idx < 0 {
+		return 0, false
+	}
+	auth := raw[idx+3:]
+	if cut := strings.IndexAny(auth, "/?#"); cut >= 0 {
+		auth = auth[:cut]
+	}
+	if at := strings.LastIndex(auth, "@"); at >= 0 {
+		auth = auth[at+1:]
+	}
+	if strings.HasPrefix(auth, "[") {
+		if closeIdx := strings.IndexByte(auth, ']'); closeIdx > 0 && closeIdx+2 <= len(auth) && auth[closeIdx+1] == ':' {
+			return parsePortNumber(auth[closeIdx+2:])
+		}
+		return 0, false
+	}
+	if colon := strings.LastIndexByte(auth, ':'); colon > 0 && colon+1 < len(auth) {
+		return parsePortNumber(auth[colon+1:])
+	}
+	return 0, false
+}
+
+func parsePortNumber(s string) (int, bool) {
+	s = strings.TrimSpace(s)
+	if !isAllDigits(s) || len(s) > 5 {
+		return 0, false
+	}
+	p, err := strconv.Atoi(s)
+	if err != nil || p < 1 || p > 65535 {
+		return 0, false
+	}
+	return p, true
+}
+
+var pidFlagCommands = map[string]bool{
+	"ps": true, "kill": true, "pkill": true, "pgrep": true, "top": true, "htop": true,
+	"strace": true, "ltrace": true, "ionice": true, "chrt": true, "taskset": true,
+	"gdb": true, "renice": true, "lsof": true, "mkdir": true,
+}
+
+func checkAllowedPorts(r *roe.RoE, command string, targetHosts []string) (bool, string) {
+	for _, th := range targetHosts {
+		t := strings.TrimSpace(th)
+		if strings.HasPrefix(t, "[") {
+			if closeIdx := strings.IndexByte(t, ']'); closeIdx > 0 && closeIdx+2 <= len(t) && t[closeIdx+1] == ':' {
+				if p, ok := parsePortNumber(t[closeIdx+2:]); ok {
+					if allowed, reason := r.IsPortAllowed(p); !allowed {
+						return false, reason
+					}
+				}
+			}
+			continue
+		}
+		if strings.Count(t, ":") == 1 {
+			if idx := strings.IndexByte(t, ':'); idx > 0 {
+				if p, ok := parsePortNumber(t[idx+1:]); ok {
+					if allowed, reason := r.IsPortAllowed(p); !allowed {
+						return false, reason
+					}
+				}
+			}
+		}
+	}
+
+	for _, seg := range splitShellSegments(command) {
+		if len(seg.tokens) == 0 {
+			continue
+		}
+		bin, args, ok := unwrapExecutionWrappers(seg.tokens)
+		if !ok {
+			continue
+		}
+		skipShortP := pidFlagCommands[bin]
+		for i := 0; i < len(args); i++ {
+			tok := args[i]
+			lower := strings.ToLower(tok)
+			var spec string
+			switch {
+			case !skipShortP && tok == "-p-":
+				return false, "full port range (-p-) violates restricted allowed_ports"
+			case !skipShortP && tok == "-p" && i+1 < len(args):
+				spec = args[i+1]
+				i++
+			case !skipShortP && strings.HasPrefix(tok, "-p") && len(tok) > 2 && !strings.HasPrefix(tok, "--"):
+				spec = tok[2:]
+			case (lower == "--port" || lower == "--ports") && i+1 < len(args):
+				spec = args[i+1]
+				i++
+			case strings.HasPrefix(lower, "--port="):
+				spec = tok[len("--port="):]
+			case strings.HasPrefix(lower, "--ports="):
+				spec = tok[len("--ports="):]
+			default:
+				continue
+			}
+			if ok, reason := validatePortSpec(r, spec); !ok {
+				return false, reason
+			}
+		}
+	}
+	return true, ""
+}
+
+func validatePortSpec(r *roe.RoE, spec string) (bool, string) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
+		return true, ""
+	}
+	if spec == "-" {
+		return false, "full port range (-p-) violates restricted allowed_ports"
+	}
+	for _, part := range strings.Split(spec, ",") {
+		p := strings.TrimSpace(part)
+		if p == "" {
+			continue
+		}
+		// Strip optional nmap protocol prefix (T:, U:, S:).
+		if len(p) > 2 && p[1] == ':' && (p[0] == 'T' || p[0] == 't' || p[0] == 'U' || p[0] == 'u' || p[0] == 'S' || p[0] == 's') {
+			p = p[2:]
+		}
+		if dash := strings.IndexByte(p, '-'); dash > 0 && dash+1 < len(p) {
+			lo, okLo := parsePortNumber(p[:dash])
+			hi, okHi := parsePortNumber(p[dash+1:])
+			if okLo && okHi && lo <= hi {
+				if hi-lo+1 > len(r.AllowedPorts) {
+					return false, fmt.Sprintf("port range %d-%d is not within allowed_ports", lo, hi)
+				}
+				for port := lo; port <= hi; port++ {
+					if allowed, reason := r.IsPortAllowed(port); !allowed {
+						return false, reason
+					}
+				}
+			}
+			continue
+		}
+		if port, ok := parsePortNumber(p); ok {
+			if allowed, reason := r.IsPortAllowed(port); !allowed {
+				return false, reason
+			}
+		}
+	}
+	return true, ""
 }
 
 func extractURLHost(raw string) (string, bool) {

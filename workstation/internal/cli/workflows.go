@@ -247,40 +247,102 @@ func (a *App) cmdCloseout(ctx context.Context, st Styler, args []string) error {
 			fmt.Fprintf(a.Stderr, "%s Workspace preserved\n", st.Cyan("i"))
 		}
 		if doWipe {
-			if mgr, _, mErr := a.newManager(); mErr == nil {
-				if info, iErr := mgr.Info(ctx, eng); iErr == nil && info != nil {
-					if strings.EqualFold(info.State, "running") {
-						_ = mgr.Stop(ctx, eng)
-					}
-					if rmErr := mgr.Runtime.Remove(ctx, container.ContainerName(eng), true); rmErr != nil {
-						return rmErr
+			mgr, _, mErr := a.newManager()
+			if mErr != nil {
+				return fmt.Errorf("initialize container runtime for wipe: %w", mErr)
+			}
+			info, iErr := mgr.Info(ctx, eng)
+			if iErr != nil && !isContainerNotFound(iErr) {
+				return fmt.Errorf("inspect container %s for wipe: %w", eng, iErr)
+			}
+			if iErr == nil && info != nil {
+				if strings.EqualFold(info.State, "running") {
+					if stopErr := mgr.Stop(ctx, eng); stopErr != nil {
+						return fmt.Errorf("stop container %s before wipe: %w", eng, stopErr)
 					}
 				}
+				if rmErr := mgr.Runtime.Remove(ctx, container.ContainerName(eng), true); rmErr != nil {
+					return fmt.Errorf("remove container %s before wipe: %w", eng, rmErr)
+				}
 			}
-			if err := secureWipeEngagementWorkspace(cfg.Paths.Workspaces, eng); err != nil {
+			if err := secureWipeEngagementState(cfg.Paths.BaseDir, cfg.Paths.Workspaces, cfg.Paths.Sentinel, eng); err != nil {
 				return err
 			}
-			fmt.Fprintf(a.Stdout, "%s Wiped workspace & container for %s\n", st.Green("✓"), st.Bold(eng))
+			fmt.Fprintf(a.Stdout, "%s Wiped workspace, sentinel, sync state & container for %s\n", st.Green("✓"), st.Bold(eng))
 		}
 	}
 	return nil
 }
 
-func secureWipeEngagementWorkspace(workspacesDir, eng string) error {
-	baseWS := filepath.Clean(workspacesDir)
-	wsPath := filepath.Clean(filepath.Join(baseWS, eng))
-	rel, err := filepath.Rel(baseWS, wsPath)
-	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
-		return fmt.Errorf("refusing to wipe unsafe workspace path %s", wsPath)
+func isContainerNotFound(err error) bool {
+	if err == nil {
+		return false
 	}
-	for _, sensitive := range []string{".aits-history.json", ".aits-oracle-map.json"} {
-		p := filepath.Join(wsPath, sensitive)
-		if err := closeout.SecureRemoveFile(p); err != nil && !os.IsNotExist(err) {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "no such container") ||
+		strings.Contains(msg, "no container with")
+}
+
+func safeChildPath(parent, child string) (string, error) {
+	base := filepath.Clean(parent)
+	target := filepath.Clean(filepath.Join(base, child))
+	rel, err := filepath.Rel(base, target)
+	if err != nil || rel == "." || strings.HasPrefix(rel, "..") {
+		return "", fmt.Errorf("refusing to wipe unsafe path %s", target)
+	}
+	return target, nil
+}
+
+func secureWipeEngagementState(baseDir, workspacesDir, sentinelDir, eng string) error {
+	if workspacesDir != "" {
+		wsPath, err := safeChildPath(workspacesDir, eng)
+		if err != nil {
 			return err
 		}
+		for _, sensitive := range []string{".aits-history.json", ".aits-oracle-map.json"} {
+			p := filepath.Join(wsPath, sensitive)
+			if err := closeout.SecureRemoveFile(p); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
+		if err := os.RemoveAll(wsPath); err != nil {
+			return fmt.Errorf("wipe workspace %s: %w", wsPath, err)
+		}
 	}
-	if err := os.RemoveAll(wsPath); err != nil {
-		return fmt.Errorf("wipe workspace %s: %w", wsPath, err)
+
+	if sentinelDir == "" && baseDir != "" {
+		sentinelDir = filepath.Join(baseDir, "sentinel")
+	}
+	if sentinelDir != "" {
+		sentPath, err := safeChildPath(sentinelDir, eng)
+		if err != nil {
+			return err
+		}
+		if err := os.RemoveAll(sentPath); err != nil {
+			return fmt.Errorf("wipe sentinel dir %s: %w", sentPath, err)
+		}
+	}
+
+	if baseDir != "" {
+		syncDir, err := safeChildPath(filepath.Join(baseDir, "sync"), eng)
+		if err != nil {
+			return err
+		}
+		if err := closeout.SecureRemoveFile(filepath.Join(syncDir, "history.enc")); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if err := os.RemoveAll(syncDir); err != nil {
+			return fmt.Errorf("wipe sync dir %s: %w", syncDir, err)
+		}
+
+		syncKeyPath, err := safeChildPath(filepath.Join(baseDir, "sync-keys"), eng+".key")
+		if err != nil {
+			return err
+		}
+		if err := closeout.SecureRemoveFile(syncKeyPath); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("wipe sync key %s: %w", syncKeyPath, err)
+		}
 	}
 	return nil
 }

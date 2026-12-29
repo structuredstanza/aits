@@ -58,11 +58,17 @@ jobs:
 
       - name: Compute image metadata
         id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
         run: |
           OWNER_LOWER="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
-          TAG="${{ github.event.inputs.tag || 'latest' }}"
+          TAG="${INPUT_TAG:-latest}"
           if [[ "${GITHUB_EVENT_NAME}" == "schedule" ]]; then
             TAG="nightly"
+          fi
+          if [[ ! "${TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "error: invalid image tag '${TAG}' (allowed: ^[A-Za-z0-9._-]+$)" >&2
+            exit 1
           fi
           echo "image_prefix=${REGISTRY}/${OWNER_LOWER}/aits" >> "${GITHUB_OUTPUT}"
           echo "tag=${TAG}" >> "${GITHUB_OUTPUT}"
@@ -78,14 +84,17 @@ jobs:
         if: github.event.inputs.push_images != 'false'
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_ACTOR: ${{ github.actor }}
         run: |
-          echo "${GHCR_TOKEN}" | podman login "${REGISTRY}" -u "${{ github.actor }}" --password-stdin
+          echo "${GHCR_TOKEN}" | podman login "${REGISTRY}" -u "${GH_ACTOR}" --password-stdin
 
       - name: Build local amd64 base image for smoke testing
+        env:
+          INSTALL_DESKTOP: ${{ github.event.inputs.install_desktop || 'false' }}
         run: |
           podman build \
             --platform linux/amd64 \
-            --build-arg "INSTALL_DESKTOP=${{ github.event.inputs.install_desktop || 'false' }}" \
+            --build-arg "INSTALL_DESKTOP=${INSTALL_DESKTOP}" \
             -t aits/base:smoke \
             -f workstation/images/base/Dockerfile \
             .
@@ -109,14 +118,23 @@ jobs:
 
       - name: Build and push multi-arch base OCI manifest via Podman
         if: github.event.inputs.push_images != 'false'
+        env:
+          IMAGE_PREFIX: ${{ steps.meta.outputs.image_prefix }}
+          BASE_TAG: ${{ steps.meta.outputs.tag }}
+          SHA_TAG: ${{ steps.meta.outputs.sha_tag }}
+          INSTALL_DESKTOP: ${{ github.event.inputs.install_desktop || 'false' }}
         run: |
-          MANIFEST="${{ steps.meta.outputs.image_prefix }}-base:${{ steps.meta.outputs.tag }}"
-          SHA_REF="${{ steps.meta.outputs.image_prefix }}-base:${{ steps.meta.outputs.sha_tag }}"
+          if [[ ! "${BASE_TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "error: invalid image tag '${BASE_TAG}'" >&2
+            exit 1
+          fi
+          MANIFEST="${IMAGE_PREFIX}-base:${BASE_TAG}"
+          SHA_REF="${IMAGE_PREFIX}-base:${SHA_TAG}"
           podman manifest create "${MANIFEST}"
           podman build \
             --platform "${PLATFORMS}" \
             --manifest "${MANIFEST}" \
-            --build-arg "INSTALL_DESKTOP=${{ github.event.inputs.install_desktop || 'false' }}" \
+            --build-arg "INSTALL_DESKTOP=${INSTALL_DESKTOP}" \
             -f workstation/images/base/Dockerfile \
             .
           podman manifest push --all "${MANIFEST}" "docker://${MANIFEST}"
@@ -145,8 +163,9 @@ jobs:
         if: github.event.inputs.push_images != 'false'
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_ACTOR: ${{ github.actor }}
         run: |
-          echo "${GHCR_TOKEN}" | podman login "${REGISTRY}" -u "${{ github.actor }}" --password-stdin
+          echo "${GHCR_TOKEN}" | podman login "${REGISTRY}" -u "${GH_ACTOR}" --password-stdin
 
       - name: Download local base image artifact (dry-run)
         if: github.event.inputs.push_images == 'false'
@@ -160,35 +179,54 @@ jobs:
         run: podman load -i /tmp/aits-base-smoke.tar
 
       - name: Build local amd64 ${{ matrix.profile }} image for smoke testing
+        env:
+          IMAGE_PREFIX: ${{ needs.build-base.outputs.image_prefix }}
+          BASE_TAG: ${{ needs.build-base.outputs.tag }}
+          PUSH_IMAGES: ${{ github.event.inputs.push_images }}
+          PROFILE: ${{ matrix.profile }}
         run: |
-          BASE_REF="${{ needs.build-base.outputs.image_prefix }}-base:${{ needs.build-base.outputs.tag }}"
-          if [[ "${{ github.event.inputs.push_images }}" == "false" ]]; then
+          if [[ ! "${BASE_TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "error: invalid image tag '${BASE_TAG}'" >&2
+            exit 1
+          fi
+          BASE_REF="${IMAGE_PREFIX}-base:${BASE_TAG}"
+          if [[ "${PUSH_IMAGES}" == "false" ]]; then
             BASE_REF="localhost/aits/base:smoke"
           fi
           podman build \
             --platform linux/amd64 \
             --build-arg "BASE_IMAGE=${BASE_REF}" \
-            -t "aits/${{ matrix.profile }}:smoke" \
-            -f "workstation/images/${{ matrix.profile }}/Dockerfile" \
-            "workstation/images/${{ matrix.profile }}"
+            -t "aits/${PROFILE}:smoke" \
+            -f "workstation/images/${PROFILE}/Dockerfile" \
+            "workstation/images/${PROFILE}"
 
       - name: Smoke-test ${{ matrix.profile }} image with Podman
         env:
           CONTAINER_RUNTIME: podman
-        run: bash workstation/images/scripts/smoke-test.sh "aits/${{ matrix.profile }}:smoke" "${{ matrix.profile }}"
+          PROFILE: ${{ matrix.profile }}
+        run: bash workstation/images/scripts/smoke-test.sh "aits/${PROFILE}:smoke" "${PROFILE}"
 
       - name: Build and push multi-arch ${{ matrix.profile }} OCI manifest via Podman
         if: github.event.inputs.push_images != 'false'
+        env:
+          IMAGE_PREFIX: ${{ needs.build-base.outputs.image_prefix }}
+          BASE_TAG: ${{ needs.build-base.outputs.tag }}
+          SHA_TAG: ${{ needs.build-base.outputs.sha_tag }}
+          PROFILE: ${{ matrix.profile }}
         run: |
-          MANIFEST="${{ needs.build-base.outputs.image_prefix }}-${{ matrix.profile }}:${{ needs.build-base.outputs.tag }}"
-          SHA_REF="${{ needs.build-base.outputs.image_prefix }}-${{ matrix.profile }}:${{ needs.build-base.outputs.sha_tag }}"
+          if [[ ! "${BASE_TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "error: invalid image tag '${BASE_TAG}'" >&2
+            exit 1
+          fi
+          MANIFEST="${IMAGE_PREFIX}-${PROFILE}:${BASE_TAG}"
+          SHA_REF="${IMAGE_PREFIX}-${PROFILE}:${SHA_TAG}"
           podman manifest create "${MANIFEST}"
           podman build \
             --platform "${PLATFORMS}" \
             --manifest "${MANIFEST}" \
-            --build-arg "BASE_IMAGE=${{ needs.build-base.outputs.image_prefix }}-base:${{ needs.build-base.outputs.tag }}" \
-            -f "workstation/images/${{ matrix.profile }}/Dockerfile" \
-            "workstation/images/${{ matrix.profile }}"
+            --build-arg "BASE_IMAGE=${IMAGE_PREFIX}-base:${BASE_TAG}" \
+            -f "workstation/images/${PROFILE}/Dockerfile" \
+            "workstation/images/${PROFILE}"
           podman manifest push --all "${MANIFEST}" "docker://${MANIFEST}"
           podman manifest push --all "${MANIFEST}" "docker://${SHA_REF}"
 
@@ -211,8 +249,9 @@ jobs:
         if: github.event.inputs.push_images != 'false'
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_ACTOR: ${{ github.actor }}
         run: |
-          echo "${GHCR_TOKEN}" | podman login "${REGISTRY}" -u "${{ github.actor }}" --password-stdin
+          echo "${GHCR_TOKEN}" | podman login "${REGISTRY}" -u "${GH_ACTOR}" --password-stdin
 
       - name: Download local base image artifact (dry-run)
         if: github.event.inputs.push_images == 'false'
@@ -226,9 +265,17 @@ jobs:
         run: podman load -i /tmp/aits-base-smoke.tar
 
       - name: Build local amd64 full image for smoke testing
+        env:
+          IMAGE_PREFIX: ${{ needs.build-base.outputs.image_prefix }}
+          BASE_TAG: ${{ needs.build-base.outputs.tag }}
+          PUSH_IMAGES: ${{ github.event.inputs.push_images }}
         run: |
-          BASE_REF="${{ needs.build-base.outputs.image_prefix }}-base:${{ needs.build-base.outputs.tag }}"
-          if [[ "${{ github.event.inputs.push_images }}" == "false" ]]; then
+          if [[ ! "${BASE_TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "error: invalid image tag '${BASE_TAG}'" >&2
+            exit 1
+          fi
+          BASE_REF="${IMAGE_PREFIX}-base:${BASE_TAG}"
+          if [[ "${PUSH_IMAGES}" == "false" ]]; then
             BASE_REF="localhost/aits/base:smoke"
           fi
           podman build \
@@ -245,14 +292,22 @@ jobs:
 
       - name: Build and push multi-arch full OCI manifest via Podman
         if: github.event.inputs.push_images != 'false'
+        env:
+          IMAGE_PREFIX: ${{ needs.build-base.outputs.image_prefix }}
+          BASE_TAG: ${{ needs.build-base.outputs.tag }}
+          SHA_TAG: ${{ needs.build-base.outputs.sha_tag }}
         run: |
-          MANIFEST="${{ needs.build-base.outputs.image_prefix }}-full:${{ needs.build-base.outputs.tag }}"
-          SHA_REF="${{ needs.build-base.outputs.image_prefix }}-full:${{ needs.build-base.outputs.sha_tag }}"
+          if [[ ! "${BASE_TAG}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "error: invalid image tag '${BASE_TAG}'" >&2
+            exit 1
+          fi
+          MANIFEST="${IMAGE_PREFIX}-full:${BASE_TAG}"
+          SHA_REF="${IMAGE_PREFIX}-full:${SHA_TAG}"
           podman manifest create "${MANIFEST}"
           podman build \
             --platform "${PLATFORMS}" \
             --manifest "${MANIFEST}" \
-            --build-arg "BASE_IMAGE=${{ needs.build-base.outputs.image_prefix }}-base:${{ needs.build-base.outputs.tag }}" \
+            --build-arg "BASE_IMAGE=${IMAGE_PREFIX}-base:${BASE_TAG}" \
             -f workstation/images/full/Dockerfile \
             workstation/images/full
           podman manifest push --all "${MANIFEST}" "docker://${MANIFEST}"

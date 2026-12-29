@@ -4,6 +4,9 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -11,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 )
 
@@ -22,8 +26,8 @@ func TestEncryptDecryptBytes_RoundTripAndTamper(t *testing.T) {
 	if err != nil {
 		t.Fatalf("EncryptBytes: %v", err)
 	}
-	if !bytes.HasPrefix(enc, []byte("AITSENC1")) {
-		t.Fatalf("missing AITSENC1 header: %q", enc[:8])
+	if !bytes.HasPrefix(enc, []byte(magicHeaderV2)) {
+		t.Fatalf("missing %s header: %q", magicHeaderV2, enc[:8])
 	}
 	if bytes.Contains(enc, plain) {
 		t.Fatalf("ciphertext contains plaintext")
@@ -35,6 +39,26 @@ func TestEncryptDecryptBytes_RoundTripAndTamper(t *testing.T) {
 	}
 	if !bytes.Equal(dec, plain) {
 		t.Fatalf("DecryptBytes = %q, want %q", dec, plain)
+	}
+
+	// Backward compatibility: legacy AITSENC1 ciphertext still decrypts cleanly.
+	salt := make([]byte, saltSize)
+	_, _ = rand.Read(salt)
+	k1 := deriveKeyV1(pass, salt)
+	blk, err := aes.NewCipher(k1[:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcm, err := cipher.NewGCM(blk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	_, _ = rand.Read(nonce)
+	v1Out := append(append(append([]byte(magicHeaderV1), salt...), nonce...), gcm.Seal(nil, nonce, plain, []byte(magicHeaderV1))...)
+	decV1, err := DecryptBytes(v1Out, pass)
+	if err != nil || !bytes.Equal(decV1, plain) {
+		t.Fatalf("legacy AITSENC1 decrypt failed: %q err=%v", decV1, err)
 	}
 
 	if _, err := DecryptBytes(enc, []byte("wrong-pass")); err == nil {
@@ -54,8 +78,9 @@ func TestEncryptDecryptBytes_RoundTripAndTamper(t *testing.T) {
 
 func TestSecureRemoveFile(t *testing.T) {
 	tmp := t.TempDir()
+	// Multi-chunk (>64 KiB) file wipes cleanly without size cap.
 	p := filepath.Join(tmp, ".aits-history.json")
-	if err := os.WriteFile(p, []byte(`{"secret":"hunter2"}`), 0o600); err != nil {
+	if err := os.WriteFile(p, bytes.Repeat([]byte("S"), 150*1024), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := SecureRemoveFile(p); err != nil {
@@ -63,6 +88,56 @@ func TestSecureRemoveFile(t *testing.T) {
 	}
 	if _, err := os.Stat(p); !os.IsNotExist(err) {
 		t.Fatalf("expected file removed, got err=%v", err)
+	}
+
+	// Symlink is unlinked without touching or wiping its target.
+	target := filepath.Join(tmp, "keep.txt")
+	if err := os.WriteFile(target, []byte("precious"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(tmp, "link.txt")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	if err := SecureRemoveFile(link); err != nil {
+		t.Fatalf("SecureRemoveFile symlink: %v", err)
+	}
+	got, err := os.ReadFile(target)
+	if err != nil || string(got) != "precious" {
+		t.Fatalf("symlink target was modified: %q err=%v", string(got), err)
+	}
+}
+
+func TestArchive_SkipsFIFOAndRejectsTraversal(t *testing.T) {
+	tmp := t.TempDir()
+	for _, bad := range []string{"../evil", "a/b", `a\b`, ".."} {
+		if _, err := Archive(ArchiveOptions{Engagement: bad, BaseDir: tmp}); err == nil {
+			t.Errorf("expected Archive(%q) to reject traversal", bad)
+		}
+	}
+
+	ws := filepath.Join(tmp, "workspaces", "fifo-eng")
+	if err := os.MkdirAll(ws, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, "ok.txt"), []byte("hello"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fifoPath := filepath.Join(ws, "trap.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Skipf("mkfifo unsupported: %v", err)
+	}
+
+	res, err := Archive(ArchiveOptions{
+		Engagement: "fifo-eng",
+		BaseDir:    tmp,
+		OutputPath: filepath.Join(tmp, "out.tar.gz"),
+	})
+	if err != nil {
+		t.Fatalf("Archive with FIFO failed: %v", err)
+	}
+	if len(res.Manifest.Files) != 1 || res.Manifest.Files[0].Path != "workspace/ok.txt" {
+		t.Fatalf("expected only regular file archived (FIFO skipped), got %+v", res.Manifest.Files)
 	}
 }
 

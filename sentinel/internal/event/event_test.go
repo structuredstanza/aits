@@ -544,3 +544,162 @@ func TestAgentIDHashChainOmitEmptyAndQuery(t *testing.T) {
 		t.Fatalf("expected 1 event matching recon-10, got %+v", got)
 	}
 }
+
+func TestVerifyChainStrictC10RejectsStrippingPrefixUnknownAndDupKeys(t *testing.T) {
+	tmp := t.TempDir()
+
+	// 1. Unchained prefix injection before chained event must fail VerifyChain.
+	prefixPath := filepath.Join(tmp, "prefix.json")
+	if err := Append(prefixPath, &Event{ContainerName: "c1", RawCommand: "id", ResolvedCommand: "id"}, false); err != nil {
+		t.Fatalf("Append unchained: %v", err)
+	}
+	if err := Append(prefixPath, &Event{ContainerName: "c1", RawCommand: "whoami", ResolvedCommand: "whoami"}, true); err != nil {
+		t.Fatalf("Append chained: %v", err)
+	}
+	vr, err := VerifyChain(prefixPath)
+	if err != nil {
+		t.Fatalf("VerifyChain prefix: %v", err)
+	}
+	if vr.Valid {
+		t.Fatalf("C10: expected unchained prefix injection to fail VerifyChain, got %+v", vr)
+	}
+
+	// 2. Full hash-stripping (all unchained) must fail VerifyChain, while AllowUnchained passes.
+	strippedPath := filepath.Join(tmp, "stripped.json")
+	if err := Append(strippedPath, &Event{ContainerName: "c1", RawCommand: "id", ResolvedCommand: "id"}, false); err != nil {
+		t.Fatalf("Append unchained: %v", err)
+	}
+	vr, err = VerifyChain(strippedPath)
+	if err != nil {
+		t.Fatalf("VerifyChain stripped: %v", err)
+	}
+	if vr.Valid {
+		t.Fatalf("C10: expected hash-stripped log to fail VerifyChain, got %+v", vr)
+	}
+	vrLegacy, err := VerifyChainWithOptions(strippedPath, VerifyChainOptions{AllowUnchained: true})
+	if err != nil || !vrLegacy.Valid {
+		t.Fatalf("expected AllowUnchained to validate unchained log, got vr=%+v err=%v", vrLegacy, err)
+	}
+
+	// Build a valid 1-line chained event to mutate for unknown field & duplicate key tests.
+	validPath := filepath.Join(tmp, "valid.json")
+	if err := Append(validPath, &Event{ContainerName: "c1", RawCommand: "id", ResolvedCommand: "id"}, true); err != nil {
+		t.Fatalf("Append valid: %v", err)
+	}
+	rawBytes, _ := os.ReadFile(validPath)
+	validLine := strings.TrimSpace(string(rawBytes))
+
+	// 3. Unknown JSON field rejected.
+	unknownPath := filepath.Join(tmp, "unknown.json")
+	unknownLine := strings.TrimSuffix(validLine, "}") + `,"evil_extra":true}` + "\n"
+	_ = os.WriteFile(unknownPath, []byte(unknownLine), 0o640)
+	vr, err = VerifyChain(unknownPath)
+	if err != nil || vr.Valid {
+		t.Fatalf("C10: expected unknown JSON field to fail VerifyChain, got vr=%+v err=%v", vr, err)
+	}
+
+	// 4. Duplicate JSON key rejected (top-level and nested).
+	dupTopPath := filepath.Join(tmp, "dup_top.json")
+	dupTopLine := strings.TrimSuffix(validLine, "}") + `,"raw_command":"evil"}` + "\n"
+	_ = os.WriteFile(dupTopPath, []byte(dupTopLine), 0o640)
+	vr, err = VerifyChain(dupTopPath)
+	if err != nil || vr.Valid {
+		t.Fatalf("C10: expected duplicate top-level JSON key to fail VerifyChain, got vr=%+v err=%v", vr, err)
+	}
+
+	dupNestedPath := filepath.Join(tmp, "dup_nested.json")
+	dupNestedLine := strings.TrimSuffix(validLine, "}") + `,"referenced_env_vars":{"A":"1","A":"2"}}` + "\n"
+	_ = os.WriteFile(dupNestedPath, []byte(dupNestedLine), 0o640)
+	vr, err = VerifyChain(dupNestedPath)
+	if err != nil || vr.Valid {
+		t.Fatalf("C10: expected duplicate nested JSON key to fail VerifyChain, got vr=%+v err=%v", vr, err)
+	}
+}
+
+func TestRedactCommandC11(t *testing.T) {
+	cases := []struct {
+		name    string
+		in      string
+		absent  []string
+		present []string
+	}{
+		{
+			name:    "inline_flags",
+			in:      `nxc smb 10.10.10.5 -u admin -p 'SuperPass!1' --password=SecretTwo --pass ThirdSecret`,
+			absent:  []string{"SuperPass!1", "SecretTwo", "ThirdSecret"},
+			present: []string{"-p [REDACTED]", "--password=[REDACTED]", "--pass [REDACTED]"},
+		},
+		{
+			name:    "url_and_domain_creds",
+			in:      `curl https://alice:MyUrlPass@10.0.0.1 && secretsdump.py corp.local/svc:DomainPass99@dc01 && getTGT.py corp.local\bob:WinPass!`,
+			absent:  []string{"MyUrlPass", "DomainPass99", "WinPass!"},
+			present: []string{"https://alice:[REDACTED]@10.0.0.1", "corp.local/svc:[REDACTED]@dc01", `corp.local\bob:[REDACTED]`},
+		},
+		{
+			name:    "auth_header_and_ntlm_hashes",
+			in:      `curl -H "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload12345.sig12345678" && pth-winexe -U admin%aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0 && evil -H :31d6cfe0d16ae931b73c59d7e0c089c0`,
+			absent:  []string{"eyJhbGciOiJIUzI1NiJ9", "31d6cfe0d16ae931b73c59d7e0c089c0", "aad3b435b51404eeaad3b435b51404ee"},
+			present: []string{"Authorization: Bearer [REDACTED]", "[REDACTED:NTLM_HASH]", ":[REDACTED]"},
+		},
+		{
+			name:    "exports_and_cloud_tokens",
+			in:      `export AWS_SECRET=mysecretval API_TOKEN="tok_123" && echo AKIAIOSFODNN7EXAMPLE ghp_1234567890abcdefghijklmnopqrstuvwxyz sk-proj-abcdefghijklmnop123456`,
+			absent:  []string{"mysecretval", "tok_123", "AKIAIOSFODNN7EXAMPLE", "ghp_1234567890abcdefghijklmnopqrstuvwxyz", "sk-proj-abcdefghijklmnop123456"},
+			present: []string{"export AWS_SECRET=[REDACTED]", "API_TOKEN=[REDACTED]", "[REDACTED:AWS_ACCESS_KEY]", "[REDACTED:GITHUB_TOKEN]", "[REDACTED:API_KEY]"},
+		},
+		{
+			name:    "preserves_env_var_refs",
+			in:      `nxc smb 10.10.10.5 -u admin -p $PASSWORD --pass ${ADMIN_PASS}`,
+			present: []string{"-p $PASSWORD", "--pass ${ADMIN_PASS}"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RedactCommand(tc.in)
+			for _, bad := range tc.absent {
+				if strings.Contains(got, bad) {
+					t.Errorf("secret %q leaked in %q", bad, got)
+				}
+			}
+			for _, want := range tc.present {
+				if !strings.Contains(got, want) {
+					t.Errorf("expected %q in %q", want, got)
+				}
+			}
+		})
+	}
+}
+
+func TestStoreCorruptTailRecoveryAndQuerySkipH42H44(t *testing.T) {
+	tmp := t.TempDir()
+	logPath := filepath.Join(tmp, "logs.json")
+
+	if err := Append(logPath, &Event{ContainerName: "c1", RawCommand: "first", ResolvedCommand: "first"}, true); err != nil {
+		t.Fatalf("Append 1: %v", err)
+	}
+	// Append trailing blank lines and a truncated/corrupt JSON line.
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o640)
+	if err != nil {
+		t.Fatalf("open: %v", err)
+	}
+	_, _ = f.WriteString("\n   \n{\"event_id\":\"partial-corrupt\n\n  \n")
+	_ = f.Close()
+
+	// H4.2: Subsequent Append recovers past blank/corrupt lines instead of wedging.
+	if err := Append(logPath, &Event{ContainerName: "c1", RawCommand: "second", ResolvedCommand: "second"}, true); err != nil {
+		t.Fatalf("H4.2: expected Append to recover past corrupt trailing line, got: %v", err)
+	}
+
+	// H4.4: Query gracefully skips corrupt line and returns both valid events.
+	events, err := Query(logPath, Filter{})
+	if err != nil {
+		t.Fatalf("H4.4: expected Query to skip corrupt line, got: %v", err)
+	}
+	if len(events) != 2 || events[0].RawCommand != "first" || events[1].RawCommand != "second" {
+		t.Fatalf("unexpected Query events after recovery: %+v", events)
+	}
+	if events[1].PrevEventHash != events[0].EventHash || events[1].PrevEventHash == "" {
+		t.Fatalf("H4.2: expected second event to chain from first event hash %q, got %q", events[0].EventHash, events[1].PrevEventHash)
+	}
+}

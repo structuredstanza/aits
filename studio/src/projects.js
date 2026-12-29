@@ -87,6 +87,10 @@ class BenchStore {
     }
     this.storageDir = storageDir;
     this.statePath = path.join(storageDir, 'bench-state.json');
+    /** @type {string | null} */
+    this.lastLoadError = null;
+    /** @type {string | null} */
+    this.corruptBackupPath = null;
     /** @type {{ version: number, projects: ProjectRecord[], rooms: RoomRecord[], sessions: SessionRecord[], killChain: Record<string, KillChainNode[]>, targets: Record<string, any[]> }} */
     this.state = {
       version: 1,
@@ -409,10 +413,13 @@ class BenchStore {
     if (!ip && !hostname) {
       throw new Error('Target IP or hostname is required');
     }
-    const key = (ip || hostname).toLowerCase();
-    const existing = this.state.targets[projectId].find(
-      (t) => String(t.ip || t.hostname || '').toLowerCase() === key
-    );
+    const ipLow = ip.toLowerCase();
+    const hostLow = hostname.toLowerCase();
+    const existing = this.state.targets[projectId].find((t) => {
+      const tIp = String(t.ip || '').trim().toLowerCase();
+      const tHost = String(t.hostname || '').trim().toLowerCase();
+      return Boolean((ipLow && tIp && tIp === ipLow) || (hostLow && tHost && tHost === hostLow));
+    });
     const ports = Array.isArray(target.ports)
       ? target.ports.map((p) => String(p).trim()).filter(Boolean)
       : String(target.ports || '')
@@ -478,30 +485,85 @@ class BenchStore {
       `.bench-state.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`
     );
     const payload = JSON.stringify(this.state, null, 2) + '\n';
-    fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
-    fs.chmodSync(tmpPath, 0o600);
-    fs.renameSync(tmpPath, this.statePath);
+    let renamed = false;
+    try {
+      fs.writeFileSync(tmpPath, payload, { encoding: 'utf8', mode: 0o600 });
+      fs.chmodSync(tmpPath, 0o600);
+      fs.renameSync(tmpPath, this.statePath);
+      renamed = true;
+    } finally {
+      if (!renamed) {
+        try {
+          fs.unlinkSync(tmpPath);
+        } catch (_) {
+          // ignore cleanup error
+        }
+      }
+    }
+  }
+
+  /**
+   * Preserves a corrupt/unreadable state file under a timestamped `.corrupt.<ts>` backup.
+   * @param {unknown} err
+   */
+  _preserveCorruptState(err) {
+    const backupPath = `${this.statePath}.corrupt.${Date.now()}`;
+    try {
+      if (fs.existsSync(this.statePath)) {
+        try {
+          fs.renameSync(this.statePath, backupPath);
+        } catch (_) {
+          fs.copyFileSync(this.statePath, backupPath);
+        }
+        try {
+          fs.chmodSync(backupPath, 0o600);
+        } catch (_) {
+          // ignore chmod error
+        }
+        this.corruptBackupPath = backupPath;
+      }
+    } catch (_) {
+      // ignore backup error
+    }
+    this.lastLoadError = err instanceof Error ? err.message : String(err);
   }
 
   /**
    * Loads persisted state from disk if present.
+   * Ignores ENOENT cleanly; preserves corrupt files before rethrowing.
    * @returns {BenchStore['state']}
    */
   load() {
-    if (!fs.existsSync(this.statePath)) {
-      return this.state;
+    this.lastLoadError = null;
+    this.corruptBackupPath = null;
+    let raw;
+    try {
+      raw = fs.readFileSync(this.statePath, 'utf8');
+    } catch (err) {
+      if (err && /** @type {NodeJS.ErrnoException} */ (err).code === 'ENOENT') {
+        return this.state;
+      }
+      this._preserveCorruptState(err);
+      throw err;
     }
-    const raw = fs.readFileSync(this.statePath, 'utf8');
-    const parsed = JSON.parse(raw);
-    this.state = {
-      version: typeof parsed.version === 'number' ? parsed.version : 1,
-      projects: Array.isArray(parsed.projects) ? parsed.projects : [],
-      rooms: Array.isArray(parsed.rooms) ? parsed.rooms : [],
-      sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
-      killChain: parsed.killChain && typeof parsed.killChain === 'object' ? parsed.killChain : {},
-      targets: parsed.targets && typeof parsed.targets === 'object' ? parsed.targets : {}
-    };
-    return this.state;
+    try {
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('State file root must be a JSON object');
+      }
+      this.state = {
+        version: typeof parsed.version === 'number' ? parsed.version : 1,
+        projects: Array.isArray(parsed.projects) ? parsed.projects : [],
+        rooms: Array.isArray(parsed.rooms) ? parsed.rooms : [],
+        sessions: Array.isArray(parsed.sessions) ? parsed.sessions : [],
+        killChain: parsed.killChain && typeof parsed.killChain === 'object' ? parsed.killChain : {},
+        targets: parsed.targets && typeof parsed.targets === 'object' ? parsed.targets : {}
+      };
+      return this.state;
+    } catch (err) {
+      this._preserveCorruptState(err);
+      throw err;
+    }
   }
 }
 

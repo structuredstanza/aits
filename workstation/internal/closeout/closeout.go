@@ -7,25 +7,29 @@ import (
 	"compress/gzip"
 	"crypto/aes"
 	"crypto/cipher"
+	"crypto/pbkdf2"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
 const (
-	magicHeader      = "AITSENC1"
-	saltSize         = 16
-	kdfIterations    = 100000
-	maxSecureWipeLen = 16 << 20 // 16 MiB
+	magicHeaderV1   = "AITSENC1"
+	magicHeaderV2   = "AITSENC2"
+	saltSize        = 16
+	kdfIterationsV1 = 100000
+	kdfIterationsV2 = 600000
 )
 
 // ArchiveOptions configures engagement evidence bundling and optional encryption.
@@ -64,12 +68,22 @@ type ArchiveResult struct {
 	Manifest    Manifest
 }
 
-func deriveKey(passphrase, salt []byte) [32]byte {
+func validateEngagement(eng string) error {
+	if eng == "" {
+		return errors.New("engagement name is required")
+	}
+	if eng == "." || eng == ".." || strings.Contains(eng, "..") || strings.ContainsAny(eng, `/\`) || strings.ContainsRune(eng, '\x00') {
+		return fmt.Errorf("invalid engagement name %q: path traversal not allowed", eng)
+	}
+	return nil
+}
+
+func deriveKeyV1(passphrase, salt []byte) [32]byte {
 	h := sha256.New()
 	h.Write(salt)
 	h.Write(passphrase)
 	sum := h.Sum(nil)
-	for i := 1; i < kdfIterations; i++ {
+	for i := 1; i < kdfIterationsV1; i++ {
 		h.Reset()
 		h.Write(sum)
 		h.Write(salt)
@@ -80,8 +94,12 @@ func deriveKey(passphrase, salt []byte) [32]byte {
 	return key
 }
 
+func deriveKeyV2(passphrase, salt []byte) ([]byte, error) {
+	return pbkdf2.Key(sha256.New, string(passphrase), salt, kdfIterationsV2, 32)
+}
+
 // EncryptBytes encrypts plaintext using AES-256-GCM with a random 16-byte salt
-// and iterated SHA-256 key derivation, returning an AITSENC1 envelope.
+// and PBKDF2-HMAC-SHA256 (600,000 rounds), returning an AITSENC2 envelope.
 func EncryptBytes(plaintext, passphrase []byte) ([]byte, error) {
 	if len(passphrase) == 0 {
 		return nil, errors.New("passphrase is required")
@@ -90,8 +108,11 @@ func EncryptBytes(plaintext, passphrase []byte) ([]byte, error) {
 	if _, err := rand.Read(salt); err != nil {
 		return nil, fmt.Errorf("generate salt: %w", err)
 	}
-	key := deriveKey(passphrase, salt)
-	block, err := aes.NewCipher(key[:])
+	key, err := deriveKeyV2(passphrase, salt)
+	if err != nil {
+		return nil, fmt.Errorf("derive key: %w", err)
+	}
+	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, fmt.Errorf("init cipher: %w", err)
 	}
@@ -104,25 +125,43 @@ func EncryptBytes(plaintext, passphrase []byte) ([]byte, error) {
 		return nil, fmt.Errorf("generate nonce: %w", err)
 	}
 
-	headerLen := len(magicHeader) + saltSize + len(nonce)
+	headerLen := len(magicHeaderV2) + saltSize + len(nonce)
 	out := make([]byte, headerLen, headerLen+len(plaintext)+gcm.Overhead())
-	copy(out, magicHeader)
-	copy(out[len(magicHeader):], salt)
-	copy(out[len(magicHeader)+saltSize:], nonce)
-	return gcm.Seal(out, nonce, plaintext, []byte(magicHeader)), nil
+	copy(out, magicHeaderV2)
+	copy(out[len(magicHeaderV2):], salt)
+	copy(out[len(magicHeaderV2)+saltSize:], nonce)
+	return gcm.Seal(out, nonce, plaintext, []byte(magicHeaderV2)), nil
 }
 
-// DecryptBytes decrypts an AITSENC1 envelope produced by EncryptBytes.
+// DecryptBytes decrypts an AITSENC2 (PBKDF2-HMAC-SHA256) or legacy AITSENC1 envelope.
 func DecryptBytes(ciphertext, passphrase []byte) ([]byte, error) {
 	if len(passphrase) == 0 {
 		return nil, errors.New("passphrase is required")
 	}
-	if len(ciphertext) < len(magicHeader)+saltSize || string(ciphertext[:len(magicHeader)]) != magicHeader {
+	var magic string
+	switch {
+	case len(ciphertext) >= len(magicHeaderV2)+saltSize && string(ciphertext[:len(magicHeaderV2)]) == magicHeaderV2:
+		magic = magicHeaderV2
+	case len(ciphertext) >= len(magicHeaderV1)+saltSize && string(ciphertext[:len(magicHeaderV1)]) == magicHeaderV1:
+		magic = magicHeaderV1
+	default:
 		return nil, errors.New("invalid encrypted archive header")
 	}
-	salt := ciphertext[len(magicHeader) : len(magicHeader)+saltSize]
-	key := deriveKey(passphrase, salt)
-	block, err := aes.NewCipher(key[:])
+
+	salt := ciphertext[len(magic) : len(magic)+saltSize]
+	var key []byte
+	if magic == magicHeaderV2 {
+		var err error
+		key, err = deriveKeyV2(passphrase, salt)
+		if err != nil {
+			return nil, fmt.Errorf("derive key: %w", err)
+		}
+	} else {
+		k1 := deriveKeyV1(passphrase, salt)
+		key = k1[:]
+	}
+
+	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, fmt.Errorf("init cipher: %w", err)
 	}
@@ -130,20 +169,20 @@ func DecryptBytes(ciphertext, passphrase []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("init gcm: %w", err)
 	}
-	nonceStart := len(magicHeader) + saltSize
+	nonceStart := len(magic) + saltSize
 	nonceEnd := nonceStart + gcm.NonceSize()
 	if len(ciphertext) < nonceEnd+gcm.Overhead() {
 		return nil, errors.New("truncated encrypted payload")
 	}
 	nonce := ciphertext[nonceStart:nonceEnd]
-	plaintext, err := gcm.Open(nil, nonce, ciphertext[nonceEnd:], []byte(magicHeader))
+	plaintext, err := gcm.Open(nil, nonce, ciphertext[nonceEnd:], []byte(magic))
 	if err != nil {
 		return nil, errors.New("decryption failed (wrong passphrase or corrupted data)")
 	}
 	return plaintext, nil
 }
 
-// SecureRemoveFile overwrites small sensitive files (<= 16 MiB) with zeros before removing them.
+// SecureRemoveFile overwrites regular files with zeros in 64 KiB chunks before removing them.
 func SecureRemoveFile(path string) error {
 	fi, err := os.Lstat(path)
 	if err != nil {
@@ -152,19 +191,25 @@ func SecureRemoveFile(path string) error {
 	if fi.IsDir() {
 		return fmt.Errorf("%s is a directory", path)
 	}
-	if fi.Mode()&os.ModeSymlink != 0 {
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
 		return os.Remove(path)
 	}
-	if fi.Size() > maxSecureWipeLen {
-		return fmt.Errorf("%s exceeds %d byte secure-remove limit", path, maxSecureWipeLen)
-	}
 	if fi.Size() > 0 {
-		f, err := os.OpenFile(path, os.O_WRONLY, 0)
+		f, err := os.OpenFile(path, os.O_WRONLY|syscall.O_NOFOLLOW, 0)
 		if err != nil {
 			return fmt.Errorf("open for wipe %s: %w", path, err)
 		}
-		var zeroBuf [32 * 1024]byte
-		rem := fi.Size()
+		fStat, sErr := f.Stat()
+		if sErr != nil {
+			_ = f.Close()
+			return fmt.Errorf("stat opened %s: %w", path, sErr)
+		}
+		if !fStat.Mode().IsRegular() || !os.SameFile(fi, fStat) {
+			_ = f.Close()
+			return fmt.Errorf("refusing to wipe %s: file changed during open", path)
+		}
+		var zeroBuf [64 * 1024]byte
+		rem := fStat.Size()
 		for rem > 0 {
 			n := int64(len(zeroBuf))
 			if rem < n {
@@ -177,7 +222,10 @@ func SecureRemoveFile(path string) error {
 			}
 			rem -= int64(written)
 		}
-		_ = f.Sync()
+		if err := f.Sync(); err != nil {
+			_ = f.Close()
+			return fmt.Errorf("sync wiped %s: %w", path, err)
+		}
 		if err := f.Close(); err != nil {
 			return fmt.Errorf("close wiped %s: %w", path, err)
 		}
@@ -189,8 +237,8 @@ func SecureRemoveFile(path string) error {
 // and manifest.json into a .tar.gz (or encrypted .tar.gz.enc when Passphrase is set).
 func Archive(opts ArchiveOptions) (*ArchiveResult, error) {
 	eng := strings.TrimSpace(opts.Engagement)
-	if eng == "" {
-		return nil, errors.New("engagement name is required")
+	if err := validateEngagement(eng); err != nil {
+		return nil, err
 	}
 	wsDir := opts.WorkspacesDir
 	if wsDir == "" && opts.BaseDir != "" {
@@ -219,13 +267,14 @@ func Archive(opts ArchiveOptions) (*ArchiveResult, error) {
 		return nil, err
 	}
 
-	type archiveEntry struct {
-		tarPath string
-		data    []byte
-		mode    int64
-		modTime time.Time
+	type archiveSource struct {
+		tarPath  string
+		hostPath string
+		data     []byte
+		mode     int64
+		modTime  time.Time
 	}
-	var entries []archiveEntry
+	var sources []archiveSource
 	now := time.Now().UTC()
 
 	collectDir := func(root, prefix string) error {
@@ -246,26 +295,23 @@ func Archive(opts ArchiveOptions) (*ArchiveResult, error) {
 			if walkErr != nil {
 				return walkErr
 			}
-			if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+			// Skip directories, symlinks, FIFOs, sockets, and device nodes so archiving never hangs or fails.
+			if !d.Type().IsRegular() {
 				return nil
 			}
 			rel, err := filepath.Rel(root, p)
 			if err != nil {
 				return err
 			}
-			data, err := os.ReadFile(p)
-			if err != nil {
-				return fmt.Errorf("read %s: %w", p, err)
-			}
 			fi, err := d.Info()
 			if err != nil {
 				return err
 			}
-			entries = append(entries, archiveEntry{
-				tarPath: filepath.ToSlash(filepath.Join(prefix, rel)),
-				data:    data,
-				mode:    int64(fi.Mode().Perm()),
-				modTime: fi.ModTime().UTC(),
+			sources = append(sources, archiveSource{
+				tarPath:  filepath.ToSlash(filepath.Join(prefix, rel)),
+				hostPath: p,
+				mode:     int64(fi.Mode().Perm()),
+				modTime:  fi.ModTime().UTC(),
 			})
 			return nil
 		})
@@ -284,7 +330,7 @@ func Archive(opts ArchiveOptions) (*ArchiveResult, error) {
 			return nil, err
 		}
 		if len(filteredAudit) > 0 {
-			entries = append(entries, archiveEntry{
+			sources = append(sources, archiveSource{
 				tarPath: "opsec-audit.ndjson",
 				data:    filteredAudit,
 				mode:    0o600,
@@ -293,41 +339,59 @@ func Archive(opts ArchiveOptions) (*ArchiveResult, error) {
 		}
 	}
 
-	if len(entries) == 0 && !opts.Force {
+	if len(sources) == 0 && !opts.Force {
 		return nil, fmt.Errorf("no workspace, sentinel, or audit data found for engagement %q", eng)
 	}
 
-	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].tarPath < entries[j].tarPath
+	sort.Slice(sources, func(i, j int) bool {
+		return sources[i].tarPath < sources[j].tarPath
 	})
+
+	outPath := strings.TrimSpace(opts.OutputPath)
+	if outPath == "" {
+		base := opts.BaseDir
+		if base == "" {
+			base = "."
+		}
+		outPath = filepath.Join(base, "archives", fmt.Sprintf("%s-%s.tar.gz", eng, now.Format("20060102T150405Z")))
+	}
+	encrypted := opts.Passphrase != ""
+	if encrypted && !strings.HasSuffix(outPath, ".enc") {
+		outPath += ".enc"
+	}
+
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o750); err != nil {
+		return nil, fmt.Errorf("create archive dir: %w", err)
+	}
+
+	tmpFile, err := os.CreateTemp(filepath.Dir(outPath), ".aits-archive-*.tmp")
+	if err != nil {
+		return nil, fmt.Errorf("create temp archive: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	keepTmp := false
+	defer func() {
+		if !keepTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmpFile.Chmod(0o600); err != nil {
+		_ = tmpFile.Close()
+		return nil, fmt.Errorf("chmod temp archive: %w", err)
+	}
 
 	manifest := Manifest{
 		Engagement:    eng,
 		CreatedAtUTC:  now.Format(time.RFC3339),
 		TraceVerified: traceStatus,
 		TraceError:    traceErrMsg,
-		Files:         make([]ManifestFile, 0, len(entries)),
-	}
-	for _, e := range entries {
-		sum := sha256.Sum256(e.data)
-		manifest.Files = append(manifest.Files, ManifestFile{
-			Path:   e.tarPath,
-			Size:   int64(len(e.data)),
-			SHA256: hex.EncodeToString(sum[:]),
-		})
+		Files:         make([]ManifestFile, 0, len(sources)),
 	}
 
-	manifestJSON, err := json.MarshalIndent(manifest, "", "  ")
-	if err != nil {
-		return nil, fmt.Errorf("marshal manifest: %w", err)
-	}
-	manifestJSON = append(manifestJSON, '\n')
-
-	var tarBuf bytes.Buffer
-	gw := gzip.NewWriter(&tarBuf)
+	gw := gzip.NewWriter(tmpFile)
 	tw := tar.NewWriter(gw)
 
-	writeTarEntry := func(name string, data []byte, mode int64, modTime time.Time) error {
+	writeBytesEntry := func(name string, data []byte, mode int64, modTime time.Time) (string, error) {
 		if mode == 0 {
 			mode = 0o600
 		}
@@ -338,55 +402,131 @@ func Archive(opts ArchiveOptions) (*ArchiveResult, error) {
 			ModTime: modTime,
 		}
 		if err := tw.WriteHeader(hdr); err != nil {
-			return err
+			return "", err
 		}
-		_, err := tw.Write(data)
-		return err
+		if _, err := tw.Write(data); err != nil {
+			return "", err
+		}
+		sum := sha256.Sum256(data)
+		return hex.EncodeToString(sum[:]), nil
 	}
 
-	for _, e := range entries {
-		if err := writeTarEntry(e.tarPath, e.data, e.mode, e.modTime); err != nil {
-			return nil, fmt.Errorf("write tar entry %s: %w", e.tarPath, err)
+	for _, s := range sources {
+		if s.hostPath != "" {
+			f, err := os.Open(s.hostPath)
+			if err != nil {
+				_ = tw.Close()
+				_ = gw.Close()
+				_ = tmpFile.Close()
+				return nil, fmt.Errorf("open %s: %w", s.hostPath, err)
+			}
+			fi, err := f.Stat()
+			if err != nil {
+				_ = f.Close()
+				_ = tw.Close()
+				_ = gw.Close()
+				_ = tmpFile.Close()
+				return nil, fmt.Errorf("stat %s: %w", s.hostPath, err)
+			}
+			if !fi.Mode().IsRegular() {
+				_ = f.Close()
+				continue
+			}
+			mode := s.mode
+			if mode == 0 {
+				mode = 0o600
+			}
+			hdr := &tar.Header{
+				Name:    s.tarPath,
+				Mode:    mode,
+				Size:    fi.Size(),
+				ModTime: fi.ModTime().UTC(),
+			}
+			if err := tw.WriteHeader(hdr); err != nil {
+				_ = f.Close()
+				_ = tw.Close()
+				_ = gw.Close()
+				_ = tmpFile.Close()
+				return nil, fmt.Errorf("write tar header %s: %w", s.tarPath, err)
+			}
+			h := sha256.New()
+			written, copyErr := io.CopyN(io.MultiWriter(tw, h), f, fi.Size())
+			_ = f.Close()
+			if copyErr != nil {
+				_ = tw.Close()
+				_ = gw.Close()
+				_ = tmpFile.Close()
+				return nil, fmt.Errorf("stream tar entry %s: %w", s.tarPath, copyErr)
+			}
+			manifest.Files = append(manifest.Files, ManifestFile{
+				Path:   s.tarPath,
+				Size:   written,
+				SHA256: hex.EncodeToString(h.Sum(nil)),
+			})
+		} else {
+			hashHex, err := writeBytesEntry(s.tarPath, s.data, s.mode, s.modTime)
+			if err != nil {
+				_ = tw.Close()
+				_ = gw.Close()
+				_ = tmpFile.Close()
+				return nil, fmt.Errorf("write tar entry %s: %w", s.tarPath, err)
+			}
+			manifest.Files = append(manifest.Files, ManifestFile{
+				Path:   s.tarPath,
+				Size:   int64(len(s.data)),
+				SHA256: hashHex,
+			})
 		}
 	}
-	if err := writeTarEntry("manifest.json", manifestJSON, 0o644, now); err != nil {
+
+	manifestJSON, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		_ = tw.Close()
+		_ = gw.Close()
+		_ = tmpFile.Close()
+		return nil, fmt.Errorf("marshal manifest: %w", err)
+	}
+	manifestJSON = append(manifestJSON, '\n')
+	if _, err := writeBytesEntry("manifest.json", manifestJSON, 0o644, now); err != nil {
+		_ = tw.Close()
+		_ = gw.Close()
+		_ = tmpFile.Close()
 		return nil, fmt.Errorf("write manifest.json: %w", err)
 	}
 	if err := tw.Close(); err != nil {
+		_ = gw.Close()
+		_ = tmpFile.Close()
 		return nil, fmt.Errorf("close tar: %w", err)
 	}
 	if err := gw.Close(); err != nil {
+		_ = tmpFile.Close()
 		return nil, fmt.Errorf("close gzip: %w", err)
 	}
-
-	outPath := strings.TrimSpace(opts.OutputPath)
-	if outPath == "" {
-		base := opts.BaseDir
-		if base == "" {
-			base = "."
-		}
-		outPath = filepath.Join(base, "archives", fmt.Sprintf("%s-%s.tar.gz", eng, now.Format("20060102T150405Z")))
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return nil, fmt.Errorf("sync temp archive: %w", err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return nil, fmt.Errorf("close temp archive: %w", err)
 	}
 
-	payload := tarBuf.Bytes()
-	encrypted := false
-	if opts.Passphrase != "" {
-		enc, err := EncryptBytes(payload, []byte(opts.Passphrase))
+	if encrypted {
+		tarGzBytes, err := os.ReadFile(tmpPath)
+		if err != nil {
+			return nil, fmt.Errorf("read temp archive for encryption: %w", err)
+		}
+		enc, err := EncryptBytes(tarGzBytes, []byte(opts.Passphrase))
 		if err != nil {
 			return nil, fmt.Errorf("encrypt archive: %w", err)
 		}
-		payload = enc
-		encrypted = true
-		if !strings.HasSuffix(outPath, ".enc") {
-			outPath += ".enc"
+		if err := os.WriteFile(outPath, enc, 0o600); err != nil {
+			return nil, fmt.Errorf("write archive %s: %w", outPath, err)
 		}
-	}
-
-	if err := os.MkdirAll(filepath.Dir(outPath), 0o750); err != nil {
-		return nil, fmt.Errorf("create archive dir: %w", err)
-	}
-	if err := os.WriteFile(outPath, payload, 0o600); err != nil {
-		return nil, fmt.Errorf("write archive %s: %w", outPath, err)
+	} else {
+		if err := os.Rename(tmpPath, outPath); err != nil {
+			return nil, fmt.Errorf("finalize archive %s: %w", outPath, err)
+		}
+		keepTmp = true
 	}
 
 	return &ArchiveResult{

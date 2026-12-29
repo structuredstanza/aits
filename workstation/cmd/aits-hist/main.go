@@ -1023,8 +1023,14 @@ func cmdImport(store *history.Store, args []string, stdin io.Reader, stdout, std
 		allCreds = append(allCreds, creds...)
 	}
 
-	hostsAdded, hostsUpdated := store.ImportHosts(allHosts)
-	credsAdded := store.ImportCreds(allCreds)
+	hostsAdded, hostsUpdated, err := store.ImportHosts(allHosts)
+	if err != nil {
+		return fmt.Errorf("import hosts: %w", err)
+	}
+	credsAdded, err := store.ImportCreds(allCreds)
+	if err != nil {
+		return fmt.Errorf("import creds: %w", err)
+	}
 
 	if asJSON {
 		payload := struct {

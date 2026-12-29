@@ -9,9 +9,37 @@ import (
 	"io"
 	osexec "os/exec"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
+
+// maxCaptureBytes caps stdout/stderr captured from synchronous OSRunner calls at 16 MiB.
+const maxCaptureBytes = 16 << 20
+
+type boundedBuffer struct {
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
+}
+
+func (b *boundedBuffer) Write(p []byte) (int, error) {
+	rem := b.limit - b.buf.Len()
+	if rem <= 0 {
+		b.truncated = true
+		return len(p), nil
+	}
+	if len(p) > rem {
+		b.truncated = true
+		_, _ = b.buf.Write(p[:rem])
+		return len(p), nil
+	}
+	return b.buf.Write(p)
+}
+
+func (b *boundedBuffer) Bytes() []byte {
+	return b.buf.Bytes()
+}
 
 // Process represents a running OS or mocked background process.
 type Process interface {
@@ -36,7 +64,8 @@ func (OSRunner) Run(ctx context.Context, name string, args ...string) ([]byte, [
 
 // RunWithStdin executes name with optional stdin and process-group cancellation cleanup.
 func (OSRunner) RunWithStdin(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, []byte, int, error) {
-	var stdout, stderr bytes.Buffer
+	stdout := boundedBuffer{limit: maxCaptureBytes}
+	stderr := boundedBuffer{limit: maxCaptureBytes}
 	cmd := osexec.Command(name, args...)
 	cmd.Stdin = stdin
 	cmd.Stdout = &stdout
@@ -47,18 +76,26 @@ func (OSRunner) RunWithStdin(ctx context.Context, stdin io.Reader, name string, 
 		return nil, nil, -1, err
 	}
 
+	var mu sync.Mutex
+	reaped := false
 	done := make(chan error, 1)
 	go func() {
-		done <- cmd.Wait()
+		err := cmd.Wait()
+		mu.Lock()
+		reaped = true
+		mu.Unlock()
+		done <- err
 	}()
 
 	select {
 	case err := <-done:
 		return stdout.Bytes(), stderr.Bytes(), exitCodeFromErr(err), err
 	case <-ctx.Done():
-		if cmd.Process != nil && cmd.Process.Pid > 0 {
+		mu.Lock()
+		if !reaped && cmd.Process != nil && cmd.Process.Pid > 0 {
 			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		}
+		mu.Unlock()
 		<-done
 		return stdout.Bytes(), stderr.Bytes(), -1, ctx.Err()
 	}
@@ -68,6 +105,21 @@ type osProcess struct {
 	cmd    *osexec.Cmd
 	cancel context.CancelFunc
 	done   chan error
+
+	mu     sync.Mutex
+	reaped bool
+}
+
+func (p *osProcess) killPGID() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.reaped {
+		return nil
+	}
+	if p.cmd.Process != nil && p.cmd.Process.Pid > 0 {
+		return syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
+	}
+	return nil
 }
 
 func (p *osProcess) Wait() (int, error) {
@@ -78,10 +130,7 @@ func (p *osProcess) Wait() (int, error) {
 
 func (p *osProcess) Kill() error {
 	p.cancel()
-	if p.cmd.Process != nil && p.cmd.Process.Pid > 0 {
-		return syscall.Kill(-p.cmd.Process.Pid, syscall.SIGKILL)
-	}
-	return nil
+	return p.killPGID()
 }
 
 // Start launches a background process with its own process group and kills -pid when ctx is cancelled.
@@ -99,8 +148,12 @@ func (OSRunner) Start(ctx context.Context, stdout, stderr io.Writer, name string
 
 	waitDone := make(chan error, 1)
 	finished := make(chan struct{})
+	proc := &osProcess{cmd: cmd, cancel: cancel, done: waitDone}
 	go func() {
 		err := cmd.Wait()
+		proc.mu.Lock()
+		proc.reaped = true
+		proc.mu.Unlock()
 		close(finished)
 		waitDone <- err
 	}()
@@ -108,14 +161,12 @@ func (OSRunner) Start(ctx context.Context, stdout, stderr io.Writer, name string
 	go func() {
 		select {
 		case <-pCtx.Done():
-			if cmd.Process != nil && cmd.Process.Pid > 0 {
-				_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			}
+			_ = proc.killPGID()
 		case <-finished:
 		}
 	}()
 
-	return &osProcess{cmd: cmd, cancel: cancel, done: waitDone}, nil
+	return proc, nil
 }
 
 func exitCodeFromErr(err error) int {
@@ -529,9 +580,54 @@ func buildExecArgs(container, workingDir, command string, timeout time.Duration,
 	return append(args, container, "sh", "-c", command)
 }
 
+func buildJobExecArgs(container, workingDir, command, jobID string, timeout time.Duration, env ...string) []string {
+	args := []string{"exec"}
+	if workingDir != "" {
+		args = append(args, "-w", workingDir)
+	}
+	for _, e := range env {
+		if e != "" {
+			args = append(args, "-e", e)
+		}
+	}
+	pidFile := jobPIDFile(jobID)
+	if timeout > 0 {
+		sec := int((timeout + time.Second - 1) / time.Second)
+		if sec < 1 {
+			sec = 1
+		}
+		wrapper := fmt.Sprintf(`echo $$ > "$2"; if command -v timeout >/dev/null 2>&1; then exec timeout -k 5 %d sh -c "$1"; else exec sh -c "$1"; fi`, sec)
+		return append(args, container, "sh", "-c", wrapper, "_", command, pidFile)
+	}
+	return append(args, container, "sh", "-c", `echo $$ > "$2"; exec sh -c "$1"`, "_", command, pidFile)
+}
+
+func jobPIDFile(jobID string) string {
+	return "/tmp/.aits-job-" + jobID + ".pid"
+}
+
 // hostTimeoutGrace gives the in-container `timeout -k 5 <sec>` wrapper room to deliver
 // SIGTERM, wait its 5s grace window, and SIGKILL before the host kills the container CLI.
 const hostTimeoutGrace = 8 * time.Second
+
+func isOSRunner(r CommandRunner) bool {
+	switch r.(type) {
+	case OSRunner, *OSRunner:
+		return true
+	default:
+		return false
+	}
+}
+
+func isWrapperTimeoutExit(r CommandRunner, timeout, elapsed time.Duration, exitCode int) bool {
+	if timeout <= 0 {
+		return false
+	}
+	if !isOSRunner(r) {
+		return exitCode == 124 || exitCode == 137
+	}
+	return (exitCode == 124 && elapsed >= timeout-2*time.Second) || (exitCode == 137 && elapsed >= timeout)
+}
 
 // Exec runs a command strictly inside the target container via `docker/podman exec`.
 // Zero host execution is ever performed.
@@ -547,7 +643,8 @@ func (r *Runtime) Exec(ctx context.Context, req ExecRequest) (*ExecResult, error
 
 	start := time.Now()
 	stdout, stderr, exitCode, err := r.Runner.Run(execCtx, r.Binary, args...)
-	dur := time.Since(start).Milliseconds()
+	elapsed := time.Since(start)
+	dur := elapsed.Milliseconds()
 
 	res := &ExecResult{
 		Stdout:     string(stdout),
@@ -565,7 +662,8 @@ func (r *Runtime) Exec(ctx context.Context, req ExecRequest) (*ExecResult, error
 			return res, context.Canceled
 		}
 		// In-container `timeout -k 5` exits 124 on SIGTERM timeout or 137 after -k SIGKILL.
-		if req.Timeout > 0 && (exitCode == 124 || (exitCode == 137 && dur >= req.Timeout.Milliseconds())) {
+		// For OSRunner, require elapsed near req.Timeout so a user command's own `timeout` exiting 124 early isn't misclassified.
+		if isWrapperTimeoutExit(r.Runner, req.Timeout, elapsed, exitCode) {
 			res.TimedOut = true
 			return res, fmt.Errorf("command timed out after %s", req.Timeout)
 		}

@@ -61,6 +61,31 @@ func (s *Store) Path() string {
 	return s.path
 }
 
+// Update runs fn against the loaded StoreData under an exclusive flock and atomically persists changes.
+func (s *Store) Update(fn func(*StoreData) error) error {
+	return s.withLock(true, func() error {
+		data, err := s.loadUnlocked()
+		if err != nil {
+			return err
+		}
+		if err := fn(data); err != nil {
+			return err
+		}
+		return s.saveUnlocked(data)
+	})
+}
+
+// ReadRaw returns the raw on-disk JSON bytes under a shared flock.
+func (s *Store) ReadRaw() ([]byte, error) {
+	var raw []byte
+	err := s.withLock(false, func() error {
+		var rErr error
+		raw, rErr = os.ReadFile(s.path)
+		return rErr
+	})
+	return raw, err
+}
+
 // withLock acquires both an in-process mutex and an OS-level advisory flock
 // on a sidecar lockfile so atomic rename replacement never races with locking.
 func (s *Store) withLock(exclusive bool, fn func() error) error {

@@ -1429,3 +1429,9 @@ func TestCLI_HaltResumeAndTUIHaltedBadge(t *testing.T) {
 		t.Fatalf("evaluate after resume exited %d, want 0", evalCode2)
 	}
 }
+
+func TestCLI_ScrubRejectsInvalidPolicy(t *testing.T) {
+	if code := run([]string{"scrub", "--policy", "local-only", "--input", "hello"}); code != 2 {
+		t.Fatalf("scrub with invalid --policy local-only exited %d, want 2", code)
+	}
+}

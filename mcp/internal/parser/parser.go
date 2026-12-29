@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 const defaultMaxBytes = 16384
@@ -127,32 +128,65 @@ func detectFormat(raw string) string {
 	return "raw"
 }
 
-// smartTruncate keeps head (~60%) and tail (~40%) of text within maxBytes.
+// truncateUTF8Bytes returns the longest valid UTF-8 prefix of s whose byte length is <= maxBytes.
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	i := 0
+	for i < len(s) {
+		_, sz := utf8.DecodeRuneInString(s[i:])
+		if i+sz > maxBytes {
+			break
+		}
+		i += sz
+	}
+	return s[:i]
+}
+
+// tailUTF8Bytes returns the longest valid UTF-8 suffix of s whose byte length is <= maxBytes.
+func tailUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	if maxBytes <= 0 {
+		return ""
+	}
+	start := len(s) - maxBytes
+	for start < len(s) && !utf8.RuneStart(s[start]) {
+		start++
+	}
+	return s[start:]
+}
+
+// smartTruncate keeps head (~60%) and tail (~40%) of text within maxBytes on valid UTF-8 rune boundaries.
 func smartTruncate(text string, maxBytes int, rawBytes int) string {
 	if len(text) <= maxBytes {
 		return text
 	}
 	if maxBytes <= 64 {
-		return text[:maxBytes]
+		return truncateUTF8Bytes(text, maxBytes)
 	}
 
 	marker := fmt.Sprintf("\n... [truncated %d bytes of %d total] ...\n", len(text)-maxBytes, rawBytes)
 	if len(marker) >= maxBytes {
-		return text[:maxBytes]
+		return truncateUTF8Bytes(text, maxBytes)
 	}
 
 	budget := maxBytes - len(marker)
 	headBudget := (budget * 60) / 100
 	tailBudget := budget - headBudget
 
-	head := text[:headBudget]
+	head := truncateUTF8Bytes(text, headBudget)
 	// Prefer breaking head on a newline if it doesn't lose too much.
 	if idx := strings.LastIndexByte(head, '\n'); idx > headBudget/2 {
 		head = head[:idx]
 	}
 
-	tailStart := len(text) - tailBudget
-	tail := text[tailStart:]
+	tail := tailUTF8Bytes(text, tailBudget)
 	if idx := strings.IndexByte(tail, '\n'); idx >= 0 && idx < tailBudget/2 {
 		tail = tail[idx+1:]
 	}
@@ -161,13 +195,13 @@ func smartTruncate(text string, maxBytes int, rawBytes int) string {
 	marker = fmt.Sprintf("\n... [truncated %d bytes of %d total] ...\n", omitted, rawBytes)
 	combined := head + marker + tail
 	if len(combined) > maxBytes {
-		// Trim tail to guarantee strict <= maxBytes bound.
-		overflow := len(combined) - maxBytes
-		if overflow < len(tail) {
-			tail = tail[overflow:]
+		// Trim tail on rune boundary to guarantee strict <= maxBytes bound.
+		availTail := maxBytes - len(head) - len(marker)
+		if availTail > 0 && availTail < len(tail) {
+			tail = tailUTF8Bytes(tail, availTail)
 			combined = head + marker + tail
 		} else {
-			combined = combined[:maxBytes]
+			combined = truncateUTF8Bytes(combined, maxBytes)
 		}
 	}
 	return combined
@@ -183,11 +217,12 @@ type nmapRun struct {
 }
 
 type nmapHost struct {
-	Status    nmapStatus    `xml:"status"`
-	Addresses []nmapAddress `xml:"address"`
-	Hostnames []nmapHName   `xml:"hostnames>hostname"`
-	Ports     []nmapPort    `xml:"ports>port"`
-	OSMatches []nmapOSMatch `xml:"os>osmatch"`
+	Status      nmapStatus    `xml:"status"`
+	Addresses   []nmapAddress `xml:"address"`
+	Hostnames   []nmapHName   `xml:"hostnames>hostname"`
+	Ports       []nmapPort    `xml:"ports>port"`
+	HostScripts []nmapScript  `xml:"hostscript>script"`
+	OSMatches   []nmapOSMatch `xml:"os>osmatch"`
 }
 
 type nmapStatus struct {
@@ -284,33 +319,43 @@ func parseNmap(raw string) Summary {
 
 		if len(hostOpen) == 0 {
 			b.WriteString("  (no open ports)\n")
-			continue
+		} else {
+			b.WriteString("  PORT        STATE          SERVICE        VERSION\n")
+			for _, p := range hostOpen {
+				openPorts++
+				portProto := fmt.Sprintf("%d/%s", p.PortID, p.Protocol)
+				svc := p.Service.Name
+				if svc == "" {
+					svc = "unknown"
+				}
+				var verParts []string
+				if p.Service.Product != "" {
+					verParts = append(verParts, p.Service.Product)
+				}
+				if p.Service.Version != "" {
+					verParts = append(verParts, p.Service.Version)
+				}
+				if p.Service.ExtraInfo != "" {
+					verParts = append(verParts, "("+p.Service.ExtraInfo+")")
+				}
+				version := strings.Join(verParts, " ")
+				fmt.Fprintf(&b, "  %-11s %-14s %-14s %s\n", portProto, p.State.State, svc, version)
+				for _, sc := range p.Scripts {
+					out := strings.TrimSpace(strings.ReplaceAll(sc.Output, "\n", " | "))
+					if len(out) > 160 {
+						out = truncateUTF8Bytes(out, 157) + "..."
+					}
+					fmt.Fprintf(&b, "    |_ %s: %s\n", sc.ID, out)
+				}
+			}
 		}
 
-		b.WriteString("  PORT        STATE          SERVICE        VERSION\n")
-		for _, p := range hostOpen {
-			openPorts++
-			portProto := fmt.Sprintf("%d/%s", p.PortID, p.Protocol)
-			svc := p.Service.Name
-			if svc == "" {
-				svc = "unknown"
-			}
-			var verParts []string
-			if p.Service.Product != "" {
-				verParts = append(verParts, p.Service.Product)
-			}
-			if p.Service.Version != "" {
-				verParts = append(verParts, p.Service.Version)
-			}
-			if p.Service.ExtraInfo != "" {
-				verParts = append(verParts, "("+p.Service.ExtraInfo+")")
-			}
-			version := strings.Join(verParts, " ")
-			fmt.Fprintf(&b, "  %-11s %-14s %-14s %s\n", portProto, p.State.State, svc, version)
-			for _, sc := range p.Scripts {
+		if len(h.HostScripts) > 0 {
+			b.WriteString("  HOST SCRIPTS\n")
+			for _, sc := range h.HostScripts {
 				out := strings.TrimSpace(strings.ReplaceAll(sc.Output, "\n", " | "))
 				if len(out) > 160 {
-					out = out[:157] + "..."
+					out = truncateUTF8Bytes(out, 157) + "..."
 				}
 				fmt.Fprintf(&b, "    |_ %s: %s\n", sc.ID, out)
 			}

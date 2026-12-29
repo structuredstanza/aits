@@ -91,12 +91,13 @@ type RoE struct {
 	SourcePath string `json:"source_path,omitempty"`
 
 	// Compiled scope matchers
-	inNets     []*net.IPNet
-	inIPs      []net.IP
-	inDomains  []string
-	outNets    []*net.IPNet
-	outIPs     []net.IP
-	outDomains []string
+	inNets         []*net.IPNet
+	inIPs          []net.IP
+	inDomains      []string
+	outNets        []*net.IPNet
+	outIPs         []net.IP
+	outDomains     []string
+	allowedPortSet map[int]bool
 
 	// Compiled custom regexes
 	compiledCustomRegex []*regexp.Regexp
@@ -186,6 +187,17 @@ func (r *RoE) Validate() error {
 	for _, cidr := range r.ExpectedEgressCIDRs {
 		if _, _, err := net.ParseCIDR(strings.TrimSpace(cidr)); err != nil {
 			return fmt.Errorf("invalid expected_egress_cidrs entry %q: %w", cidr, err)
+		}
+	}
+
+	r.allowedPortSet = nil
+	if len(r.AllowedPorts) > 0 {
+		r.allowedPortSet = make(map[int]bool, len(r.AllowedPorts))
+		for _, p := range r.AllowedPorts {
+			if p < 1 || p > 65535 {
+				return fmt.Errorf("invalid allowed_ports entry %d: must be in 1..65535", p)
+			}
+			r.allowedPortSet[p] = true
 		}
 	}
 
@@ -346,6 +358,32 @@ func (r *RoE) IsDomainAllowed(domain string) (bool, string) {
 	return false, fmt.Sprintf("domain %s is not in in_scope", d)
 }
 
+// IsPortAllowed reports whether port is permitted when allowed_ports is configured.
+// When allowed_ports is empty, all valid ports are allowed.
+func (r *RoE) IsPortAllowed(port int) (bool, string) {
+	if r == nil {
+		return false, "fail-closed: no RoE loaded"
+	}
+	if len(r.AllowedPorts) == 0 {
+		return true, ""
+	}
+	if port < 1 || port > 65535 {
+		return false, fmt.Sprintf("port %d is out of valid range 1..65535", port)
+	}
+	if len(r.allowedPortSet) > 0 {
+		if r.allowedPortSet[port] {
+			return true, ""
+		}
+	} else {
+		for _, p := range r.AllowedPorts {
+			if p == port {
+				return true, ""
+			}
+		}
+	}
+	return false, fmt.Sprintf("port %d is not in allowed_ports", port)
+}
+
 // IsWithinTimeWindow returns true if now falls within the configured engagement time window.
 func (r *RoE) IsWithinTimeWindow(now time.Time) (bool, string) {
 	if r == nil {
@@ -360,23 +398,29 @@ func (r *RoE) IsWithinTimeWindow(now time.Time) (bool, string) {
 		}
 	}
 	local := now.In(r.TimeWindow.loc)
-	if len(r.TimeWindow.daySet) > 0 {
-		if !r.TimeWindow.daySet[local.Weekday()] {
-			return false, fmt.Sprintf("current day %s is outside allowed engagement days (%s)", local.Weekday().String(), strings.Join(r.TimeWindow.Days, ","))
-		}
-	}
+	checkDay := local.Weekday()
 	if r.TimeWindow.hasRange {
 		curMins := local.Hour()*60 + local.Minute()
 		inRange := false
 		if r.TimeWindow.startMins <= r.TimeWindow.endMins {
 			inRange = curMins >= r.TimeWindow.startMins && curMins <= r.TimeWindow.endMins
 		} else {
-			// Overnight window (e.g. 22:00 - 06:00)
-			inRange = curMins >= r.TimeWindow.startMins || curMins <= r.TimeWindow.endMins
+			// Overnight window (e.g. 22:00 - 06:00): after-midnight times belong to the previous day's shift.
+			if curMins >= r.TimeWindow.startMins {
+				inRange = true
+			} else if curMins <= r.TimeWindow.endMins {
+				inRange = true
+				checkDay = local.AddDate(0, 0, -1).Weekday()
+			}
 		}
 		if !inRange {
 			return false, fmt.Sprintf("current time %02d:%02d %s is outside allowed window %s-%s",
 				local.Hour(), local.Minute(), r.TimeWindow.Timezone, r.TimeWindow.Start, r.TimeWindow.End)
+		}
+	}
+	if len(r.TimeWindow.daySet) > 0 {
+		if !r.TimeWindow.daySet[checkDay] {
+			return false, fmt.Sprintf("current day %s is outside allowed engagement days (%s)", checkDay.String(), strings.Join(r.TimeWindow.Days, ","))
 		}
 	}
 	return true, ""
@@ -609,7 +653,7 @@ func parseSimpleYAML(input string, r *RoE) error {
 				val = unquoteYAML(strings.TrimSpace(trimmed[1:]))
 			}
 			target := section
-			if subSection != "" && indent > sectionIndent {
+			if subSection != "" && indent >= sectionIndent {
 				target = section + "." + subSection
 			}
 			if err := appendListField(r, target, val); err != nil {
@@ -649,6 +693,7 @@ func parseSimpleYAML(input string, r *RoE) error {
 				sectionIndent = indent
 				continue
 			}
+			subSection = ""
 			if err := setNestedField(r, section, key, valPart); err != nil {
 				return fmt.Errorf("line %d: %w", lineNum, err)
 			}

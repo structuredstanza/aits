@@ -251,9 +251,15 @@ class OpsecClient {
           reason: 'fail-closed: OPSEC Oracle screen returned invalid response'
         };
       }
+      const verdict = String(res.verdict || '').trim().toUpperCase();
+      const blocked = Boolean(
+        res.blocked === true ||
+        (res.blocked !== undefined && typeof res.blocked !== 'boolean') ||
+        (verdict && verdict !== 'ALLOW')
+      );
       return {
-        blocked: Boolean(res.blocked || res.verdict === 'DENY' || res.verdict === 'BLOCK'),
-        verdict: res.verdict || (res.blocked ? 'DENY' : 'ALLOW'),
+        blocked,
+        verdict: verdict || (blocked ? 'DENY' : 'ALLOW'),
         reason: res.reason || '',
         findings: Array.isArray(res.findings) ? res.findings : []
       };

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/aits/sentinel/internal/event"
 	"github.com/aits/tui"
@@ -67,10 +68,26 @@ func formatDuration(ms int64) string {
 var singleLineReplacer = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ", "\t", " ")
 
 func sanitizeSingleLine(s string) string {
-	if !strings.ContainsAny(s, "\r\n\t") {
-		return s
+	s = tui.StripANSI(s)
+	if strings.ContainsAny(s, "\r\n\t") {
+		s = singleLineReplacer.Replace(s)
 	}
-	return singleLineReplacer.Replace(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if s[i] < 0x20 || s[i] == 0x7f || s[i] == 0x9b {
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == 0x9b || (r >= 0x80 && r <= 0x9f) {
+			i += size
+			continue
+		}
+		b.WriteString(s[i : i+size])
+		i += size
+	}
+	return b.String()
 }
 
 func renderQueryTable(events []event.Event, width int, theme tui.Theme) string {

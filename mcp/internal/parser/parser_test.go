@@ -217,3 +217,26 @@ func TestSummarizeMalformedInputsFallback(t *testing.T) {
 		t.Errorf("expected parse_errors for invalid nuclei JSONL")
 	}
 }
+
+func TestSummarizeNmapHostScript(t *testing.T) {
+	xmlInput := `<?xml version="1.0" encoding="UTF-8"?>
+<nmaprun scanner="nmap">
+  <host>
+    <status state="up"/>
+    <address addr="10.10.20.10" addrtype="ipv4"/>
+    <ports>
+      <port protocol="tcp" portid="445"><state state="open"/><service name="microsoft-ds"/></port>
+    </ports>
+    <hostscript>
+      <script id="smb-os-discovery" output="OS: Windows Server 2022&#xa;Computer name: DC01"/>
+      <script id="smb2-security-mode" output="Message signing enabled and required"/>
+    </hostscript>
+  </host>
+</nmaprun>`
+	s := Summarize("nmap", xmlInput, 8192)
+	for _, want := range []string{"HOST SCRIPTS", "smb-os-discovery", "Windows Server 2022 | Computer name: DC01", "smb2-security-mode"} {
+		if !strings.Contains(s.Text, want) {
+			t.Fatalf("H3.5: expected %q in nmap hostscript output, got:\n%s", want, s.Text)
+		}
+	}
+}

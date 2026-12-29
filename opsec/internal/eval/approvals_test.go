@@ -35,6 +35,18 @@ func TestComputeApprovalBindingHash_TimeIndependentAndStrict(t *testing.T) {
 	if h7 := ComputeApprovalBindingHash("curl -X POST http://10.10.20.14/api", "bash", "agent-1", "kali-1", "sha256:def"); h7 == h1 {
 		t.Fatal("roeHash change must change binding hash")
 	}
+	hTaint1 := ComputeApprovalBindingHash("curl -X POST http://10.10.20.14/api", "bash", "agent-1", "kali-1", "sha256:abc", "taint-b", "taint-a")
+	hTaint1Norm := ComputeApprovalBindingHash("curl -X POST http://10.10.20.14/api", "bash", "agent-1", "kali-1", "sha256:abc", " taint-a ", "taint-b", "taint-a")
+	hTaint2 := ComputeApprovalBindingHash("curl -X POST http://10.10.20.14/api", "bash", "agent-1", "kali-1", "sha256:abc", "taint-c")
+	if hTaint1 == h1 {
+		t.Fatal("taintIDs must change binding hash")
+	}
+	if hTaint1 != hTaint1Norm {
+		t.Fatalf("expected taintIDs sorting/dedup normalization: %s != %s", hTaint1, hTaint1Norm)
+	}
+	if hTaint2 == hTaint1 {
+		t.Fatal("different taintIDs must produce different binding hashes")
+	}
 }
 
 func TestIsStateChangingOrElevated(t *testing.T) {
@@ -144,6 +156,13 @@ func TestIsStateChangingOrElevated(t *testing.T) {
 		{"nc 10.10.20.14 4444", "", 20},
 		{"ncat 10.10.20.14 4444", "", 20},
 		{"socat - TCP:10.10.20.14:4444", "", 20},
+		{"python3 <<< 'import os; print(1)'", "", 0},
+		{"bash <(echo id)", "", 0},
+		{`eval "id"`, "", 0},
+		{"exec bash -c 'id'", "", 0},
+		{"python3 -m http.server 8000", "", 0},
+		{"curl -sSX POST http://10.10.20.14/api", "", 10},
+		{"wget http://10.10.20.14/payload.bin", "", 10},
 	}
 	for _, tc := range elevated {
 		if !IsStateChangingOrElevated(tc.cmd, tc.tool, tc.noise) {

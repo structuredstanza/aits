@@ -148,7 +148,7 @@ func Execute(ctx context.Context, matched []Rule, artifactsDir string, redact bo
 	// 1. snapshot_files
 	if len(snapshotPaths) > 0 {
 		filesDir := filepath.Join(artRoot, "files")
-		usedNames := make(map[string]int)
+		usedNames := make(map[string]bool)
 		createdFilesDir := false
 
 		for _, rawPath := range snapshotPaths {
@@ -161,7 +161,7 @@ func Execute(ctx context.Context, matched []Rule, artifactsDir string, redact bo
 				continue
 			}
 			info, err := os.Stat(expanded)
-			if err != nil || info.IsDir() {
+			if err != nil || !info.Mode().IsRegular() {
 				continue
 			}
 			if !createdFilesDir {
@@ -171,14 +171,15 @@ func Execute(ctx context.Context, matched []Rule, artifactsDir string, redact bo
 				}
 				createdFilesDir = true
 			}
-			base := filepath.Base(expanded)
-			if count := usedNames[base]; count > 0 {
-				base = fmt.Sprintf("%d_%s", count, base)
+			origBase := filepath.Base(expanded)
+			base := origBase
+			for i := 1; usedNames[base]; i++ {
+				base = fmt.Sprintf("%d_%s", i, origBase)
 			}
-			usedNames[filepath.Base(expanded)]++
+			usedNames[base] = true
 
 			dst := filepath.Join(filesDir, base)
-			if err := copyBoundedFile(expanded, dst, maxSnapshotBytes); err != nil {
+			if err := copyBoundedFile(runCtx, expanded, dst, maxSnapshotBytes); err != nil {
 				manifest.Errors = append(manifest.Errors, fmt.Sprintf("snapshot %s: %v", expanded, err))
 				continue
 			}
@@ -210,17 +211,18 @@ func Execute(ctx context.Context, matched []Rule, artifactsDir string, redact bo
 	}
 
 	// 3. run_command
-	usedCmdNames := make(map[string]int)
+	usedCmdNames := make(map[string]bool)
 	for _, cmdSpec := range commands {
 		if runCtx.Err() != nil {
 			manifest.Errors = append(manifest.Errors, fmt.Sprintf("command %q skipped: context timed out", cmdSpec.Name))
 			break
 		}
-		slug := sanitizeCommandName(cmdSpec.Name)
-		if count := usedCmdNames[slug]; count > 0 {
-			slug = fmt.Sprintf("%s_%d", slug, count)
+		origSlug := sanitizeCommandName(cmdSpec.Name)
+		slug := origSlug
+		for i := 1; usedCmdNames[slug]; i++ {
+			slug = fmt.Sprintf("%s_%d", origSlug, i)
 		}
-		usedCmdNames[sanitizeCommandName(cmdSpec.Name)]++
+		usedCmdNames[slug] = true
 
 		outBytes, cmdErr := runBoundedCommand(runCtx, cmdSpec.Command)
 		if cmdErr != nil {
@@ -260,12 +262,21 @@ func expandSnapshotPath(raw string) string {
 	return expanded
 }
 
-func copyBoundedFile(src, dst string, maxBytes int64) error {
-	in, err := os.Open(src)
+func copyBoundedFile(ctx context.Context, src, dst string, maxBytes int64) error {
+	// O_NONBLOCK prevents hanging if src races into a FIFO before Stat.
+	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return err
 	}
 	defer in.Close()
+
+	info, err := in.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("refusing to snapshot non-regular file %s", src)
+	}
 
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, event.FilePerm)
 	if err != nil {
@@ -273,8 +284,31 @@ func copyBoundedFile(src, dst string, maxBytes int64) error {
 	}
 	defer out.Close()
 
-	_, err = io.Copy(out, io.LimitReader(in, maxBytes))
-	return err
+	buf := make([]byte, 32*1024)
+	var remaining = maxBytes
+	for remaining > 0 {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		toRead := len(buf)
+		if int64(toRead) > remaining {
+			toRead = int(remaining)
+		}
+		n, readErr := in.Read(buf[:toRead])
+		if n > 0 {
+			if _, writeErr := out.Write(buf[:n]); writeErr != nil {
+				return writeErr
+			}
+			remaining -= int64(n)
+		}
+		if readErr == io.EOF {
+			return nil
+		}
+		if readErr != nil {
+			return readErr
+		}
+	}
+	return nil
 }
 
 func runBoundedCommand(ctx context.Context, command string) ([]byte, error) {
@@ -317,16 +351,38 @@ func (l *limitedBuffer) Bytes() []byte {
 }
 
 // extractCommandBinaries extracts command binary basenames from a shell command line,
-// handling pipelines, command separators, leading env assignments, and sudo/env wrappers.
+// handling pipelines, command separators, leading env assignments, and sudo/env/timeout wrappers.
 func extractCommandBinaries(cmdLine string) []string {
 	var bins []string
 	segments := splitShellSegments(cmdLine)
 	for _, seg := range segments {
 		fields := strings.Fields(seg)
+		activeWrapper := ""
+		expectArg := false
+		needTimeoutDur := false
 		for i := 0; i < len(fields); i++ {
 			tok := strings.Trim(fields[i], `"'()`)
 			if tok == "" {
 				continue
+			}
+			if expectArg {
+				expectArg = false
+				continue
+			}
+			if activeWrapper != "" {
+				if tok == "--" {
+					activeWrapper = ""
+					needTimeoutDur = false
+					continue
+				}
+				if strings.HasPrefix(tok, "-") && tok != "-" {
+					expectArg = wrapperFlagTakesArg(activeWrapper, tok)
+					continue
+				}
+				if needTimeoutDur {
+					needTimeoutDur = false
+					continue
+				}
 			}
 			// Skip leading KEY=VALUE env assignments.
 			if strings.Contains(tok, "=") && !strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "/") {
@@ -334,16 +390,48 @@ func extractCommandBinaries(cmdLine string) []string {
 			}
 			base := filepath.Base(tok)
 			bins = append(bins, base)
-			// If wrapper command (sudo, proxychains, proxychains4, env, time, timeout),
-			// continue scanning for the wrapped binary too.
-			switch strings.ToLower(base) {
-			case "sudo", "proxychains", "proxychains4", "env", "time", "nohup":
+			lower := strings.ToLower(base)
+			switch lower {
+			case "sudo", "proxychains", "proxychains4", "env", "time", "nohup", "timeout":
+				activeWrapper = lower
+				needTimeoutDur = lower == "timeout"
 				continue
 			}
 			break
 		}
 	}
 	return bins
+}
+
+func wrapperFlagTakesArg(wrapper, flagTok string) bool {
+	if strings.Contains(flagTok, "=") {
+		return false
+	}
+	switch wrapper {
+	case "sudo":
+		switch flagTok {
+		case "-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U":
+			return true
+		}
+	case "env":
+		switch flagTok {
+		case "-u", "--unset", "-C", "--chdir", "-S", "--split-string":
+			return true
+		}
+	case "timeout":
+		switch flagTok {
+		case "-k", "--kill-after", "-s", "--signal":
+			return true
+		}
+	case "proxychains", "proxychains4":
+		return flagTok == "-f"
+	case "time":
+		switch flagTok {
+		case "-o", "--output", "-f", "--format":
+			return true
+		}
+	}
+	return false
 }
 
 func splitShellSegments(s string) []string {
@@ -353,6 +441,12 @@ func splitShellSegments(s string) []string {
 	inDouble := false
 	for i := 0; i < len(s); i++ {
 		c := s[i]
+		if !inSingle && c == '\\' && i+1 < len(s) {
+			cur.WriteByte(c)
+			cur.WriteByte(s[i+1])
+			i++
+			continue
+		}
 		if c == '\'' && !inDouble {
 			inSingle = !inSingle
 			cur.WriteByte(c)
@@ -363,7 +457,7 @@ func splitShellSegments(s string) []string {
 			cur.WriteByte(c)
 			continue
 		}
-		if !inSingle && !inDouble && (c == '|' || c == ';' || c == '&') {
+		if !inSingle && !inDouble && (c == '|' || c == ';' || c == '&' || c == '\n') {
 			if cur.Len() > 0 {
 				parts = append(parts, cur.String())
 				cur.Reset()

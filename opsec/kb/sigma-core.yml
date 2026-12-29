@@ -75,6 +75,7 @@ status: stable
 description: Detects Certipy AD CS template enumeration and enrollment commands.
 logsource:
   product: windows
+  category: process_creation
   service: security
 detection:
   selection:

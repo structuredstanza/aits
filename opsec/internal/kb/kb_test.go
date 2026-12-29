@@ -688,6 +688,9 @@ func TestSubshellCommandUnwrapping(t *testing.T) {
 		{"cmd_exe_slash_c", `cmd.exe /c "masscan 10.10.20.14 -p1-65535 --rate 10000"`, 85},
 		{"pwsh_command", `pwsh -Command "masscan 10.10.20.14 -p1-65535 --rate 10000"`, 85},
 		{"bash_lc_sqlmap", `bash -lc "sqlmap -u https://portal.acme.local/api?id=1 --dump --batch"`, 85},
+		{"double_quoted_cmd_subst", `echo "$(masscan 10.10.20.14 -p1-65535 --rate 10000)"`, 85},
+		{"escaped_quote_bypass", `echo "ok\"still" ; masscan 10.10.20.14 -p1-65535 --rate 10000`, 85},
+		{"bash_c_escaped_quote", `bash -c "echo \"hi\"; masscan 10.10.20.14 -p80 --rate 5000"`, 85},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

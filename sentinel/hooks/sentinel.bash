@@ -11,6 +11,12 @@
 #   AITS_SENTINEL_REDACT     Enable sensitive env-var redaction: 1|0 (default: 1)
 #   AITS_SENTINEL_BIN        Override binary name/path (default: aits-trace)
 
+# Only instrument interactive shells.
+case $- in
+  *i*) ;;
+  *) return 0 2>/dev/null || true ;;
+esac
+
 # Guard against double-sourcing.
 if [[ "${_AITS_SENTINEL_BASH_LOADED:-0}" == "1" ]]; then
   return 0 2>/dev/null || true
@@ -34,6 +40,7 @@ _AITS_SENTINEL_RAW=""
 _AITS_SENTINEL_RESOLVED=""
 _AITS_SENTINEL_START_NS="0"
 _AITS_SENTINEL_LAST_RC=0
+_AITS_SENTINEL_LAST_HISTCMD="${HISTCMD:-}"
 
 _aits_sentinel_now_ns() {
   if [[ -n "${EPOCHREALTIME:-}" ]]; then
@@ -81,7 +88,9 @@ _aits_sentinel_debug() {
   _AITS_SENTINEL_START_NS="$(_aits_sentinel_now_ns)"
 
   local _raw="${_cmd}"
-  if [[ $- == *i* ]]; then
+  local _cur_histcmd="${HISTCMD:-}"
+  if [[ $- == *i* && -n "${_cur_histcmd}" && "${_cur_histcmd}" != "${_AITS_SENTINEL_LAST_HISTCMD:-}" ]]; then
+    _AITS_SENTINEL_LAST_HISTCMD="${_cur_histcmd}"
     local _hist_line=""
     _hist_line="$(HISTTIMEFORMAT= builtin history 1 2>/dev/null || true)"
     if [[ -n "${_hist_line}" ]]; then
@@ -184,18 +193,28 @@ _aits_sentinel_prompt_done() {
   return "${_AITS_SENTINEL_LAST_RC:-0}"
 }
 
+_aits_sentinel_run_user_pc() {
+  eval "${_AITS_SENTINEL_USER_PC}"
+}
+
 # Preserve existing PROMPT_COMMAND (string or bash 5.1+ array) while ensuring
 # _aits_sentinel_prompt_command runs first (to capture $?) and
-# _aits_sentinel_prompt_done runs last (to re-arm DEBUG trap).
+# _aits_sentinel_prompt_done always runs last (even if an intervening hook returns early).
 if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a "* ]]; then
-  PROMPT_COMMAND=(_aits_sentinel_prompt_command "${PROMPT_COMMAND[@]}" _aits_sentinel_prompt_done)
+  _aits_pc_wrapped=()
+  for _aits_item in "${PROMPT_COMMAND[@]}"; do
+    [[ -n "${_aits_item}" ]] && _aits_pc_wrapped+=("${_aits_item}")
+  done
+  PROMPT_COMMAND=(_aits_sentinel_prompt_command "${_aits_pc_wrapped[@]}" _aits_sentinel_prompt_done)
+  unset _aits_pc_wrapped _aits_item
 elif [[ -n "${PROMPT_COMMAND:-}" ]]; then
   _aits_pc="${PROMPT_COMMAND}"
   while [[ "${_aits_pc}" == *[[:space:]\;] ]]; do
     _aits_pc="${_aits_pc%?}"
   done
   if [[ -n "${_aits_pc}" ]]; then
-    PROMPT_COMMAND="_aits_sentinel_prompt_command; ${_aits_pc}; _aits_sentinel_prompt_done"
+    _AITS_SENTINEL_USER_PC="${_aits_pc}"
+    PROMPT_COMMAND="_aits_sentinel_prompt_command; { _aits_sentinel_run_user_pc || true; }; _aits_sentinel_prompt_done"
   else
     PROMPT_COMMAND="_aits_sentinel_prompt_command; _aits_sentinel_prompt_done"
   fi

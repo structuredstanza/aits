@@ -117,8 +117,8 @@ func TestBuildRunSpec_MountsVPNDesktopLogging(t *testing.T) {
 		t.Errorf("unexpected container naming/workdir: %+v", spec)
 	}
 
-	// Verify workspace, my-resources, resources (ro), and vpn (ro) mounts.
-	foundWS, foundMyRes, foundResRO, foundVPNRO := false, false, false, false
+	// Verify workspace, my-resources, resources (ro), sentinel (rw), and vpn (ro) mounts.
+	foundWS, foundMyRes, foundResRO, foundSentinelRW, foundVPNRO := false, false, false, false, false
 	for _, m := range spec.Mounts {
 		switch m.Target {
 		case "/workspace":
@@ -127,13 +127,21 @@ func TestBuildRunSpec_MountsVPNDesktopLogging(t *testing.T) {
 			foundMyRes = !m.ReadOnly
 		case "/opt/resources":
 			foundResRO = m.ReadOnly
+		case "/var/log/aits/sentinel":
+			foundSentinelRW = !m.ReadOnly && strings.HasSuffix(m.Source, filepath.Join("sentinel", "acme-corp"))
 		case "/etc/aits/vpn/client.ovpn":
 			foundVPNRO = m.ReadOnly && m.Source == vpnFile
 		}
 	}
-	if !foundWS || !foundMyRes || !foundResRO || !foundVPNRO {
-		t.Errorf("mounts missing expected entries: ws=%v myRes=%v resRO=%v vpnRO=%v (%+v)",
-			foundWS, foundMyRes, foundResRO, foundVPNRO, spec.Mounts)
+	if !foundWS || !foundMyRes || !foundResRO || !foundSentinelRW || !foundVPNRO {
+		t.Errorf("mounts missing expected entries: ws=%v myRes=%v resRO=%v sentinelRW=%v vpnRO=%v (%+v)",
+			foundWS, foundMyRes, foundResRO, foundSentinelRW, foundVPNRO, spec.Mounts)
+	}
+	if spec.Env["AITS_SENTINEL_LOG"] != "/var/log/aits/sentinel/logs.json" {
+		t.Errorf("AITS_SENTINEL_LOG = %q, want /var/log/aits/sentinel/logs.json", spec.Env["AITS_SENTINEL_LOG"])
+	}
+	if fi, err := os.Stat(filepath.Join(mgr.Config.Paths.Sentinel, "acme-corp")); err != nil || !fi.IsDir() {
+		t.Errorf("expected host sentinel engagement dir created: err=%v", err)
 	}
 
 	// Verify baseline + VPN network capabilities & device & env.
@@ -153,12 +161,15 @@ func TestBuildRunSpec_MountsVPNDesktopLogging(t *testing.T) {
 		t.Errorf("AITS_VPN_CONFIG = %q", spec.Env["AITS_VPN_CONFIG"])
 	}
 
-	// Verify desktop localhost binding & password.
+	// Verify desktop localhost binding & password (in env + meta only, NEVER in container labels).
 	if len(spec.Ports) != 1 || spec.Ports[0].HostIP != "127.0.0.1" || spec.Ports[0].HostPort != 6085 {
 		t.Errorf("unexpected desktop port spec: %+v", spec.Ports)
 	}
-	if len(meta.DesktopPassword) != 16 || spec.Labels[LabelDesktopPass] != meta.DesktopPassword {
-		t.Errorf("expected 16-char desktop password in labels & meta")
+	if len(meta.DesktopPassword) != 16 || spec.Env["AITS_DESKTOP_PASSWORD"] != meta.DesktopPassword {
+		t.Errorf("expected 16-char desktop password in env & meta")
+	}
+	if _, hasPassLabel := spec.Labels[LabelDesktopPass]; hasPassLabel {
+		t.Errorf("desktop password must never be stored in container labels: %+v", spec.Labels)
 	}
 	if spec.Env["AITS_NOVNC_PORT"] != "6080" || spec.Env["AITS_CONTAINER_NAME"] != "acme-corp" {
 		t.Errorf("expected AITS_NOVNC_PORT=6080 and AITS_CONTAINER_NAME=acme-corp, got %+v", spec.Env)
@@ -187,6 +198,33 @@ func TestBuildRunSpec_RejectsVPNWithHostNetwork(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "isolation error") {
 		t.Fatalf("expected isolation error for --vpn + --network host, got %v", err)
+	}
+}
+
+func TestBuildRunSpec_RejectsDesktopWithHostNetwork(t *testing.T) {
+	mgr, _, _ := newTestManager(t, nil)
+	bTrue := true
+	_, _, err := mgr.BuildRunSpec(StartOptions{
+		Name:    "bad-desktop",
+		Desktop: &bTrue,
+		Network: "host",
+	})
+	if err == nil || !strings.Contains(err.Error(), "isolation error") {
+		t.Fatalf("expected isolation error for --desktop + --network host, got %v", err)
+	}
+}
+
+func TestBuildRunSpec_SentinelCustomLogEnvPreserved(t *testing.T) {
+	mgr, _, _ := newTestManager(t, nil)
+	spec, _, err := mgr.BuildRunSpec(StartOptions{
+		Name: "custom-sent",
+		Env:  []string{"AITS_SENTINEL_LOG=/var/log/aits/sentinel/custom.ndjson"},
+	})
+	if err != nil {
+		t.Fatalf("BuildRunSpec: %v", err)
+	}
+	if spec.Env["AITS_SENTINEL_LOG"] != "/var/log/aits/sentinel/custom.ndjson" {
+		t.Errorf("AITS_SENTINEL_LOG = %q, want custom override preserved", spec.Env["AITS_SENTINEL_LOG"])
 	}
 }
 

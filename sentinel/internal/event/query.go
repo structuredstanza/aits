@@ -10,6 +10,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"syscall"
 )
 
 // Filter specifies query criteria for filtering NDJSON audit events.
@@ -21,13 +22,19 @@ type Filter struct {
 	ArtifactsOnly bool
 }
 
-// Query reads logPath and returns all events matching f.
+// Query reads logPath under a shared flock and returns all valid events matching f,
+// skipping corrupt lines gracefully with a warning.
 func Query(logPath string, f Filter) ([]Event, error) {
 	file, err := os.Open(logPath)
 	if err != nil {
 		return nil, fmt.Errorf("open log file: %w", err)
 	}
 	defer file.Close()
+
+	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_SH); err != nil {
+		return nil, fmt.Errorf("flock log file: %w", err)
+	}
+	defer syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
 
 	var queryRe *regexp.Regexp
 	queryLower := strings.ToLower(f.Query)
@@ -56,7 +63,11 @@ func Query(logPath string, f Filter) ([]Event, error) {
 		if len(line) > 0 {
 			var ev Event
 			if err := json.Unmarshal(line, &ev); err != nil {
-				return nil, fmt.Errorf("line %d: parse event: %w", lineNum, err)
+				fmt.Fprintf(os.Stderr, "aits-trace: warning: skipping corrupt log line %d: %v\n", lineNum, err)
+				if errors.Is(readErr, io.EOF) {
+					break
+				}
+				continue
 			}
 
 			if (!f.ArtifactsOnly || ev.ArtifactID != "") &&

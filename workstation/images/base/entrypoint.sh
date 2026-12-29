@@ -120,15 +120,19 @@ start_vpn() {
     local wg_dns_ns=()
     local wg_dns_search=()
     if ! command -v resolvconf >/dev/null 2>&1; then
-      local dns_vals token
+      local dns_vals dns_line token
+      local -a dns_tokens=()
       dns_vals="$(awk '/^[[:space:]]*[Dd][Nn][Ss][[:space:]]*=/{sub(/^[[:space:]]*[Dd][Nn][Ss][[:space:]]*=[[:space:]]*/, ""); sub(/#.*/, ""); gsub(/,/, " "); print}' "${WG_CONF_TMP}")"
-      for token in ${dns_vals}; do
-        if [[ "${token}" =~ ^[0-9]+(\.[0-9]+){3}$ || "${token}" == *:* ]]; then
-          wg_dns_ns+=("${token}")
-        elif [[ -n "${token}" ]]; then
-          wg_dns_search+=("${token}")
-        fi
-      done
+      while IFS= read -r dns_line; do
+        read -r -a dns_tokens <<< "${dns_line}"
+        for token in "${dns_tokens[@]}"; do
+          if [[ "${token}" =~ ^[0-9]+(\.[0-9]+){3}$ || "${token}" == *:* ]]; then
+            wg_dns_ns+=("${token}")
+          elif [[ -n "${token}" ]]; then
+            wg_dns_search+=("${token}")
+          fi
+        done
+      done <<< "${dns_vals}"
       sed -i '/^[[:space:]]*[Dd][Nn][Ss][[:space:]]*=/d' "${WG_CONF_TMP}"
     fi
 
@@ -218,7 +222,11 @@ start_desktop() {
   local display_num=":1"
 
   if [[ -z "${desktop_pass}" ]]; then
-    desktop_pass="$(head -c 24 /dev/urandom | base64 | tr -dc 'A-Za-z0-9' | head -c 16)"
+    if command -v python3 >/dev/null 2>&1; then
+      desktop_pass="$(python3 -c 'import secrets; print(secrets.token_urlsafe(12))')"
+    else
+      desktop_pass="$(od -An -tx1 -N12 /dev/urandom | tr -d ' \n')"
+    fi
   fi
 
   # Configure PAM password for the desktop user

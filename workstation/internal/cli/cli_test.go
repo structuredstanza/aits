@@ -38,6 +38,8 @@ type stubRuntime struct {
 	inspectErr  error
 	images      []runtime.ImageInfo
 	runFn       func(spec runtime.RunSpec) error
+	stopErr     error
+	removeErr   error
 }
 
 func (s *stubRuntime) Kind() runtime.Kind { return runtime.KindPodman }
@@ -61,7 +63,7 @@ func (s *stubRuntime) Start(_ context.Context, name string) error {
 }
 func (s *stubRuntime) Stop(_ context.Context, name string, _ int) error {
 	s.stopped = append(s.stopped, name)
-	return nil
+	return s.stopErr
 }
 func (s *stubRuntime) Pause(_ context.Context, name string) error {
 	s.paused = append(s.paused, name)
@@ -73,7 +75,7 @@ func (s *stubRuntime) Unpause(_ context.Context, name string) error {
 }
 func (s *stubRuntime) Remove(_ context.Context, name string, _ bool) error {
 	s.removed = append(s.removed, name)
-	return nil
+	return s.removeErr
 }
 func (s *stubRuntime) List(_ context.Context, _ bool, _ string) ([]runtime.ContainerInfo, error) {
 	return s.listResult, nil
@@ -225,7 +227,6 @@ func TestCLI_ContainerLifecycleAndFlagsAfterName(t *testing.T) {
 					container.LabelName:        "client1",
 					container.LabelDesktop:     "true",
 					container.LabelDesktopPort: "6080",
-					container.LabelDesktopPass: "secretpass123456",
 				},
 			},
 		},
@@ -257,6 +258,9 @@ func TestCLI_ContainerLifecycleAndFlagsAfterName(t *testing.T) {
 	if !strings.Contains(out.String(), "http://127.0.0.1:6080/vnc.html") {
 		t.Errorf("expected desktop URL in start output:\n%s", out.String())
 	}
+	if _, hasPassLabel := rt.runSpecs[0].Labels[container.LabelDesktopPass]; hasPassLabel {
+		t.Errorf("start must not write plaintext desktop password into container labels")
+	}
 
 	// exec with --
 	if code := app.Run(context.Background(), []string{"exec", "client1", "--", "id", "-u"}); code != 0 {
@@ -282,8 +286,8 @@ func TestCLI_ContainerLifecycleAndFlagsAfterName(t *testing.T) {
 	if code := app.Run(context.Background(), []string{"info", "client1"}); code != 0 {
 		t.Fatalf("info exit=%d stderr=%s", code, errBuf.String())
 	}
-	if !strings.Contains(out.String(), "Desktop Pass:") || !strings.Contains(out.String(), "secretpass123456") {
-		t.Errorf("info output missing desktop credentials:\n%s", out.String())
+	if !strings.Contains(out.String(), "http://127.0.0.1:6080/vnc.html") || strings.Contains(out.String(), "Desktop Pass:") {
+		t.Errorf("info output unexpected for desktop:\n%s", out.String())
 	}
 
 	// stop, restart, rm
@@ -867,7 +871,11 @@ func TestCLI_CommitCleanAndGuards(t *testing.T) {
 	for _, want := range []string{
 		"/var/log/aits/sentinel/*",
 		"/var/run/aits/wg0.conf",
-		"/tmp/.[!.]*",
+		"/var/run/aits/desktop.info",
+		"! -name 'tmux-*'",
+		"! -name '.X11-unix'",
+		"! -name 'runtime-aits'",
+		"! -name '.aits.Xauthority'",
 		"/var/log/aits/vpn.log",
 		"/var/log/aits/setup.log",
 		"/var/log/aits/desktop.log",
@@ -877,11 +885,39 @@ func TestCLI_CommitCleanAndGuards(t *testing.T) {
 			t.Errorf("cleanup command missing %q: %q", want, cleanCmd)
 		}
 	}
+	if strings.Contains(cleanCmd, "rm -rf /tmp/*") {
+		t.Errorf("cleanup command must not blindly nuke /tmp sockets: %q", cleanCmd)
+	}
 	if len(rt.commits) != 1 || rt.commits[0].Container != "aits-acme" || rt.commits[0].Image != "aits/acme-snap:v1" || rt.commits[0].Message != "after setup" {
 		t.Fatalf("unexpected commit spec: %+v", rt.commits)
 	}
 	if !strings.Contains(out.String(), "Committed acme -> aits/acme-snap:v1 (abcdef123456)") {
 		t.Errorf("unexpected commit stdout: %q", out.String())
+	}
+
+	// 1b. Desktop-enabled container with --clean=true locks root password and clears AITS_DESKTOP_PASSWORD.
+	rtDesk := &stubRuntime{
+		inspectInfo: &runtime.ContainerInfo{
+			ID:    "cid-desk",
+			Name:  "aits-desk",
+			Image: "aits/ad:latest",
+			State: "running",
+			Labels: map[string]string{
+				container.LabelManaged: "true",
+				container.LabelName:    "desk",
+				container.LabelDesktop: "true",
+			},
+		},
+	}
+	appDesk, _, errDesk, _ := newTestApp(t, rtDesk)
+	if code := appDesk.Run(context.Background(), []string{"commit", "desk", "aits/desk-snap:v1"}); code != 0 {
+		t.Fatalf("desktop commit exit=%d stderr=%s", code, errDesk.String())
+	}
+	if len(rtDesk.execSpecs) != 1 || !strings.Contains(strings.Join(rtDesk.execSpecs[0].Command, " "), "passwd -l root") {
+		t.Errorf("expected desktop clean to lock root password, got %+v", rtDesk.execSpecs)
+	}
+	if len(rtDesk.commits) != 1 || len(rtDesk.commits[0].Changes) != 1 || rtDesk.commits[0].Changes[0] != "ENV AITS_DESKTOP_PASSWORD=" {
+		t.Errorf("expected desktop commit to clear AITS_DESKTOP_PASSWORD via --change, got %+v", rtDesk.commits)
 	}
 
 	// 2. Stopped managed container with --clean=true must fail cleanly without lying
@@ -1164,6 +1200,15 @@ func TestCLI_CloseoutReportAndSync(t *testing.T) {
 		t.Fatalf("sync pull exit=%d stderr=%s", code, errBuf.String())
 	}
 
+	// Seed sentinel directory so closeout --wipe is verified to clean workspace + sentinel + sync + sync-keys.
+	sentDir := filepath.Join(tmp, "sentinel", "acme")
+	if err := os.MkdirAll(sentDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sentDir, "logs.json"), []byte(`{"event_id":"e1"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	// Closeout with encryption + wipe
 	t.Setenv("AITS_TEST_PASS", "archive-secret-99")
 	archPath := filepath.Join(tmp, "acme.tar.gz")
@@ -1174,7 +1219,37 @@ func TestCLI_CloseoutReportAndSync(t *testing.T) {
 	if _, err := os.Stat(archPath + ".enc"); err != nil {
 		t.Fatalf("expected encrypted archive %s.enc: %v", archPath, err)
 	}
-	if _, err := os.Stat(ws); !os.IsNotExist(err) {
-		t.Fatalf("expected workspace %s wiped after closeout --wipe", ws)
+	for _, wipedPath := range []string{
+		ws,
+		sentDir,
+		filepath.Join(tmp, "sync", "acme"),
+		filepath.Join(tmp, "sync-keys", "acme.key"),
+	} {
+		if _, err := os.Stat(wipedPath); !os.IsNotExist(err) {
+			t.Fatalf("expected %s wiped after closeout --wipe, stat err=%v", wipedPath, err)
+		}
+	}
+
+	// Closeout --wipe must fail loudly if stopping the container fails (never silently report wiped).
+	rtFail := &stubRuntime{
+		inspectInfo: &runtime.ContainerInfo{Name: "aits-failbox", State: "running"},
+		stopErr:     errors.New("daemon busy"),
+	}
+	appFail, outFail, errFail, tmpFail := newTestApp(t, rtFail)
+	wsFail := filepath.Join(tmpFail, "workspaces", "failbox")
+	if err := os.MkdirAll(wsFail, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(wsFail, "notes.txt"), []byte("keep me"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code := appFail.Run(context.Background(), []string{"closeout", "failbox", "--archive", filepath.Join(tmpFail, "f.tar.gz"), "--wipe", "-y"}); code == 0 {
+		t.Fatalf("expected closeout --wipe to fail when container stop fails, stdout=%s", outFail.String())
+	}
+	if !strings.Contains(errFail.String(), "daemon busy") {
+		t.Errorf("expected stop error reported on stderr, got: %s", errFail.String())
+	}
+	if _, err := os.Stat(wsFail); err != nil {
+		t.Errorf("workspace should not be wiped when container stop failed: %v", err)
 	}
 }

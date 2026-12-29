@@ -32,8 +32,21 @@ var intentExemptCommands = map[string]bool{
 // evaluateBehavioralIntent implements Avenue 2A: tool-agnostic argv intent scoring
 // for completely unknown, renamed, or custom binaries that produced zero KB/taxonomy hits.
 func evaluateBehavioralIntent(cmd, lowerCmd string, tokens, lowerTokens, cmdPositions []string) []Match {
-	if len(cmdPositions) > 0 && intentExemptCommands[stripBinaryExt(cmdPositions[0])] {
-		return nil
+	toolName := "unknown-binary"
+	if len(cmdPositions) > 0 {
+		allExempt := true
+		for _, cp := range cmdPositions {
+			stem := stripBinaryExt(cp)
+			if !intentExemptCommands[stem] {
+				allExempt = false
+				if toolName == "unknown-binary" || execWrappers[stripBinaryExt(toolName)] {
+					toolName = cp
+				}
+			}
+		}
+		if allExempt {
+			return nil
+		}
 	}
 
 	hasFlag := func(flags ...string) bool {
@@ -62,11 +75,6 @@ func evaluateBehavioralIntent(cmd, lowerCmd string, tokens, lowerTokens, cmdPosi
 			}
 		}
 		return 0, false
-	}
-
-	toolName := "unknown-binary"
-	if len(cmdPositions) > 0 {
-		toolName = cmdPositions[0]
 	}
 
 	var out []Match

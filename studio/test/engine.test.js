@@ -9,9 +9,10 @@ const path = require('node:path');
 const { PassThrough } = require('node:stream');
 
 const { MCPBridge } = require('../src/mcpBridge');
-const { PROVIDERS, redactSensitive, LLMRouter } = require('../src/providers');
+const { PROVIDERS, redactSensitive, normalizeChatMessages, LLMRouter } = require('../src/providers');
 const { MODES, evaluateCommand } = require('../src/guardrails');
 const { BenchStore } = require('../src/projects');
+const { BenchCore } = require('../src/benchCore');
 const { BUILTIN_PERSONAS, buildSystemPrompt, loadWorkspaceCustomizations } = require('../src/personas');
 const { AtlasIndex, DEFAULT_ATLAS_DIR } = require('../src/atlas');
 
@@ -611,4 +612,234 @@ test('AtlasIndex builds and searches built-in offline markdown guides accurately
   assert.ok(chunk);
   assert.equal(chunk.id, adHits[0].id);
   assert.equal(atlas.getDocument('non-existent-doc'), null);
+});
+
+// ---------------------------------------------------------------------------
+// 7. Wave 1-2 Regression Coverage (H5.1, H5.2, H5.5, M5.1, M5.7)
+// ---------------------------------------------------------------------------
+
+test('H5.1: guardrails catches quoted raw devices, rm -rf //, IPv6 targets, non-http schemes, scheme-less paths, dash ranges, and -HHost', () => {
+  for (const cmd of ['dd if=/dev/zero of="/dev/sda" bs=1M', 'echo x > "/dev/sda"', 'rm -rf //']) {
+    const res = evaluateCommand({ command: cmd, mode: MODES.BYPASS });
+    assert.equal(res.allowed, false, `Expected safety floor block for ${cmd}`);
+    assert.equal(res.blockedBySafetyFloor, true, `Expected blockedBySafetyFloor for ${cmd}`);
+  }
+
+  const scope = {
+    inScope: ['10.10.10.0/24', '2001:db8:1::/48', '*.corp.local'],
+    outOfScope: ['10.10.10.50', '2001:db8:1::99', 'prod.corp.local']
+  };
+
+  // Out-of-scope IPv6 literal & bracketed IPv6 URL & bare IPv6
+  for (const cmd of [
+    'curl http://[2001:db8:dead::1]:8080/health',
+    'nmap -6 2001:db8:1::99',
+    'nmap -6 2001:db8:1::/64',
+    'psql postgresql://user:pass@db.evil.com:5432/app',
+    'curl --socks5 socks5://proxy.evil.com:1080 http://10.10.10.5',
+    'websocat ws://stream.evil.com/ws',
+    'curl outofscope.com/admin',
+    'nmap 10.10.10.2-254',
+    'curl -HHost:evil.com http://10.10.10.5'
+  ]) {
+    const res = evaluateCommand({ command: cmd, mode: MODES.AUTO, scope });
+    assert.equal(res.allowed, false, `Expected out-of-scope block for "${cmd}"`);
+    assert.equal(res.outOfScope, true, `Expected outOfScope=true for "${cmd}"`);
+  }
+
+  // In-scope IPv6 and non-overlapping dash range remain allowed
+  const okV6 = evaluateCommand({ command: 'nmap -6 2001:db8:1:2::10', mode: MODES.AUTO, scope });
+  assert.equal(okV6.allowed, true);
+  assert.equal(okV6.outOfScope, false);
+
+  const okDash = evaluateCommand({ command: 'nmap 10.10.10.2-40', mode: MODES.AUTO, scope });
+  assert.equal(okDash.allowed, true);
+  assert.equal(okDash.outOfScope, false);
+});
+
+test('H5.2: corrupt bench-state.json is backed up to bench-state.json.corrupt.* and BenchCore surfaces notice', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aits-bench-corrupt-'));
+  try {
+    const statePath = path.join(tmpDir, 'bench-state.json');
+    const corruptRaw = '{ broken json !!!';
+    fs.writeFileSync(statePath, corruptRaw, { mode: 0o600 });
+
+    const store = new BenchStore(tmpDir);
+    assert.throws(() => store.load());
+    assert.ok(store.corruptBackupPath, 'Expected corruptBackupPath to be set');
+    assert.match(path.basename(store.corruptBackupPath), /^bench-state\.json\.corrupt\.\d+$/);
+    assert.equal(fs.readFileSync(store.corruptBackupPath, 'utf8'), corruptRaw);
+    assert.equal(fs.statSync(store.corruptBackupPath).mode & 0o777, 0o600);
+
+    // Also verify BenchCore captures the error, keeps backup, and surfaces notice even after ready
+    const statePath2 = path.join(tmpDir, 'core', 'bench-state.json');
+    fs.mkdirSync(path.dirname(statePath2), { recursive: true });
+    fs.writeFileSync(statePath2, corruptRaw, { mode: 0o600 });
+
+    const core = new BenchCore({
+      aitsHome: tmpDir,
+      storageDir: path.dirname(statePath2),
+      refreshContainersOnReady: true,
+      listContainers: async () => []
+    });
+    assert.match(core.notice, /STATE RECOVERY ERROR/i);
+    assert.match(core.notice, /bench-state\.json\.corrupt\.\d+/);
+    const backups = fs.readdirSync(path.dirname(statePath2)).filter((f) => f.startsWith('bench-state.json.corrupt.'));
+    assert.equal(backups.length, 1);
+    assert.equal(fs.readFileSync(path.join(path.dirname(statePath2), backups[0]), 'utf8'), corruptRaw);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('H5.5: MCPBridge survives child.stdin EPIPE, cleans up child on handshake failure, and ignores stale exit events', async () => {
+  // 1. Handshake failure kills spawned child cleanly (no leaked child process)
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aits-mcp-h55-'));
+  const pidFile = path.join(tmpDir, 'child.pid');
+  try {
+    const failHandshakeScript = [
+      `require("fs").writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));`,
+      'let buf = "";',
+      'process.stdin.on("data", (chunk) => {',
+      '  buf += chunk.toString("utf8");',
+      '  const idx = buf.indexOf("\\n");',
+      '  if (idx !== -1) {',
+      '    const msg = JSON.parse(buf.slice(0, idx));',
+      '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "init rejected" } }) + "\\n");',
+      '  }',
+      '});',
+      'setInterval(() => {}, 60000);'
+    ].join('\n');
+
+    const failBridge = new MCPBridge({
+      binaryPath: process.execPath,
+      args: ['-e', failHandshakeScript],
+      timeoutMs: 3000
+    });
+    await assert.rejects(() => failBridge.start(), /init rejected/);
+    assert.equal(failBridge.isRunning, false);
+    assert.equal(failBridge._proc, null);
+    const spawnedPid = Number(fs.readFileSync(pidFile, 'utf8').trim());
+    assert.ok(spawnedPid > 0);
+    assert.throws(() => process.kill(spawnedPid, 0), /ESRCH/);
+
+    // 2. Surviving child.stdin EPIPE without unhandled error crash
+    const epipeScript = [
+      'let buf = "";',
+      'process.stdin.on("data", (chunk) => {',
+      '  buf += chunk.toString("utf8");',
+      '  const idx = buf.indexOf("\\n");',
+      '  if (idx !== -1) {',
+      '    const msg = JSON.parse(buf.slice(0, idx));',
+      '    if (msg.method === "initialize") {',
+      '      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { ok: true } }) + "\\n");',
+      '      process.stdin.destroy();',
+      '    }',
+      '  }',
+      '});',
+      'setTimeout(() => process.exit(0), 100);'
+    ].join('\n');
+
+    const epipeBridge = new MCPBridge({
+      binaryPath: process.execPath,
+      args: ['-e', epipeScript],
+      timeoutMs: 2000
+    });
+    await epipeBridge.start();
+    // Wait briefly so child destroys stdin, then write to trigger EPIPE/destroyed stdin error safely
+    await new Promise((r) => setTimeout(r, 30));
+    await assert.rejects(() => epipeBridge.execCommand('aits-box', 'id'), /MCP|destroyed|EPIPE|exited|closed/i);
+    await epipeBridge.stop();
+
+    // 3. Stale exit/error events from a replaced child are ignored
+    const keepAliveScript = [
+      'let buf = "";',
+      'process.stdin.on("data", (chunk) => {',
+      '  buf += chunk.toString("utf8");',
+      '  let idx;',
+      '  while ((idx = buf.indexOf("\\n")) !== -1) {',
+      '    const line = buf.slice(0, idx).trim();',
+      '    buf = buf.slice(idx + 1);',
+      '    if (!line) continue;',
+      '    const msg = JSON.parse(line);',
+      '    if (msg.method === "initialize") {',
+      '      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { ok: true } }) + "\\n");',
+      '    } else if (msg.method === "tools/call") {',
+      '      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { content: [{ type: "text", text: "{\\"containers\\":[]}" }] } }) + "\\n");',
+      '    }',
+      '  }',
+      '});',
+      'setInterval(() => {}, 60000);'
+    ].join('\n');
+
+    const reuseBridge = new MCPBridge({
+      binaryPath: process.execPath,
+      args: ['-e', keepAliveScript],
+      timeoutMs: 3000
+    });
+    await reuseBridge.start();
+    const firstProc = reuseBridge._proc;
+    await reuseBridge.stop();
+    await reuseBridge.start();
+    const secondProc = reuseBridge._proc;
+    assert.notEqual(firstProc, secondProc);
+
+    let exitEmitted = false;
+    reuseBridge.on('exit', () => { exitEmitted = true; });
+    firstProc.emit('exit', 1, null);
+    firstProc.emit('error', new Error('stale child error'));
+    assert.equal(exitEmitted, false, 'Stale child exit must be ignored');
+    assert.equal(reuseBridge.isRunning, true);
+    assert.deepEqual(await reuseBridge.listContainers(), []);
+    await reuseBridge.stop();
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('M5.1 & M5.7: Anthropic merges consecutive user turns and strips leading assistant; redactSensitive handles quoted spaces', async () => {
+  const normalized = normalizeChatMessages(
+    [
+      { role: 'assistant', content: 'Leading assistant greeting' },
+      { role: 'user', content: 'First user msg' },
+      { role: 'user', content: '[TOOL OUTPUT]\nls -la' },
+      { role: 'assistant', content: '   ' },
+      { role: 'user', content: 'Follow-up' },
+      { role: 'assistant', content: 'Final assistant reply' }
+    ],
+    { dropLeadingNonUser: true }
+  );
+  assert.deepEqual(normalized, [
+    { role: 'user', content: 'First user msg\n\n[TOOL OUTPUT]\nls -la\n\nFollow-up' },
+    { role: 'assistant', content: 'Final assistant reply' }
+  ]);
+
+  let sentBody = null;
+  const router = new LLMRouter({
+    secretStore: { get: async () => 'sk-ant-test-key-1234567890' },
+    fetchImpl: async (_url, init) => {
+      sentBody = JSON.parse(String(init.body));
+      return /** @type {any} */ ({
+        ok: true,
+        status: 200,
+        json: async () => ({ content: [{ type: 'text', text: 'ok' }] })
+      });
+    }
+  });
+  await router.chat({
+    provider: 'anthropic',
+    messages: [
+      { role: 'assistant', content: 'Stale intro' },
+      { role: 'user', content: 'Turn 1' },
+      { role: 'user', content: 'Turn 2 password="correct horse battery"' }
+    ]
+  });
+  assert.equal(sentBody.messages.length, 1);
+  assert.equal(sentBody.messages[0].role, 'user');
+  assert.match(sentBody.messages[0].content, /^Turn 1\n\nTurn 2 password=\[REDACTED:SECRET\]$/);
+
+  const redDouble = redactSensitive('cmd --flag password="correct horse battery" next=ok');
+  assert.equal(redDouble, 'cmd --flag password=[REDACTED:SECRET] next=ok');
+  const redSingle = redactSensitive("secret: 'multi word secret value' done");
+  assert.equal(redSingle, 'secret: [REDACTED:SECRET] done');
 });

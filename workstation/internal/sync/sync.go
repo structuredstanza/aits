@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/aits/workstation/internal/closeout"
+	"github.com/aits/workstation/internal/history"
 )
 
 // Options configures encrypted Git-backed team sync for an engagement.
@@ -47,43 +48,26 @@ type PullResult struct {
 	Pulled      bool
 	AddedHosts  int
 	AddedCreds  int
+	AddedPivots int
 	TotalHosts  int
 	TotalCreds  int
+	TotalPivots int
 }
 
-type historyCred struct {
-	ID        string    `json:"id"`
-	Username  string    `json:"username"`
-	Password  string    `json:"password,omitempty"`
-	NTHash    string    `json:"nt_hash,omitempty"`
-	Domain    string    `json:"domain,omitempty"`
-	Service   string    `json:"service,omitempty"`
-	Notes     string    `json:"notes,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
-}
-
-type historyHost struct {
-	ID        string    `json:"id"`
-	IP        string    `json:"ip"`
-	Hostname  string    `json:"hostname,omitempty"`
-	Role      string    `json:"role,omitempty"`
-	OS        string    `json:"os,omitempty"`
-	Notes     string    `json:"notes,omitempty"`
-	CreatedAt time.Time `json:"created_at"`
-}
-
-type historyStore struct {
-	Version    int           `json:"version"`
-	NextCredID int           `json:"next_cred_id"`
-	NextHostID int           `json:"next_host_id"`
-	Creds      []historyCred `json:"creds"`
-	Hosts      []historyHost `json:"hosts"`
+func validateEngagement(eng string) error {
+	if eng == "" {
+		return errors.New("engagement name is required")
+	}
+	if eng == "." || eng == ".." || strings.Contains(eng, "..") || strings.ContainsAny(eng, `/\`) || strings.ContainsRune(eng, '\x00') {
+		return fmt.Errorf("invalid engagement name %q: path traversal not allowed", eng)
+	}
+	return nil
 }
 
 func resolvePaths(opts Options) (repoDir, keyFile, histFile string, err error) {
 	eng := strings.TrimSpace(opts.Engagement)
-	if eng == "" {
-		return "", "", "", errors.New("engagement name is required")
+	if err := validateEngagement(eng); err != nil {
+		return "", "", "", err
 	}
 	if opts.BaseDir == "" {
 		return "", "", "", errors.New("base directory is required")
@@ -154,11 +138,11 @@ func Init(opts Options) (*InitResult, error) {
 
 	if remote := strings.TrimSpace(opts.Remote); remote != "" {
 		if _, err := runGit(repoDir, "remote", "get-url", "origin"); err == nil {
-			if _, err := runGit(repoDir, "remote", "set-url", "origin", remote); err != nil {
+			if _, err := runGit(repoDir, "remote", "set-url", "origin", "--", remote); err != nil {
 				return nil, err
 			}
 		} else {
-			if _, err := runGit(repoDir, "remote", "add", "origin", remote); err != nil {
+			if _, err := runGit(repoDir, "remote", "add", "origin", "--", remote); err != nil {
 				return nil, err
 			}
 		}
@@ -187,7 +171,8 @@ func Push(opts Options) (*PushResult, error) {
 	if err != nil {
 		return nil, err
 	}
-	plain, err := os.ReadFile(histFile)
+	store := history.NewStore(histFile)
+	plain, err := store.ReadRaw()
 	if err != nil {
 		return nil, fmt.Errorf("read local history %s: %w", histFile, err)
 	}
@@ -234,6 +219,9 @@ func Push(opts Options) (*PushResult, error) {
 
 // Pull pulls (when origin remote is configured), decrypts history.enc, and performs
 // a deterministic union merge into ~/.aits/workspaces/<name>/.aits-history.json.
+// If local and remote branches diverged, Pull resolves the divergence automatically by
+// decrypting origin/<branch>:history.enc, union-merging with local history, resetting to
+// origin/<branch>, and committing the merged ciphertext so a subsequent Push always converges.
 func Pull(opts Options) (*PullResult, error) {
 	repoDir, keyFile, histFile, err := resolvePaths(opts)
 	if err != nil {
@@ -248,53 +236,87 @@ func Pull(opts Options) (*PullResult, error) {
 	}
 
 	pulled := false
+	diverged := false
+	remoteBranch := ""
 	if _, err := runGit(repoDir, "remote", "get-url", "origin"); err == nil {
-		if err := pullOrigin(repoDir); err != nil {
-			return nil, err
+		var pullErr error
+		remoteBranch, diverged, pullErr = pullOrigin(repoDir)
+		if pullErr != nil {
+			return nil, pullErr
 		}
 		pulled = true
 	}
 
 	encPath := filepath.Join(repoDir, "history.enc")
-	encBytes, err := os.ReadFile(encPath)
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", encPath, err)
+	var encBytes []byte
+	if diverged {
+		encBytes, err = runGitBytes(repoDir, "show", remoteBranch+":history.enc")
+		if err != nil {
+			return nil, fmt.Errorf("read remote %s:history.enc: %w", remoteBranch, err)
+		}
+	} else {
+		encBytes, err = os.ReadFile(encPath)
+		if err != nil {
+			return nil, fmt.Errorf("read %s: %w", encPath, err)
+		}
 	}
+
 	plainRemote, err := closeout.DecryptBytes(encBytes, key)
 	if err != nil {
-		return nil, fmt.Errorf("decrypt %s: %w", encPath, err)
+		return nil, fmt.Errorf("decrypt remote history: %w", err)
 	}
-	var remote historyStore
+	var remote history.StoreData
 	if err := json.Unmarshal(plainRemote, &remote); err != nil {
 		return nil, fmt.Errorf("parse remote history: %w", err)
 	}
 
-	local := historyStore{Version: 1, NextCredID: 1, NextHostID: 1}
-	if rawLocal, err := os.ReadFile(histFile); err == nil && len(bytes.TrimSpace(rawLocal)) > 0 {
-		if err := json.Unmarshal(rawLocal, &local); err != nil {
-			return nil, fmt.Errorf("parse local history %s: %w", histFile, err)
+	store := history.NewStore(histFile)
+	var addedHosts, addedCreds, addedPivots int
+	var totalHosts, totalCreds, totalPivots int
+	if err := store.Update(func(local *history.StoreData) error {
+		var merged history.StoreData
+		merged, addedHosts, addedCreds, addedPivots = unionMerge(*local, remote)
+		*local = merged
+		totalHosts = len(merged.Hosts)
+		totalCreds = len(merged.Creds)
+		totalPivots = len(merged.Pivots)
+		return nil
+	}); err != nil {
+		return nil, fmt.Errorf("merge local history %s: %w", histFile, err)
+	}
+
+	if diverged {
+		if _, err := runGit(repoDir, "reset", "--hard", remoteBranch); err != nil {
+			return nil, err
 		}
-	} else if err != nil && !os.IsNotExist(err) {
-		return nil, fmt.Errorf("read local history %s: %w", histFile, err)
-	}
-
-	merged, addedHosts, addedCreds := unionMerge(local, remote)
-
-	if err := os.MkdirAll(filepath.Dir(histFile), 0o750); err != nil {
-		return nil, fmt.Errorf("create workspace dir: %w", err)
-	}
-	outBytes, err := json.MarshalIndent(merged, "", "  ")
-	if err != nil {
-		return nil, fmt.Errorf("marshal merged history: %w", err)
-	}
-	outBytes = append(outBytes, '\n')
-	tmpFile := histFile + ".tmp"
-	if err := os.WriteFile(tmpFile, outBytes, 0o600); err != nil {
-		return nil, fmt.Errorf("write temp history: %w", err)
-	}
-	if err := os.Rename(tmpFile, histFile); err != nil {
-		_ = os.Remove(tmpFile)
-		return nil, fmt.Errorf("replace history %s: %w", histFile, err)
+		mergedPlain, err := store.ReadRaw()
+		if err != nil {
+			return nil, fmt.Errorf("read merged history %s: %w", histFile, err)
+		}
+		mergedEnc, err := closeout.EncryptBytes(mergedPlain, key)
+		if err != nil {
+			return nil, fmt.Errorf("encrypt merged history: %w", err)
+		}
+		if err := os.WriteFile(encPath, mergedEnc, 0o600); err != nil {
+			return nil, fmt.Errorf("write %s: %w", encPath, err)
+		}
+		ignorePath := filepath.Join(repoDir, ".gitignore")
+		if err := os.WriteFile(ignorePath, []byte("*.json\n*.key\n"), 0o600); err != nil {
+			return nil, fmt.Errorf("write .gitignore: %w", err)
+		}
+		if _, err := runGit(repoDir, "add", "history.enc", ".gitignore"); err != nil {
+			return nil, err
+		}
+		statusOut, err := runGit(repoDir, "status", "--porcelain")
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(statusOut) != "" {
+			msg := fmt.Sprintf("sync: merge %s", time.Now().UTC().Format(time.RFC3339))
+			if _, err := runGit(repoDir, "commit", "-m", msg); err != nil {
+				return nil, err
+			}
+		}
 	}
 
 	return &PullResult{
@@ -302,14 +324,25 @@ func Pull(opts Options) (*PullResult, error) {
 		Pulled:      pulled,
 		AddedHosts:  addedHosts,
 		AddedCreds:  addedCreds,
-		TotalHosts:  len(merged.Hosts),
-		TotalCreds:  len(merged.Creds),
+		AddedPivots: addedPivots,
+		TotalHosts:  totalHosts,
+		TotalCreds:  totalCreds,
+		TotalPivots: totalPivots,
 	}, nil
 }
 
-func unionMerge(local, remote historyStore) (historyStore, int, int) {
+func unionMerge(local, remote history.StoreData) (history.StoreData, int, int, int) {
 	if local.Version == 0 {
 		local.Version = 1
+	}
+	if local.Creds == nil {
+		local.Creds = []history.Credential{}
+	}
+	if local.Hosts == nil {
+		local.Hosts = []history.Host{}
+	}
+	if local.Pivots == nil {
+		local.Pivots = []history.Pivot{}
 	}
 	if local.NextHostID < 1 {
 		local.NextHostID = 1
@@ -317,11 +350,17 @@ func unionMerge(local, remote historyStore) (historyStore, int, int) {
 	if local.NextCredID < 1 {
 		local.NextCredID = 1
 	}
+	if local.NextPivotID < 1 {
+		local.NextPivotID = 1
+	}
 	if remote.NextHostID > local.NextHostID {
 		local.NextHostID = remote.NextHostID
 	}
 	if remote.NextCredID > local.NextCredID {
 		local.NextCredID = remote.NextCredID
+	}
+	if remote.NextPivotID > local.NextPivotID {
+		local.NextPivotID = remote.NextPivotID
 	}
 
 	hostByIP := make(map[string]int, len(local.Hosts))
@@ -333,7 +372,7 @@ func unionMerge(local, remote historyStore) (historyStore, int, int) {
 		}
 		if h.ID != "" {
 			usedHostIDs[h.ID] = true
-			if n := parseNumericIDSuffix(h.ID, "H-"); n >= local.NextHostID {
+			if n := parseNumericIDSuffix(h.ID, "h", "H-"); n >= local.NextHostID {
 				local.NextHostID = n + 1
 			}
 		}
@@ -356,18 +395,23 @@ func unionMerge(local, remote historyStore) (historyStore, int, int) {
 				if local.Hosts[idx].Notes == "" {
 					local.Hosts[idx].Notes = rh.Notes
 				}
+				for _, tag := range rh.Tags {
+					local.Hosts[idx].Tags = appendUniqueTag(local.Hosts[idx].Tags, strings.TrimSpace(tag))
+				}
 				continue
 			}
 		}
 		if rh.ID == "" || usedHostIDs[rh.ID] {
 			for {
-				cand := fmt.Sprintf("H-%d", local.NextHostID)
+				cand := fmt.Sprintf("h%d", local.NextHostID)
 				local.NextHostID++
 				if !usedHostIDs[cand] {
 					rh.ID = cand
 					break
 				}
 			}
+		} else if n := parseNumericIDSuffix(rh.ID, "h", "H-"); n >= local.NextHostID {
+			local.NextHostID = n + 1
 		}
 		usedHostIDs[rh.ID] = true
 		if ip != "" {
@@ -377,7 +421,7 @@ func unionMerge(local, remote historyStore) (historyStore, int, int) {
 		addedHosts++
 	}
 
-	credKey := func(c historyCred) string {
+	credKey := func(c history.Credential) string {
 		return strings.ToLower(strings.TrimSpace(c.Domain)) + "\x00" +
 			strings.ToLower(strings.TrimSpace(c.Username)) + "\x00" +
 			c.Password + "\x00" + c.NTHash
@@ -389,7 +433,7 @@ func unionMerge(local, remote historyStore) (historyStore, int, int) {
 		credByKey[credKey(c)] = i
 		if c.ID != "" {
 			usedCredIDs[c.ID] = true
-			if n := parseNumericIDSuffix(c.ID, "C-"); n >= local.NextCredID {
+			if n := parseNumericIDSuffix(c.ID, "c", "C-"); n >= local.NextCredID {
 				local.NextCredID = n + 1
 			}
 		}
@@ -409,13 +453,15 @@ func unionMerge(local, remote historyStore) (historyStore, int, int) {
 		}
 		if rc.ID == "" || usedCredIDs[rc.ID] {
 			for {
-				cand := fmt.Sprintf("C-%d", local.NextCredID)
+				cand := fmt.Sprintf("c%d", local.NextCredID)
 				local.NextCredID++
 				if !usedCredIDs[cand] {
 					rc.ID = cand
 					break
 				}
 			}
+		} else if n := parseNumericIDSuffix(rc.ID, "c", "C-"); n >= local.NextCredID {
+			local.NextCredID = n + 1
 		}
 		usedCredIDs[rc.ID] = true
 		credByKey[k] = len(local.Creds)
@@ -423,18 +469,92 @@ func unionMerge(local, remote historyStore) (historyStore, int, int) {
 		addedCreds++
 	}
 
-	return local, addedHosts, addedCreds
+	pivotKey := func(p history.Pivot) string {
+		name := strings.ToLower(strings.TrimSpace(p.Name))
+		if name != "" {
+			return "name:" + name
+		}
+		return "kind:" + strings.ToLower(strings.TrimSpace(p.Kind)) + "\x00" +
+			strings.TrimSpace(p.ListenAddr) + "\x00" + strings.TrimSpace(p.Interface)
+	}
+
+	pivotByKey := make(map[string]int, len(local.Pivots))
+	usedPivotIDs := make(map[string]bool, len(local.Pivots))
+	for i, p := range local.Pivots {
+		pivotByKey[pivotKey(p)] = i
+		if p.ID != "" {
+			usedPivotIDs[p.ID] = true
+			if n := parseNumericIDSuffix(p.ID, "p", "P-"); n >= local.NextPivotID {
+				local.NextPivotID = n + 1
+			}
+		}
+	}
+
+	addedPivots := 0
+	for _, rp := range remote.Pivots {
+		k := pivotKey(rp)
+		if idx, ok := pivotByKey[k]; ok {
+			if local.Pivots[idx].ListenAddr == "" {
+				local.Pivots[idx].ListenAddr = rp.ListenAddr
+			}
+			if local.Pivots[idx].TargetCIDR == "" {
+				local.Pivots[idx].TargetCIDR = rp.TargetCIDR
+			}
+			if local.Pivots[idx].Interface == "" {
+				local.Pivots[idx].Interface = rp.Interface
+			}
+			if local.Pivots[idx].Krb5CCName == "" {
+				local.Pivots[idx].Krb5CCName = rp.Krb5CCName
+			}
+			if local.Pivots[idx].Notes == "" {
+				local.Pivots[idx].Notes = rp.Notes
+			}
+			continue
+		}
+		if rp.ID == "" || usedPivotIDs[rp.ID] {
+			for {
+				cand := fmt.Sprintf("p%d", local.NextPivotID)
+				local.NextPivotID++
+				if !usedPivotIDs[cand] {
+					rp.ID = cand
+					break
+				}
+			}
+		} else if n := parseNumericIDSuffix(rp.ID, "p", "P-"); n >= local.NextPivotID {
+			local.NextPivotID = n + 1
+		}
+		usedPivotIDs[rp.ID] = true
+		pivotByKey[k] = len(local.Pivots)
+		local.Pivots = append(local.Pivots, rp)
+		addedPivots++
+	}
+
+	return local, addedHosts, addedCreds, addedPivots
 }
 
-func parseNumericIDSuffix(id, prefix string) int {
-	if !strings.HasPrefix(id, prefix) {
-		return 0
+func appendUniqueTag(tags []string, tag string) []string {
+	if tag == "" {
+		return tags
 	}
-	n, err := strconv.Atoi(strings.TrimPrefix(id, prefix))
-	if err != nil || n < 0 {
-		return 0
+	for _, existing := range tags {
+		if existing == tag {
+			return tags
+		}
 	}
-	return n
+	return append(tags, tag)
+}
+
+func parseNumericIDSuffix(id string, prefixes ...string) int {
+	for _, prefix := range prefixes {
+		if !strings.HasPrefix(id, prefix) {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimPrefix(id, prefix))
+		if err == nil && n >= 0 {
+			return n
+		}
+	}
+	return 0
 }
 
 func readKey(path string) ([]byte, error) {
@@ -450,14 +570,13 @@ func readKey(path string) ([]byte, error) {
 	return decoded, nil
 }
 
-func pullOrigin(repoDir string) error {
+func pullOrigin(repoDir string) (remoteBranch string, diverged bool, err error) {
 	if _, err := runGit(repoDir, "fetch", "origin"); err != nil {
-		return err
+		return "", false, err
 	}
 	branch, _ := runGit(repoDir, "rev-parse", "--abbrev-ref", "HEAD")
 	branch = strings.TrimSpace(branch)
 
-	remoteBranch := ""
 	if branch != "" && branch != "HEAD" {
 		if _, err := runGit(repoDir, "rev-parse", "--verify", "refs/remotes/origin/"+branch); err == nil {
 			remoteBranch = "origin/" + branch
@@ -477,21 +596,30 @@ func pullOrigin(repoDir string) error {
 		}
 	}
 	if remoteBranch == "" {
-		return nil // Empty remote repository (no commits pushed yet).
+		return "", false, nil // Empty remote repository (no commits pushed yet).
 	}
 
 	if _, err := runGit(repoDir, "rev-parse", "--verify", "HEAD"); err != nil {
 		short := strings.TrimPrefix(remoteBranch, "origin/")
 		_, err := runGit(repoDir, "checkout", "-f", "-B", short, remoteBranch)
-		return err
+		return remoteBranch, false, err
 	}
 	if _, err := runGit(repoDir, "merge", "--ff-only", remoteBranch); err != nil {
-		return err
+		// Local HEAD diverged from remoteBranch; caller resolves via ciphertext union merge.
+		return remoteBranch, true, nil
 	}
-	return nil
+	return remoteBranch, false, nil
 }
 
 func runGit(dir string, args ...string) (string, error) {
+	out, err := runGitBytes(dir, args...)
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+func runGitBytes(dir string, args ...string) ([]byte, error) {
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
 	var stdout, stderr bytes.Buffer
@@ -503,9 +631,9 @@ func runGit(dir string, args ...string) (string, error) {
 			msg = strings.TrimSpace(stdout.String())
 		}
 		if msg != "" {
-			return "", fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, msg)
+			return nil, fmt.Errorf("git %s: %w: %s", strings.Join(args, " "), err, msg)
 		}
-		return "", fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
+		return nil, fmt.Errorf("git %s: %w", strings.Join(args, " "), err)
 	}
-	return stdout.String(), nil
+	return stdout.Bytes(), nil
 }

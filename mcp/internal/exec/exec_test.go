@@ -280,16 +280,15 @@ func TestJobManagerLifecycleAndRingBuffer(t *testing.T) {
 func TestWorkspaceOperationsAndTraversalRejection(t *testing.T) {
 	fr := &fakeRunner{
 		runFn: func(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, []byte, int, error) {
-			if len(args) >= 3 && args[2] == "realpath" {
-				return []byte(args[len(args)-1] + "\n"), nil, 0, nil
+			if len(args) >= 7 && args[0] == "exec" && args[2] == "sh" && args[3] == "-c" {
+				if strings.Contains(args[4], "exec head -c") {
+					return []byte("hello-world"), nil, 0, nil
+				}
+				if strings.Contains(args[4], "exec ls -la") {
+					return []byte("total 4\n-rw-r--r-- 1 root root 11 notes.txt\n"), nil, 0, nil
+				}
 			}
-			if len(args) >= 3 && args[2] == "head" {
-				return []byte("hello-world"), nil, 0, nil
-			}
-			if len(args) >= 3 && args[2] == "ls" {
-				return []byte("total 4\n-rw-r--r-- 1 root root 11 notes.txt\n"), nil, 0, nil
-			}
-			if len(args) >= 6 && args[0] == "exec" && args[1] == "-i" && args[3] == "sh" {
+			if len(args) >= 8 && args[0] == "exec" && args[1] == "-i" && args[3] == "sh" {
 				return []byte(args[len(args)-1] + "\n"), nil, 0, nil
 			}
 			return nil, nil, 0, nil
@@ -331,23 +330,15 @@ func TestWorkspaceOperationsAndTraversalRejection(t *testing.T) {
 }
 
 func TestWorkspaceSymlinkEscapeRejection(t *testing.T) {
-	var ranAction bool
 	fr := &fakeRunner{
 		runFn: func(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, []byte, int, error) {
-			if len(args) >= 3 && args[2] == "realpath" {
-				target := args[len(args)-1]
-				switch target {
-				case "/workspace/escape_read":
-					return []byte("/etc/passwd\n"), nil, 0, nil
-				case "/workspace/escape_list":
-					return []byte("/etc\n"), nil, 0, nil
-				}
+			if len(args) >= 7 && args[0] == "exec" && args[2] == "sh" && args[3] == "-c" {
+				return nil, []byte("workspace path resolves outside /workspace (/etc/passwd)\n"), 1, errors.New("exit status 1")
 			}
 			if len(args) >= 6 && args[0] == "exec" && args[1] == "-i" && args[3] == "sh" {
 				// Simulate atomic in-container write script rejecting a symlink escape outside /workspace.
 				return nil, []byte("workspace path resolves outside /workspace (/etc/cron.d/pwn)\n"), 1, errors.New("exit status 1")
 			}
-			ranAction = true
 			return nil, nil, 0, nil
 		},
 	}
@@ -362,18 +353,16 @@ func TestWorkspaceSymlinkEscapeRejection(t *testing.T) {
 	if _, err := rt.WorkspaceList(context.Background(), "aits-acme", "escape_list"); err == nil {
 		t.Fatal("expected symlink escape rejection on WorkspaceList")
 	}
-	if ranAction {
-		t.Fatal("file operation should never execute after realpath escape detection")
+	if len(fr.calls) != 3 {
+		t.Fatalf("expected 3 atomic single-exec calls, got %d", len(fr.calls))
 	}
 }
 
 func TestWorkspaceWriteAtomicSingleExecAndTrailingSpacePreserved(t *testing.T) {
 	fr := &fakeRunner{
 		runFn: func(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, []byte, int, error) {
-			if len(args) >= 3 && args[2] == "realpath" {
-				return []byte("/workspace/trailing \n"), nil, 0, nil
-			}
 			if len(args) >= 6 && args[0] == "exec" && args[1] == "-i" && args[3] == "sh" {
+				// Preserve trailing space while trimming only CR/LF in WorkspaceWrite.
 				return []byte("/workspace/sub/file \r\n"), nil, 0, nil
 			}
 			return nil, nil, 0, nil
@@ -381,15 +370,9 @@ func TestWorkspaceWriteAtomicSingleExecAndTrailingSpacePreserved(t *testing.T) {
 	}
 	rt := NewRuntime("docker", fr)
 
-	// resolveWorkspacePath must trim only trailing CR/LF, preserving trailing space in filenames.
-	got, err := rt.resolveWorkspacePath(context.Background(), "aits-acme", "/workspace/trailing", true)
-	if err != nil || got != "/workspace/trailing " {
-		t.Fatalf("expected trailing space preserved, got %q err=%v", got, err)
-	}
-
-	// WorkspaceWrite must collapse into a single container exec invocation.
+	// WorkspaceWrite must collapse into a single container exec invocation and preserve trailing spaces in filenames.
 	before := len(fr.calls)
-	written, err := rt.WorkspaceWrite(context.Background(), "aits-acme", "sub/file", "payload")
+	written, err := rt.WorkspaceWrite(context.Background(), "aits-acme", "sub/file ", "payload")
 	if err != nil || written != "/workspace/sub/file " {
 		t.Fatalf("unexpected atomic WorkspaceWrite result: %q err=%v", written, err)
 	}
@@ -649,4 +632,174 @@ func TestJobManagerKillAll(t *testing.T) {
 	p1, _ := jm.PollJob(id1, 0, 0)
 	p2, _ := jm.PollJob(id2, 0, 0)
 	t.Fatalf("expected jobs killed after KillAll, got id1=%s id2=%s", p1.State, p2.State)
+}
+
+func TestWorkspaceGuardsCapFIFOAndTimeout(t *testing.T) {
+	// H3.6: 4 MiB payload cap rejects before touching container runner.
+	fr := &fakeRunner{}
+	rt := NewRuntime("docker", fr)
+	oversize := strings.Repeat("A", MaxWorkspaceWriteBytes+1)
+	if _, err := rt.WorkspaceWrite(context.Background(), "aits-acme", "big.txt", oversize); err == nil || !strings.Contains(err.Error(), "exceeds max size") {
+		t.Fatalf("expected 4 MiB cap error, got %v", err)
+	}
+	if len(fr.calls) != 0 {
+		t.Fatalf("expected zero runner calls on oversized write, got %d", len(fr.calls))
+	}
+
+	// H3.6: Scripts enforce regular-file (non-FIFO, non-symlink) checks.
+	for _, want := range []string{`[ ! -f "$real" ]`, `[ -L "$real" ]`} {
+		if !strings.Contains(workspaceReadScript, want) {
+			t.Fatalf("workspaceReadScript missing regular/symlink guard %q", want)
+		}
+	}
+	for _, want := range []string{`[ -L "$final" ]`, `[ -e "$final" ] && [ ! -f "$final" ]`} {
+		if !strings.Contains(workspaceWriteScript, want) {
+			t.Fatalf("workspaceWriteScript missing regular/symlink guard %q", want)
+		}
+	}
+
+	// H3.6: Context timeout cancels blocking WorkspaceRead cleanly.
+	blockingRunner := &fakeRunner{
+		runFn: func(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, []byte, int, error) {
+			<-ctx.Done()
+			return nil, nil, -1, ctx.Err()
+		},
+	}
+	rtBlock := NewRuntime("docker", blockingRunner)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if _, _, err := rtBlock.WorkspaceRead(ctx, "aits-acme", "fifo.txt", 1024); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded on blocking WorkspaceRead, got %v", err)
+	}
+}
+
+func TestJobManagerInContainerKillCompletedNoOpAndCloseRace(t *testing.T) {
+	// C8 + H3.2: Running job writes in-container PID file; KillJob invokes inContainerKillScript;
+	// KillJob on already-completed job is a no-op and does not mutate state or call killInContainer.
+	var (
+		mu       sync.Mutex
+		runCalls [][]string
+	)
+	doneCh := make(chan struct{})
+	fr := &fakeRunner{
+		runFn: func(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, []byte, int, error) {
+			mu.Lock()
+			runCalls = append(runCalls, append([]string{name}, args...))
+			mu.Unlock()
+			return nil, nil, 0, nil
+		},
+		startFn: func(ctx context.Context, stdout, stderr io.Writer, name string, args ...string) (Process, error) {
+			return &mockProcess{stdout: stdout, stderr: stderr, done: doneCh}, nil
+		},
+	}
+	rt := NewRuntime("docker", fr)
+	pool := NewPool(4, 10*time.Second, 30*time.Second)
+	jm := NewJobManager(rt, pool, 1024)
+
+	runningID, err := jm.StartJob(context.Background(), ExecRequest{Container: "aits-acme", Command: "sleep 60"})
+	if err != nil {
+		t.Fatalf("StartJob running: %v", err)
+	}
+	// Verify buildJobExecArgs passed the PID file path.
+	lastStart := fr.calls[len(fr.calls)-1]
+	if lastStart[len(lastStart)-1] != jobPIDFile(runningID) {
+		t.Fatalf("expected pidFile %q in StartJob args, got %v", jobPIDFile(runningID), lastStart)
+	}
+	if err := jm.KillJob(runningID); err != nil {
+		t.Fatalf("KillJob(runningID): %v", err)
+	}
+	mu.Lock()
+	var sawKillExec bool
+	for _, c := range runCalls {
+		joined := strings.Join(c, " ")
+		if strings.Contains(joined, "exec aits-acme sh -c") && strings.Contains(joined, jobPIDFile(runningID)) {
+			sawKillExec = true
+		}
+	}
+	mu.Unlock()
+	if !sawKillExec {
+		t.Fatalf("C8: expected KillJob to run inContainerKillScript with pidFile %q, calls=%+v", jobPIDFile(runningID), runCalls)
+	}
+
+	// H3.2: Completed job ignores KillJob.
+	compDone := make(chan struct{})
+	close(compDone)
+	fr.startFn = func(ctx context.Context, stdout, stderr io.Writer, name string, args ...string) (Process, error) {
+		return &mockProcess{stdout: stdout, stderr: stderr, done: compDone}, nil
+	}
+	compID, err := jm.StartJob(context.Background(), ExecRequest{Container: "aits-acme", Command: "echo done"})
+	if err != nil {
+		t.Fatalf("StartJob completed: %v", err)
+	}
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		p, _ := jm.PollJob(compID, 0, 0)
+		if p.State == JobCompleted {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	mu.Lock()
+	beforeKillCalls := len(runCalls)
+	mu.Unlock()
+	if err := jm.KillJob(compID); err != nil {
+		t.Fatalf("KillJob(completed) returned error: %v", err)
+	}
+	pComp, _ := jm.PollJob(compID, 0, 0)
+	if pComp.State != JobCompleted {
+		t.Fatalf("H3.2: expected completed job to remain JobCompleted, got %s", pComp.State)
+	}
+	mu.Lock()
+	afterKillCalls := len(runCalls)
+	mu.Unlock()
+	if afterKillCalls != beforeKillCalls {
+		t.Fatalf("H3.2: expected zero killInContainer calls on completed job, got %d", afterKillCalls-beforeKillCalls)
+	}
+	jm.Close()
+
+	// H3.3: Concurrent StartJob / Close race leaves no leaked running jobs and returns shutdown error after Close.
+	for iter := 0; iter < 15; iter++ {
+		frRace := &fakeRunner{
+			startFn: func(ctx context.Context, stdout, stderr io.Writer, name string, args ...string) (Process, error) {
+				time.Sleep(2 * time.Millisecond)
+				return &mockProcess{stdout: stdout, stderr: stderr, done: make(chan struct{})}, nil
+			},
+		}
+		jmRace := NewJobManager(NewRuntime("docker", frRace), NewPool(8, 5*time.Second, 10*time.Second), 256)
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			_, _ = jmRace.StartJob(context.Background(), ExecRequest{Container: "aits-acme", Command: "sleep 10"})
+		}()
+		go func() {
+			defer wg.Done()
+			time.Sleep(1 * time.Millisecond)
+			jmRace.Close()
+		}()
+		wg.Wait()
+		if _, err := jmRace.StartJob(context.Background(), ExecRequest{Container: "aits-acme", Command: "id"}); err == nil {
+			t.Fatalf("expected StartJob after Close to fail")
+		}
+	}
+}
+
+func TestWrapperTimeoutExitClassification(t *testing.T) {
+	// Real OSRunner: user command running `timeout 1 false` inside a 10s Exec must NOT be misclassified as TimedOut.
+	if isWrapperTimeoutExit(OSRunner{}, 10*time.Second, 1*time.Second, 124) {
+		t.Fatal("expected early exit 124 on OSRunner not to be classified as wrapper timeout")
+	}
+	if !isWrapperTimeoutExit(OSRunner{}, 10*time.Second, 9500*time.Millisecond, 124) {
+		t.Fatal("expected exit 124 near timeout on OSRunner to be classified as wrapper timeout")
+	}
+	if isWrapperTimeoutExit(OSRunner{}, 10*time.Second, 2*time.Second, 137) {
+		t.Fatal("expected early exit 137 on OSRunner not to be classified as wrapper timeout")
+	}
+	if !isWrapperTimeoutExit(OSRunner{}, 10*time.Second, 15*time.Second, 137) {
+		t.Fatal("expected exit 137 after timeout on OSRunner to be classified as wrapper timeout")
+	}
+	// Mock runner: instant exit 124/137 in unit tests still triggers timeout classification.
+	if !isWrapperTimeoutExit(&fakeRunner{}, 5*time.Second, time.Millisecond, 124) {
+		t.Fatal("expected mock exit 124 to be classified as wrapper timeout")
+	}
 }

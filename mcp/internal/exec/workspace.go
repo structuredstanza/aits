@@ -9,8 +9,41 @@ import (
 	"github.com/aits/mcp/internal/guard"
 )
 
+// MaxWorkspaceWriteBytes caps workspace_write payloads at 4 MiB.
+const MaxWorkspaceWriteBytes = 4 * 1024 * 1024
+
+// workspaceReadScript atomically resolves symlinks, verifies /workspace confinement and
+// regular-file type (rejecting FIFOs/devices/symlinks), and reads at most limit bytes.
+const workspaceReadScript = `set -e
+target=$1
+limit=$2
+real=$(realpath -e -- "$target")
+case "$real" in
+  /workspace/*) ;;
+  *) echo "workspace path resolves outside /workspace ($real)" >&2; exit 1 ;;
+esac
+if [ ! -f "$real" ] || [ -L "$real" ]; then
+  echo "refusing to read non-regular file ($real)" >&2
+  exit 1
+fi
+exec head -c "$limit" -- "$real"`
+
+// workspaceListScript atomically resolves symlinks, verifies /workspace confinement, and lists the path.
+const workspaceListScript = `set -e
+target=$1
+real=$(realpath -e -- "$target")
+case "$real" in
+  /workspace|/workspace/*) ;;
+  *) echo "workspace path resolves outside /workspace ($real)" >&2; exit 1 ;;
+esac
+if [ -L "$real" ]; then
+  echo "refusing to list symlink ($real)" >&2
+  exit 1
+fi
+exec ls -la -- "$real"`
+
 // workspaceWriteScript atomically validates, creates parent dirs, verifies no symlink
-// escape, writes stdin, and prints the canonical destination path inside a single exec.
+// escape or non-regular target, writes stdin, and prints the canonical destination path inside a single exec.
 const workspaceWriteScript = `set -e
 target=$1
 if resolved=$(realpath -m -- "$target" 2>/dev/null); then
@@ -43,43 +76,31 @@ if [ -L "$final" ]; then
   echo "refusing to write through symlink ($final)" >&2
   exit 1
 fi
+if [ -e "$final" ] && [ ! -f "$final" ]; then
+  echo "refusing to write non-regular file ($final)" >&2
+  exit 1
+fi
 cat > "$final"
 printf '%s\n' "$final"`
 
-// resolveWorkspacePath resolves symlinks inside the container and refuses any path outside /workspace.
-func (r *Runtime) resolveWorkspacePath(ctx context.Context, container, cleanPath string, mustExist bool) (string, error) {
-	flag := "-m"
-	if mustExist {
-		flag = "-e"
-	}
-	stdout, stderr, _, err := r.Runner.Run(ctx, r.Binary, "exec", container, "realpath", flag, "--", cleanPath)
-	if err != nil {
-		return "", fmt.Errorf("workspace realpath %s: %w: %s", cleanPath, err, strings.TrimSpace(string(stderr)))
-	}
-	resolved := strings.TrimRight(string(stdout), "\r\n")
-	if resolved != guard.WorkspaceRoot && !strings.HasPrefix(resolved, guard.WorkspaceRoot+"/") {
-		return "", fmt.Errorf("workspace path %q resolves outside %s (%q)", cleanPath, guard.WorkspaceRoot, resolved)
-	}
-	return resolved, nil
-}
-
-// WorkspaceRead reads a file strictly inside /workspace of the target container without shell interpolation.
+// WorkspaceRead atomically resolves, validates regular-file confinement, and reads a file
+// strictly inside /workspace of the target container in a single exec invocation.
 func (r *Runtime) WorkspaceRead(ctx context.Context, container, rawPath string, maxBytes int) (content string, truncated bool, err error) {
 	cleanPath, err := guard.ValidateWorkspacePath(rawPath)
-	if err != nil {
-		return "", false, err
-	}
-	resolved, err := r.resolveWorkspacePath(ctx, container, cleanPath, true)
 	if err != nil {
 		return "", false, err
 	}
 	if maxBytes <= 0 {
 		maxBytes = 64 * 1024
 	}
-	// Read maxBytes+1 to detect truncation without using a shell.
-	stdout, stderr, _, err := r.Runner.Run(ctx, r.Binary, "exec", container, "head", "-c", strconv.Itoa(maxBytes+1), "--", resolved)
+	// Read maxBytes+1 to detect truncation inside a single atomic container exec.
+	stdout, stderr, _, err := r.Runner.Run(
+		ctx,
+		r.Binary,
+		"exec", container, "sh", "-c", workspaceReadScript, "_", cleanPath, strconv.Itoa(maxBytes+1),
+	)
 	if err != nil {
-		return "", false, fmt.Errorf("workspace_read %s: %w: %s", resolved, err, strings.TrimSpace(string(stderr)))
+		return "", false, fmt.Errorf("workspace_read %s: %w: %s", cleanPath, err, strings.TrimSpace(string(stderr)))
 	}
 	if len(stdout) > maxBytes {
 		return string(stdout[:maxBytes]), true, nil
@@ -96,6 +117,9 @@ func (r *Runtime) WorkspaceWrite(ctx context.Context, container, rawPath, conten
 	}
 	if cleanPath == guard.WorkspaceRoot {
 		return "", fmt.Errorf("cannot overwrite workspace root %s", guard.WorkspaceRoot)
+	}
+	if len(content) > MaxWorkspaceWriteBytes {
+		return "", fmt.Errorf("workspace_write content exceeds max size of %d bytes", MaxWorkspaceWriteBytes)
 	}
 	stdout, stderr, _, err := r.Runner.RunWithStdin(
 		ctx,
@@ -116,19 +140,19 @@ func (r *Runtime) WorkspaceWrite(ctx context.Context, container, rawPath, conten
 	return resolved, nil
 }
 
-// WorkspaceList lists files in a directory strictly inside /workspace of the target container.
+// WorkspaceList atomically resolves, validates confinement, and lists files strictly inside /workspace.
 func (r *Runtime) WorkspaceList(ctx context.Context, container, rawPath string) (string, error) {
 	cleanPath, err := guard.ValidateWorkspacePath(rawPath)
 	if err != nil {
 		return "", err
 	}
-	resolved, err := r.resolveWorkspacePath(ctx, container, cleanPath, true)
+	stdout, stderr, _, err := r.Runner.Run(
+		ctx,
+		r.Binary,
+		"exec", container, "sh", "-c", workspaceListScript, "_", cleanPath,
+	)
 	if err != nil {
-		return "", err
-	}
-	stdout, stderr, _, err := r.Runner.Run(ctx, r.Binary, "exec", container, "ls", "-la", "--", resolved)
-	if err != nil {
-		return "", fmt.Errorf("workspace_list %s: %w: %s", resolved, err, strings.TrimSpace(string(stderr)))
+		return "", fmt.Errorf("workspace_list %s: %w: %s", cleanPath, err, strings.TrimSpace(string(stderr)))
 	}
 	return string(stdout), nil
 }

@@ -818,3 +818,56 @@ func TestScrub_IPv4BoundaryPreservesOIDsAndVersionQuads(t *testing.T) {
 		t.Fatalf("rehydrate mismatch: got %q, want %q", got, real)
 	}
 }
+
+func TestScrub_Wave1And2Regressions(t *testing.T) {
+	// C4: unrecognized Policy in scrub.New() fails closed to CloudPolicyLocalOnly.
+	scInvalid, err := New(Options{Policy: roe.CloudLLMPolicy("local-only")})
+	if err != nil {
+		t.Fatalf("New with invalid policy returned error: %v", err)
+	}
+	if res := scInvalid.Scrub("harmless text"); !res.Blocked {
+		t.Fatalf("expected invalid Policy to fail closed and block outbound text, got %+v", res)
+	}
+
+	// H1.5: Base64 secret containing '/' caught by Stage 4 entropy while Unix paths stay intact.
+	scRedact, err := New(Options{Policy: roe.CloudPolicyRedactOnly})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b64Secret := "Z9kP3mQ8/xR2vL7n/B4wT6yC1jH5fD0sA9=="
+	resB64 := scRedact.Scrub("payload=" + b64Secret + " path=src/internal/MyLongCamelModuleName.go")
+	if resB64.Blocked {
+		t.Fatalf("unexpected block: %s", resB64.Reason)
+	}
+	if strings.Contains(resB64.Scrubbed, b64Secret) {
+		t.Fatalf("expected Base64 secret with '/' to be redacted, got %q", resB64.Scrubbed)
+	}
+	if !strings.Contains(resB64.Scrubbed, "src/internal/MyLongCamelModuleName.go") {
+		t.Fatalf("expected source path to remain preserved, got %q", resB64.Scrubbed)
+	}
+
+	// M1.4: Client name ending with punctuation ("Acme Corp.") must be redacted/pseudonymized.
+	rClient, err := roe.Parse([]byte(`
+engagement_name: client-dot
+posture: stealth
+in_scope: [10.10.20.0/24]
+client_names: ["Acme Corp."]
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	scClient, err := New(Options{RoE: rClient, Policy: roe.CloudPolicyPseudonymize})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resClient := scClient.Scrub("Authorized assessment for Acme Corp. infrastructure.")
+	if resClient.Blocked {
+		t.Fatalf("unexpected block: %s", resClient.Reason)
+	}
+	if strings.Contains(resClient.Scrubbed, "Acme Corp.") || resClient.PseudonymsCount < 1 {
+		t.Fatalf("expected 'Acme Corp.' client name to be pseudonymized, got %+v", resClient)
+	}
+	if got := scClient.Rehydrate(resClient.Scrubbed); !strings.Contains(got, "Acme Corp.") {
+		t.Fatalf("expected 'Acme Corp.' to rehydrate, got %q", got)
+	}
+}

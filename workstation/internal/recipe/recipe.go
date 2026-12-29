@@ -107,8 +107,11 @@ func (r *Recipe) Validate() error {
 
 	for field, list := range map[string][]string{"apt": r.Apt, "go": r.Go, "uv": r.UV} {
 		for _, entry := range list {
-			if entry == "" || hasShellMetaOrSpace(entry) {
-				return fmt.Errorf("invalid %s entry %q: must be non-empty without whitespace or shell metacharacters", field, entry)
+			if entry == "" || hasShellMetaOrSpace(entry) || strings.HasPrefix(entry, "-") || strings.Contains(entry, "#") {
+				return fmt.Errorf("invalid %s entry %q: must be non-empty, not start with '-', and contain no '#', whitespace, or shell metacharacters", field, entry)
+			}
+			if (field == "apt" || field == "go") && strings.ContainsAny(entry, "*?[]") {
+				return fmt.Errorf("invalid %s entry %q: glob characters (*, ?, [, ]) are not allowed", field, entry)
 			}
 		}
 	}
@@ -130,7 +133,7 @@ func (r *Recipe) Validate() error {
 	}
 
 	for _, k := range sortedMapKeys(r.Labels) {
-		if strings.TrimSpace(k) == "" || hasShellMetaOrSpace(k) {
+		if strings.TrimSpace(k) == "" || hasShellMetaOrSpace(k) || strings.Contains(k, "=") {
 			return fmt.Errorf("invalid label key %q", k)
 		}
 		v := r.Labels[k]
@@ -395,12 +398,12 @@ func RenderContainerfile(r *Recipe, baseImageRef, targetTag string) string {
 	}
 
 	if len(r.Apt) > 0 {
-		fmt.Fprintf(&b, "\nRUN apt-get update && apt-get install -y --no-install-recommends %s && rm -rf /var/lib/apt/lists/*\n", strings.Join(r.Apt, " "))
+		fmt.Fprintf(&b, "\nRUN apt-get update && apt-get install -y --no-install-recommends -- %s && rm -rf /var/lib/apt/lists/*\n", strings.Join(r.Apt, " "))
 	}
 	if len(r.UV) > 0 {
 		steps := make([]string, 0, len(r.UV)+1)
 		for _, pkg := range r.UV {
-			steps = append(steps, "uv tool install --python 3.12 "+pkg)
+			steps = append(steps, "uv tool install --python 3.12 -- "+posixSingleQuote(pkg))
 		}
 		steps = append(steps, "uv cache clean")
 		fmt.Fprintf(&b, "\nRUN %s\n", strings.Join(steps, " && "))
@@ -562,6 +565,10 @@ func toolStem(source, pkg string) string {
 	default:
 		return s
 	}
+}
+
+func posixSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 func sortedMapKeys(m map[string]string) []string {

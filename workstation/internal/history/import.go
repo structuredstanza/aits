@@ -376,6 +376,24 @@ func parseNetExecBanner(msg string) (osName, metaName string) {
 	return osName, metaName
 }
 
+var nonCredNetExecMetaKeys = map[string]bool{
+	"share":    true,
+	"domain":   true,
+	"url":      true,
+	"host":     true,
+	"os":       true,
+	"dns":      true,
+	"signing":  true,
+	"smbv1":    true,
+	"status":   true,
+	"info":     true,
+	"target":   true,
+	"version":  true,
+	"port":     true,
+	"computer": true,
+	"dc":       true,
+}
+
 func parseNetExecCred(msg, service string) (Cred, bool) {
 	s := strings.TrimSpace(msg)
 	if s == "" {
@@ -400,6 +418,12 @@ func parseNetExecCred(msg, service string) (Cred, bool) {
 	if principal == "" || secret == "" || strings.ContainsAny(principal, " \t") {
 		return Cred{}, false
 	}
+	if !strings.Contains(principal, `\`) {
+		low := strings.ToLower(principal)
+		if nonCredNetExecMetaKeys[low] || ((low == "http" || low == "https") && strings.HasPrefix(secret, "//")) {
+			return Cred{}, false
+		}
+	}
 
 	domain := ""
 	username := principal
@@ -417,7 +441,7 @@ func parseNetExecCred(msg, service string) (Cred, bool) {
 		Service:  service,
 		Notes:    notes,
 	}
-	if nt, isHash := parseLMNTHash(secret); isHash {
+	if nt, isHash := parseNTHash(secret); isHash {
 		c.NTHash = nt
 	} else {
 		c.Password = secret
@@ -425,16 +449,20 @@ func parseNetExecCred(msg, service string) (Cred, bool) {
 	return c, true
 }
 
-func parseLMNTHash(secret string) (string, bool) {
-	parts := strings.Split(secret, ":")
+func parseNTHash(secret string) (string, bool) {
+	s := strings.TrimSpace(secret)
+	if len(s) == 32 && isHexString(s) {
+		return strings.ToLower(s), true
+	}
+	parts := strings.Split(s, ":")
 	if len(parts) != 2 {
 		return "", false
 	}
 	lm, nt := strings.TrimSpace(parts[0]), strings.TrimSpace(parts[1])
-	if !isHexString(lm) || !isHexString(nt) {
+	if !isHexString(nt) || len(nt) != 32 {
 		return "", false
 	}
-	if (len(lm) == 16 || len(lm) == 32) && len(nt) == 32 {
+	if lm == "" || (isHexString(lm) && (len(lm) == 16 || len(lm) == 32)) {
 		return strings.ToLower(nt), true
 	}
 	return "", false
@@ -504,11 +532,12 @@ func inferHostRole(openPorts []string) string {
 
 // ImportHosts merges hosts by IP, preserving existing ID/notes, merging new
 // open-port tags, and filling empty hostname, OS, or role fields.
-func (s *Store) ImportHosts(hosts []Host) (added int, updated int) {
+func (s *Store) ImportHosts(hosts []Host) (added int, updated int, err error) {
 	if len(hosts) == 0 {
-		return 0, 0
+		return 0, 0, nil
 	}
-	_ = s.withLock(true, func() error {
+	var nAdded, nUpdated int
+	err = s.withLock(true, func() error {
 		data, err := s.loadUnlocked()
 		if err != nil {
 			return err
@@ -549,7 +578,7 @@ func (s *Store) ImportHosts(hosts []Host) (added int, updated int) {
 				}
 				if hostChanged {
 					data.Hosts[idx] = ex
-					updated++
+					nUpdated++
 					changed = true
 				}
 				continue
@@ -567,7 +596,7 @@ func (s *Store) ImportHosts(hosts []Host) (added int, updated int) {
 			}
 			byIP[h.IP] = len(data.Hosts)
 			data.Hosts = append(data.Hosts, h)
-			added++
+			nAdded++
 			changed = true
 		}
 
@@ -576,16 +605,20 @@ func (s *Store) ImportHosts(hosts []Host) (added int, updated int) {
 		}
 		return nil
 	})
-	return added, updated
+	if err != nil {
+		return 0, 0, err
+	}
+	return nAdded, nUpdated, nil
 }
 
 // ImportCreds inserts new credentials deduplicated by
 // (strings.ToLower(domain), strings.ToLower(username), password, ntHash).
-func (s *Store) ImportCreds(creds []Cred) (added int) {
+func (s *Store) ImportCreds(creds []Cred) (added int, err error) {
 	if len(creds) == 0 {
-		return 0
+		return 0, nil
 	}
-	_ = s.withLock(true, func() error {
+	var nAdded int
+	err = s.withLock(true, func() error {
 		data, err := s.loadUnlocked()
 		if err != nil {
 			return err
@@ -626,13 +659,16 @@ func (s *Store) ImportCreds(creds []Cred) (added int) {
 				c.CreatedAt = now
 			}
 			data.Creds = append(data.Creds, c)
-			added++
+			nAdded++
 		}
 
-		if added > 0 {
+		if nAdded > 0 {
 			return s.saveUnlocked(data)
 		}
 		return nil
 	})
-	return added
+	if err != nil {
+		return 0, err
+	}
+	return nAdded, nil
 }

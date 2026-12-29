@@ -1,6 +1,7 @@
 package history
 
 import (
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -102,6 +103,13 @@ func TestParseNetExec(t *testing.T) {
 	nxcData := "\x1b[1;34mSMB\x1b[0m         10.10.20.14     445    DC01             \x1b[1;34m[*]\x1b[0m Windows Server 2022 Build 20348 x64 (name:DC01) (domain:acme.local) (signing:True) (SMBv1:False)\n" +
 		"\x1b[1;34mSMB\x1b[0m         10.10.20.14     445    DC01             \x1b[1;32m[+]\x1b[0m acme.local\\jdoe:Winter2026! \x1b[1;33m(Pwn3d!)\x1b[0m\n" +
 		"SMB         10.10.20.14     445    DC01             [+] acme.local\\svc_sql:aad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0\n" +
+		"SMB         10.10.20.14     445    DC01             [+] acme.local\\svc_nt:8846f7eaee8fb117ad06bdd830b7586c\n" +
+		"SMB         10.10.20.14     445    DC01             [+] Share: SYSVOL\n" +
+		"SMB         10.10.20.14     445    DC01             [+] Domain: acme.local\n" +
+		"SMB         10.10.20.14     445    DC01             [+] URL: https://dc01.acme.local\n" +
+		"SMB         10.10.20.14     445    DC01             [+] Signing: True\n" +
+		"SMB         10.10.20.14     445    DC01             [+] Status: OK\n" +
+		"SMB         10.10.20.14     445    DC01             [+] DC: dc01.acme.local\n" +
 		"WINRM       10.10.20.15     5985   WS01             [-] acme.local\\guest:badpass\n" +
 		"SMB         10.10.20.14     445    DC01             [+] Enumerated domain users\n"
 
@@ -122,14 +130,17 @@ func TestParseNetExec(t *testing.T) {
 		t.Fatalf("unexpected NetExec host 1: %+v", hosts[1])
 	}
 
-	if len(creds) != 2 {
-		t.Fatalf("expected 2 creds, got %d: %+v", len(creds), creds)
+	if len(creds) != 3 {
+		t.Fatalf("expected 3 creds (metadata lines ignored), got %d: %+v", len(creds), creds)
 	}
 	if creds[0].Domain != "acme.local" || creds[0].Username != "jdoe" || creds[0].Password != "Winter2026!" || creds[0].Notes != "Pwn3d!" || creds[0].Service != "smb" {
 		t.Fatalf("unexpected cred 0: %+v", creds[0])
 	}
 	if creds[1].Domain != "acme.local" || creds[1].Username != "svc_sql" || creds[1].Password != "" || creds[1].NTHash != "31d6cfe0d16ae931b73c59d7e0c089c0" {
 		t.Fatalf("unexpected cred 1: %+v", creds[1])
+	}
+	if creds[2].Domain != "acme.local" || creds[2].Username != "svc_nt" || creds[2].Password != "" || creds[2].NTHash != "8846f7eaee8fb117ad06bdd830b7586c" {
+		t.Fatalf("unexpected standalone NT hash cred 2: %+v", creds[2])
 	}
 }
 
@@ -146,7 +157,7 @@ func TestStoreImportHostsAndCredsDeduplication(t *testing.T) {
 		t.Fatalf("AddHost: %v", err)
 	}
 
-	added, updated := store.ImportHosts([]Host{
+	added, updated, err := store.ImportHosts([]Host{
 		{
 			IP:       "10.10.20.14",
 			Hostname: "dc01.acme.local",
@@ -162,8 +173,8 @@ func TestStoreImportHostsAndCredsDeduplication(t *testing.T) {
 			Tags:     []string{"443/tcp:https"},
 		},
 	})
-	if added != 1 || updated != 1 {
-		t.Fatalf("ImportHosts = (%d, %d), want (1, 1)", added, updated)
+	if err != nil || added != 1 || updated != 1 {
+		t.Fatalf("ImportHosts = (%d, %d, %v), want (1, 1, nil)", added, updated, err)
 	}
 
 	got, err := store.GetHost(existing.ID)
@@ -181,31 +192,48 @@ func TestStoreImportHostsAndCredsDeduplication(t *testing.T) {
 	}
 
 	// Re-importing identical host data should produce 0 added, 0 updated.
-	added2, updated2 := store.ImportHosts([]Host{{
+	added2, updated2, err := store.ImportHosts([]Host{{
 		IP:   "10.10.20.14",
 		Tags: []string{"88/tcp:kerberos"},
 	}})
-	if added2 != 0 || updated2 != 0 {
-		t.Fatalf("re-import = (%d, %d), want (0, 0)", added2, updated2)
+	if err != nil || added2 != 0 || updated2 != 0 {
+		t.Fatalf("re-import = (%d, %d, %v), want (0, 0, nil)", added2, updated2, err)
 	}
 
 	// Cred deduplication (case-insensitive domain & username + password + ntHash).
-	cAdded := store.ImportCreds([]Cred{
+	cAdded, err := store.ImportCreds([]Cred{
 		{Domain: "ACME.LOCAL", Username: "JDoe", Password: "Winter2026!"},
 		{Domain: "acme.local", Username: "jdoe", Password: "Winter2026!"},
 		{Domain: "acme.local", Username: "jdoe", NTHash: "31d6cfe0d16ae931b73c59d7e0c089c0"},
 	})
-	if cAdded != 2 {
-		t.Fatalf("ImportCreds = %d, want 2", cAdded)
+	if err != nil || cAdded != 2 {
+		t.Fatalf("ImportCreds = (%d, %v), want (2, nil)", cAdded, err)
 	}
-	cAdded2 := store.ImportCreds([]Cred{
+	cAdded2, err := store.ImportCreds([]Cred{
 		{Domain: "Acme.Local", Username: "jdoe", Password: "Winter2026!"},
 	})
-	if cAdded2 != 0 {
-		t.Fatalf("re-import creds = %d, want 0", cAdded2)
+	if err != nil || cAdded2 != 0 {
+		t.Fatalf("re-import creds = (%d, %v), want (0, nil)", cAdded2, err)
 	}
 	creds, err := store.ListCreds("")
 	if err != nil || len(creds) != 2 || !strings.HasPrefix(creds[0].ID, "c") {
 		t.Fatalf("ListCreds = %+v, err=%v", creds, err)
+	}
+}
+
+func TestStoreImportErrorsPropagated(t *testing.T) {
+	corruptPath := filepath.Join(t.TempDir(), ".aits-history.json")
+	if err := os.WriteFile(corruptPath, []byte("{not-json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store := NewStore(corruptPath)
+
+	added, updated, err := store.ImportHosts([]Host{{IP: "10.0.0.1"}})
+	if err == nil || added != 0 || updated != 0 {
+		t.Fatalf("expected error & zero counts on corrupt store, got (%d, %d, %v)", added, updated, err)
+	}
+	cAdded, err := store.ImportCreds([]Cred{{Username: "alice", Password: "pw"}})
+	if err == nil || cAdded != 0 {
+		t.Fatalf("expected error & zero count on corrupt store, got (%d, %v)", cAdded, err)
 	}
 }

@@ -14,6 +14,41 @@ const { BUILTIN_PERSONAS, buildSystemPrompt, loadWorkspaceCustomizations } = req
 const { AtlasIndex, DEFAULT_ATLAS_DIR } = require('./atlas');
 const { buildTargetEnvironment, revealCredentialSecret } = require('./targetMap');
 
+const MAX_LLM_HISTORY_MESSAGES = 80;
+
+/**
+ * Formats an MCP exec result combining stdout, stderr (if non-empty), and non-zero exit code.
+ * @param {any} result
+ * @returns {string}
+ */
+function formatExecOutput(result) {
+  if (typeof result === 'string') {
+    return result || '(no output)';
+  }
+  if (!result || typeof result !== 'object') {
+    return '(no output)';
+  }
+  const hasStd = typeof result.stdout === 'string' || typeof result.stderr === 'string' || typeof result.output === 'string';
+  const exitCode = typeof result.exit_code === 'number'
+    ? result.exit_code
+    : (typeof result.exitCode === 'number' ? result.exitCode : 0);
+  if (!hasStd && exitCode === 0) {
+    return JSON.stringify(result, null, 2);
+  }
+  const parts = [];
+  const mainOut = typeof result.stdout === 'string'
+    ? result.stdout
+    : (typeof result.output === 'string' ? result.output : '');
+  if (mainOut) parts.push(mainOut);
+  if (typeof result.stderr === 'string' && result.stderr) {
+    parts.push(`[stderr]\n${result.stderr}`);
+  }
+  if (exitCode !== 0) {
+    parts.push(`[exit_code=${exitCode}]`);
+  }
+  return parts.length > 0 ? parts.join('\n') : '(no output)';
+}
+
 /**
  * Applies daemon `/v1/status` payload fields onto an oracle state object.
  * @param {any} state
@@ -195,6 +230,7 @@ class BenchCore {
    */
   constructor(opts = {}) {
     this.workspaceDir = opts.workspaceDir || '';
+    this.workspaceTrusted = opts.workspaceTrusted !== false;
     this.aitsHome = opts.aitsHome;
     this.secretStore = opts.secretStore || null;
     this.defaultProvider = opts.defaultProvider || 'ollama';
@@ -203,16 +239,22 @@ class BenchCore {
     this._onEmit = typeof opts.onEmit === 'function' ? opts.onEmit : null;
     this._onTreeChange = typeof opts.onTreeChange === 'function' ? opts.onTreeChange : null;
     this._onSetApiKey = typeof opts.onSetApiKey === 'function' ? opts.onSetApiKey : null;
+    this._localHaltOverride = false;
+    this._localHaltReason = '';
 
     const storageDir = opts.storageDir || path.join(opts.aitsHome || path.join(os.homedir(), '.aits'), 'bench');
     this.store = opts.store || new BenchStore(storageDir);
+    let storeLoadError = '';
     if (typeof this.store.load === 'function') {
       try {
         this.store.load();
-      } catch (_) {
-        // Fresh store on first run
+      } catch (err) {
+        const msg = err && err.message ? err.message : String(err);
+        const backup = this.store.corruptBackupPath ? ` (backup: ${path.basename(this.store.corruptBackupPath)})` : '';
+        storeLoadError = `STATE RECOVERY ERROR: ${msg}${backup}`;
       }
     }
+    this.storeLoadError = storeLoadError;
 
     this.mcpBridge = opts.mcpBridge || new MCPBridge({
       binaryPath: opts.mcpBinaryPath || 'aits-mcp'
@@ -275,7 +317,7 @@ class BenchCore {
     this.activeProjectId = null;
     /** @type {string | null} */
     this.activeRoomId = null;
-    this.notice = opts.initialNotice || 'READY · ZERO TELEMETRY';
+    this.notice = this.storeLoadError || opts.initialNotice || 'READY · ZERO TELEMETRY';
 
     this._ensureDefaultWorkspace();
     this.rebuildTargetMap();
@@ -299,13 +341,60 @@ class BenchCore {
   }
 
   _loadCustomizations() {
-    if (!this.workspaceDir) {
-      return { rules: [], skills: [], brief: '', hooks: [] };
+    if (!this.workspaceDir || this.workspaceTrusted === false) {
+      return { rules: [], skills: [], brief: '', hooks: {} };
     }
     try {
-      return loadWorkspaceCustomizations(this.workspaceDir) || { rules: [], skills: [], brief: '', hooks: [] };
+      return loadWorkspaceCustomizations(this.workspaceDir, { trusted: this.workspaceTrusted }) || { rules: [], skills: [], brief: '', hooks: {} };
     } catch (_) {
-      return { rules: [], skills: [], brief: '', hooks: [] };
+      return { rules: [], skills: [], brief: '', hooks: {} };
+    }
+  }
+
+  /**
+   * Appends a message to a session if it still exists (no-ops cleanly if deleted mid-flight).
+   * @param {string} sessionId
+   * @param {Record<string, any>} msg
+   */
+  _safeAppendMessage(sessionId, msg) {
+    if (!sessionId) return null;
+    if (typeof this.store.getSession === 'function' && !this.store.getSession(sessionId)) {
+      return null;
+    }
+    try {
+      return this.store.appendMessage(sessionId, msg);
+    } catch (err) {
+      if (err && /Session not found/i.test(String(err.message || ''))) {
+        return null;
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Resets Oracle telemetry and approvals to standalone defaults (e.g. when opsecSocket is cleared).
+   */
+  resetOracleStandalone() {
+    this._localHaltOverride = false;
+    this._localHaltReason = '';
+    this.oracleApprovals = [];
+    this.oracleState = {
+      oracleEnabled: true,
+      judgeEnabled: false,
+      posture: 'STANDALONE',
+      noiseScore: 0,
+      coverageStatus: 'STANDALONE',
+      kbRuleCount: 0,
+      vpnOk: false,
+      runtimeContainers: 0,
+      runtimeNoiseScore: 0,
+      runtimeAlerts: [],
+      pendingApprovals: 0,
+      halted: false,
+      haltReason: ''
+    };
+    if (this.llmRouter && typeof this.llmRouter.setOracleEnabled === 'function') {
+      this.llmRouter.setOracleEnabled(true);
     }
   }
 
@@ -400,6 +489,13 @@ class BenchCore {
     });
   }
 
+  _applyLocalHaltOverride() {
+    if (this._localHaltOverride && !this.oracleState.halted) {
+      this.oracleState.halted = true;
+      this.oracleState.haltReason = this._localHaltReason || this.oracleState.haltReason;
+    }
+  }
+
   async syncOracleStatus() {
     if (!this.opsecClient || typeof this.opsecClient.isConfigured !== 'function' || !this.opsecClient.isConfigured()) {
       return;
@@ -408,6 +504,7 @@ class BenchCore {
       const st = await this.opsecClient.status();
       if (st && typeof st === 'object') {
         applyOracleStatus(this.oracleState, st);
+        this._applyLocalHaltOverride();
         this.oracleState.noiseScore = Math.max(this.oracleState.noiseScore || 0, this.oracleState.runtimeNoiseScore);
         if (this.llmRouter && typeof this.llmRouter.setOracleEnabled === 'function') {
           this.llmRouter.setOracleEnabled(Boolean(this.oracleState.oracleEnabled));
@@ -576,7 +673,7 @@ class BenchCore {
     };
     if (sessionId && res.live && Array.isArray(res.models) && res.models.length > 0) {
       const found = this.findSessionById(sessionId);
-      if (found && !res.models.includes(found.session.model)) {
+      if (found && found.session.provider === providerId && !res.models.includes(found.session.model)) {
         this.store.updateSessionSettings(sessionId, { model: res.models[0] });
       }
     }
@@ -645,7 +742,7 @@ class BenchCore {
         await this.refreshKeyStatus();
         await this.syncOracleStatus();
         this.rebuildTargetMap();
-        if (this.refreshContainersOnReady) {
+        if (this.refreshContainersOnReady && !this.storeLoadError) {
           this.notice = `READY · ${this.containers.length} CONTAINER(S) · ${(this.targetMap.hosts || []).length} TARGET(S)`;
         }
         this.postState(sink);
@@ -916,6 +1013,10 @@ class BenchCore {
           }
           this.oracleState.halted = true;
           this.oracleState.haltReason = reason;
+          if (haltErr) {
+            this._localHaltOverride = true;
+            this._localHaltReason = reason;
+          }
 
           let killedCount = null;
           const bridgeStarted = Boolean(
@@ -935,6 +1036,10 @@ class BenchCore {
           }
 
           await this.syncOracleStatus();
+          if (haltErr) {
+            this.oracleState.halted = true;
+            this.oracleState.haltReason = reason;
+          }
           const jobSuffix = killedCount !== null ? ` · KILLED ${killedCount} JOB(S)` : '';
           this.notice = haltErr
             ? `HALT ACTIVE (ORACLE ERR: ${haltErr})${jobSuffix}`
@@ -953,6 +1058,8 @@ class BenchCore {
             }
           }
           if (!resumeErr) {
+            this._localHaltOverride = false;
+            this._localHaltReason = '';
             this.oracleState.halted = false;
             this.oracleState.haltReason = '';
           }
@@ -992,7 +1099,7 @@ class BenchCore {
     if (!found) return;
     const { project, session } = found;
 
-    this.store.appendMessage(sessionId, {
+    this._safeAppendMessage(sessionId, {
       role: 'user',
       content: String(prompt || ''),
       timestamp: new Date().toISOString()
@@ -1001,10 +1108,11 @@ class BenchCore {
 
     const slash = await handleOracleSlashCommand(String(prompt || ''), this.opsecClient, this.oracleState);
     if (slash.handled) {
+      this._applyLocalHaltOverride();
       if (this.llmRouter && typeof this.llmRouter.setOracleEnabled === 'function') {
         this.llmRouter.setOracleEnabled(this.oracleState.oracleEnabled);
       }
-      this.store.appendMessage(sessionId, {
+      this._safeAppendMessage(sessionId, {
         role: 'guardrail',
         content: slash.text || '',
         timestamp: new Date().toISOString()
@@ -1033,7 +1141,9 @@ class BenchCore {
           return { role: 'user', content: `[GUARDRAIL]\n${m.content || ''}` };
         }
         return { role: m.role, content: m.content || '' };
-      });
+      })
+      .filter((m) => String(m.content || '').trim().length > 0)
+      .slice(-MAX_LLM_HISTORY_MESSAGES);
 
     let response;
     try {
@@ -1045,7 +1155,7 @@ class BenchCore {
       });
     } catch (err) {
       const errMsg = err && err.message ? err.message : String(err);
-      this.store.appendMessage(sessionId, {
+      this._safeAppendMessage(sessionId, {
         role: 'guardrail',
         content: `LLM ERROR: ${errMsg}`,
         timestamp: new Date().toISOString()
@@ -1055,11 +1165,16 @@ class BenchCore {
       return;
     }
 
+    if (!this.findSessionById(sessionId)) {
+      this.postState(sink);
+      return;
+    }
+
     const replyText = typeof response === 'string'
       ? response
       : (response && (response.content || response.text)) || '';
 
-    this.store.appendMessage(sessionId, {
+    this._safeAppendMessage(sessionId, {
       role: 'assistant',
       content: replyText,
       timestamp: new Date().toISOString()
@@ -1082,6 +1197,33 @@ class BenchCore {
    * @param {(m: any) => void} [sink]
    */
   async _evaluateAndRunCommands(sessionId, project, session, commands, sink) {
+    if (!Array.isArray(commands) || commands.length === 0) return;
+
+    if (this.oracleState && this.oracleState.halted) {
+      const reason = this.oracleState.haltReason
+        ? `DENY · EMERGENCY HALT ACTIVE (${this.oracleState.haltReason})`
+        : 'DENY · EMERGENCY HALT ACTIVE';
+      for (const command of commands) {
+        const evaluation = {
+          allowed: false,
+          requiresApproval: false,
+          blockedBySafetyFloor: false,
+          outOfScope: false,
+          oracleBlocked: true,
+          oracleVerdict: 'DENY',
+          reason
+        };
+        this._safeAppendMessage(sessionId, {
+          role: 'guardrail',
+          content: `${reason}\nCommand: ${command}`,
+          timestamp: new Date().toISOString()
+        });
+        this._emit({ type: 'guardrailBlocked', sessionId, command, evaluation }, sink);
+      }
+      this.notice = 'DENY · EMERGENCY HALT ACTIVE';
+      return;
+    }
+
     const container = session.container || (project.containers && project.containers[0]) || this._defaultContainerName();
     const mode = session.mode || 'ask';
     const scope = project.scope || { inScope: [], outOfScope: [] };
@@ -1095,7 +1237,9 @@ class BenchCore {
         agentId: sessionId,
         taintIds: Array.from(this.sessionTaints.get(sessionId) || []),
         opsecClient: this.opsecClient,
-        oracleEnabled: this.oracleState.oracleEnabled
+        oracleEnabled: this.oracleState.oracleEnabled,
+        halted: Boolean(this.oracleState && this.oracleState.halted),
+        haltReason: (this.oracleState && this.oracleState.haltReason) || ''
       });
 
       if (typeof evaluation.noiseScore === 'number') {
@@ -1111,7 +1255,7 @@ class BenchCore {
       if (evaluation.blockedBySafetyFloor || evaluation.oracleBlocked || (!evaluation.allowed && !evaluation.requiresApproval)) {
         const prefix = evaluation.oracleBlocked ? 'OPSEC ORACLE BLOCKED' : 'GUARDRAIL BLOCKED';
         const blockMsg = `${prefix}: ${evaluation.reason || 'Blocked by safety policy.'}\nCommand: ${command}`;
-        this.store.appendMessage(sessionId, {
+        this._safeAppendMessage(sessionId, {
           role: 'guardrail',
           content: blockMsg,
           timestamp: new Date().toISOString()
@@ -1153,6 +1297,21 @@ class BenchCore {
   async _handleApproveCommand(approvalId, sink) {
     const pending = this.pendingApprovals.get(approvalId);
     if (!pending) return;
+
+    if (this.oracleState && this.oracleState.halted) {
+      const reason = this.oracleState.haltReason
+        ? `DENY · EMERGENCY HALT ACTIVE (${this.oracleState.haltReason})`
+        : 'DENY · EMERGENCY HALT ACTIVE';
+      this._safeAppendMessage(pending.sessionId, {
+        role: 'guardrail',
+        content: `${reason}\nCommand: ${pending.command}`,
+        timestamp: new Date().toISOString()
+      });
+      this.notice = 'DENY · EMERGENCY HALT ACTIVE';
+      this.postState(sink);
+      return;
+    }
+
     this.pendingApprovals.delete(approvalId);
 
     const oracleDecisionId = pending.evaluation && pending.evaluation.oracleDecisionId
@@ -1180,10 +1339,12 @@ class BenchCore {
       taintIds: Array.from(this.sessionTaints.get(pending.sessionId) || []),
       approvalId: oracleDecisionId || undefined,
       opsecClient: this.opsecClient,
-      oracleEnabled: this.oracleState.oracleEnabled
+      oracleEnabled: this.oracleState.oracleEnabled,
+      halted: Boolean(this.oracleState && this.oracleState.halted),
+      haltReason: (this.oracleState && this.oracleState.haltReason) || ''
     });
     if (recheck.blockedBySafetyFloor || recheck.oracleBlocked || recheck.oracleAsk) {
-      this.store.appendMessage(pending.sessionId, {
+      this._safeAppendMessage(pending.sessionId, {
         role: 'guardrail',
         content: `GUARDRAIL BLOCKED: ${recheck.reason || 'Hard safety floor cannot be overridden.'}`,
         timestamp: new Date().toISOString()
@@ -1222,7 +1383,7 @@ class BenchCore {
       }
     }
 
-    this.store.appendMessage(pending.sessionId, {
+    this._safeAppendMessage(pending.sessionId, {
       role: 'guardrail',
       content: `OPERATOR DENIED EXECUTION: ${pending.command}`,
       timestamp: new Date().toISOString()
@@ -1237,11 +1398,22 @@ class BenchCore {
    * @param {string} command
    */
   async _executeInContainer(sessionId, container, command) {
+    if (this.oracleState && this.oracleState.halted) {
+      const reason = this.oracleState.haltReason
+        ? `DENY · EMERGENCY HALT ACTIVE (${this.oracleState.haltReason})`
+        : 'DENY · EMERGENCY HALT ACTIVE';
+      this._safeAppendMessage(sessionId, {
+        role: 'guardrail',
+        content: `${reason}\nCommand: ${command}`,
+        timestamp: new Date().toISOString()
+      });
+      this.notice = 'DENY · EMERGENCY HALT ACTIVE';
+      return;
+    }
+
     try {
       const result = await this.mcpBridge.execCommand(container, command, 60);
-      const output = typeof result === 'string'
-        ? result
-        : (result && (result.stdout || result.output || JSON.stringify(result, null, 2))) || '(no output)';
+      const output = formatExecOutput(result);
 
       const taintId = (result && typeof result === 'object' && typeof result.taint_id === 'string' && result.taint_id.trim())
         ? result.taint_id.trim()
@@ -1258,7 +1430,7 @@ class BenchCore {
       if (this.opsecClient && typeof this.opsecClient.isConfigured === 'function' && this.opsecClient.isConfigured() && this.oracleState.oracleEnabled) {
         const screenRes = await this.opsecClient.screen('indirect_prompt_injection', output);
         if (screenRes && screenRes.blocked) {
-          this.store.appendMessage(sessionId, {
+          this._safeAppendMessage(sessionId, {
             role: 'guardrail',
             content: `$ ${command}\n[OPSEC SCREEN BLOCKED TOOL OUTPUT] ${screenRes.reason || 'Potential indirect prompt injection detected.'}`,
             timestamp: new Date().toISOString()
@@ -1268,14 +1440,14 @@ class BenchCore {
         }
       }
 
-      this.store.appendMessage(sessionId, {
+      this._safeAppendMessage(sessionId, {
         role: 'tool',
         content: `$ ${command}\n${output}`,
         timestamp: new Date().toISOString()
       });
       this.notice = `EXECUTED IN ${container || 'CONTAINER'}`;
     } catch (err) {
-      this.store.appendMessage(sessionId, {
+      this._safeAppendMessage(sessionId, {
         role: 'tool',
         content: `$ ${command}\n[MCP execution error] ${err && err.message ? err.message : String(err)}`,
         timestamp: new Date().toISOString()

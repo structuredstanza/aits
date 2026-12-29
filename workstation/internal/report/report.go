@@ -13,6 +13,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -128,12 +129,22 @@ type auditEntry struct {
 	Engagement string   `json:"engagement,omitempty"`
 }
 
+func validateEngagement(eng string) error {
+	if eng == "" {
+		return errors.New("engagement name is required")
+	}
+	if eng == "." || eng == ".." || strings.Contains(eng, "..") || strings.ContainsAny(eng, `/\`) || strings.ContainsRune(eng, '\x00') {
+		return fmt.Errorf("invalid engagement name %q: path traversal not allowed", eng)
+	}
+	return nil
+}
+
 // Generate reads engagement history, sentinel trace events, and OPSEC audit logs
 // to produce SOC deconfliction CSV and Markdown/HTML engagement reports.
 func Generate(opts Options) (*Summary, error) {
 	eng := strings.TrimSpace(opts.Engagement)
-	if eng == "" {
-		return nil, errors.New("engagement name is required")
+	if err := validateEngagement(eng); err != nil {
+		return nil, err
 	}
 	format := strings.ToLower(strings.TrimSpace(opts.Format))
 	if format == "" {
@@ -176,7 +187,7 @@ func Generate(opts Options) (*Summary, error) {
 	if wsDir != "" {
 		histPath = filepath.Join(wsDir, eng, ".aits-history.json")
 	}
-	hosts, creds, err := loadHistory(histPath)
+	hosts, creds, rawSecrets, err := loadHistory(histPath)
 	if err != nil {
 		return nil, err
 	}
@@ -281,7 +292,7 @@ func Generate(opts Options) (*Summary, error) {
 
 	if format == "csv" || format == "all" {
 		p := filepath.Join(outDir, "soc-deconfliction.csv")
-		if err := writeCSV(p, events, decisionMap); err != nil {
+		if err := writeCSV(p, events, decisionMap, rawSecrets); err != nil {
 			return nil, err
 		}
 		sum.WrittenFiles = append(sum.WrittenFiles, p)
@@ -304,25 +315,33 @@ func Generate(opts Options) (*Summary, error) {
 	return sum, nil
 }
 
-func loadHistory(path string) ([]HostEntry, []MaskedCred, error) {
+func loadHistory(path string) ([]HostEntry, []MaskedCred, []string, error) {
 	if path == "" {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil, nil
+			return nil, nil, nil, nil
 		}
-		return nil, nil, fmt.Errorf("read history %s: %w", path, err)
+		return nil, nil, nil, fmt.Errorf("read history %s: %w", path, err)
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
-		return nil, nil, nil
+		return nil, nil, nil, nil
 	}
 	var st historyStore
 	if err := json.Unmarshal(data, &st); err != nil {
-		return nil, nil, fmt.Errorf("parse history %s: %w", path, err)
+		return nil, nil, nil, fmt.Errorf("parse history %s: %w", path, err)
 	}
 	creds := make([]MaskedCred, 0, len(st.Creds))
+	var secrets []string
+	seenSecret := map[string]bool{}
+	addSecret := func(s string) {
+		if len(s) >= 4 && !seenSecret[s] {
+			seenSecret[s] = true
+			secrets = append(secrets, s)
+		}
+	}
 	for _, c := range st.Creds {
 		mask := "[NONE]"
 		switch {
@@ -333,6 +352,8 @@ func loadHistory(path string) ([]HostEntry, []MaskedCred, error) {
 		case c.NTHash != "":
 			mask = "nt_hash:[MASKED]"
 		}
+		addSecret(c.Password)
+		addSecret(c.NTHash)
 		creds = append(creds, MaskedCred{
 			ID:         c.ID,
 			Domain:     c.Domain,
@@ -342,7 +363,9 @@ func loadHistory(path string) ([]HostEntry, []MaskedCred, error) {
 			Notes:      c.Notes,
 		})
 	}
-	return st.Hosts, creds, nil
+	// Redact longer secrets first so partial prefixes don't leave fragments behind.
+	sort.Slice(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
+	return st.Hosts, creds, secrets, nil
 }
 
 func findSentinelLog(sentDir, eng string) string {
@@ -418,10 +441,8 @@ func loadSentinelEvents(logPath string) (events []sentinelEvent, valid bool, cha
 		if ev.EventHash != "" {
 			chained++
 			if !seenChained && len(events) > 1 {
-				if ev.PrevEventHash != "" {
-					valid = false
-					errs = append(errs, fmt.Sprintf("line %d: unexpected prev_event_hash after unchained events", lineNum))
-				}
+				valid = false
+				errs = append(errs, fmt.Sprintf("line %d: unchained events precede hash-chained log", lineNum))
 			} else if ev.PrevEventHash != prevHash {
 				valid = false
 				errs = append(errs, fmt.Sprintf("line %d: hash chain break", lineNum))
@@ -512,25 +533,84 @@ func parseTimestamp(s string) (time.Time, bool) {
 }
 
 // SanitizeCSVCell protects spreadsheet parsers from CSV formula injection by
-// prefixing leading '=', '+', '-', '@', '\t', or '\r' with a single quote.
+// prefixing leading '=', '+', '-', '@', '\t', '\r', '\n', or whitespace-prefixed
+// formula triggers with a single quote.
 func SanitizeCSVCell(s string) string {
 	if s == "" {
 		return ""
 	}
 	switch s[0] {
-	case '=', '+', '-', '@', '\t', '\r':
+	case '=', '+', '-', '@', '\t', '\r', '\n':
 		return "'" + s
-	default:
-		return s
 	}
+	trimmed := strings.TrimLeft(s, " \t\r\n")
+	if trimmed != "" {
+		switch trimmed[0] {
+		case '=', '+', '-', '@':
+			return "'" + s
+		}
+	}
+	return s
 }
 
-func writeCSV(path string, events []sentinelEvent, decisions map[string]auditEntry) error {
+var (
+	reAuthHeader  = regexp.MustCompile(`(?i)(Authorization:\s*(?:Bearer|Basic|Token)\s+)(\S+)`)
+	reSecretFlag  = regexp.MustCompile(`(?i)((?:^|\s)--?(?:pass(?:word)?|passwd|nt-?hash|hashes|lmhash|nthash|token|secret|api[-_]?key|access[-_]?key|auth[-_]?token)(?:=|\s+))('[^']*'|"[^"]*"|\S+)`)
+	reSlashSecret = regexp.MustCompile(`(?i)((?:^|\s)/(?:p|pass|password|pth):)('[^']*'|"[^"]*"|\S+)`)
+	reEnvSecret   = regexp.MustCompile(`(?i)(\b[A-Z0-9_]*(?:PASSWORD|PASSWD|PASS|NT_HASH|NTHASH|SECRET|TOKEN|API_KEY|APIKEY)=)('[^']*'|"[^"]*"|\S+)`)
+	reShortPass   = regexp.MustCompile(`((?:^|\s)-p\s+)('[^']*'|"[^"]*"|\S+)`)
+	rePortSpec    = regexp.MustCompile(`^[0-9,:-]+$`)
+	reShortHash   = regexp.MustCompile(`((?:^|\s)-H\s+)('?(?:[0-9a-fA-F]{16,32}:)?[0-9a-fA-F]{32}'?)`)
+	reLMNTHash    = regexp.MustCompile(`\b[0-9a-fA-F]{32}:[0-9a-fA-F]{32}\b`)
+	reUserPassAt  = regexp.MustCompile(`((?:^|[\s/])(?:[A-Za-z0-9_.-]+\\)?[A-Za-z0-9_.-]+:)([^@\s/'"]+)@`)
+	reKnownToken  = regexp.MustCompile(`\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b`)
+)
+
+// redactCommandSecrets scrubs inline passwords, NT/LM hashes, bearer tokens, and known
+// engagement credentials from command lines before writing SOC deconfliction CSVs.
+func redactCommandSecrets(cmd string, knownSecrets []string) string {
+	if cmd == "" {
+		return ""
+	}
+	out := cmd
+	for _, s := range knownSecrets {
+		if s != "" {
+			out = strings.ReplaceAll(out, s, "[REDACTED]")
+		}
+	}
+	out = reAuthHeader.ReplaceAllString(out, "${1}[REDACTED]")
+	out = reSecretFlag.ReplaceAllString(out, "${1}[REDACTED]")
+	out = reSlashSecret.ReplaceAllString(out, "${1}[REDACTED]")
+	out = reEnvSecret.ReplaceAllString(out, "${1}[REDACTED]")
+	out = reShortPass.ReplaceAllStringFunc(out, func(m string) string {
+		sub := reShortPass.FindStringSubmatch(m)
+		if len(sub) != 3 {
+			return m
+		}
+		val := strings.Trim(sub[2], `'"`)
+		// Preserve port specs like `nmap -p 445` or `nmap -p 80,443` and flag-only `-p -`.
+		if val == "" || strings.HasPrefix(val, "-") || rePortSpec.MatchString(val) {
+			return m
+		}
+		return sub[1] + "[REDACTED]"
+	})
+	out = reShortHash.ReplaceAllString(out, "${1}[REDACTED]")
+	out = reLMNTHash.ReplaceAllString(out, "[REDACTED]")
+	out = reUserPassAt.ReplaceAllString(out, "${1}[REDACTED]@")
+	out = reKnownToken.ReplaceAllString(out, "[REDACTED]")
+	return out
+}
+
+func writeCSV(path string, events []sentinelEvent, decisions map[string]auditEntry, knownSecrets []string) (err error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return fmt.Errorf("create csv %s: %w", path, err)
 	}
-	defer f.Close()
+	defer func() {
+		if cErr := f.Close(); cErr != nil && err == nil {
+			err = fmt.Errorf("close csv %s: %w", path, cErr)
+		}
+	}()
 
 	w := csv.NewWriter(f)
 	if err := w.Write([]string{
@@ -552,6 +632,7 @@ func writeCSV(path string, events []sentinelEvent, decisions map[string]auditEnt
 		if cmd == "" {
 			cmd = ev.RawCommand
 		}
+		cmd = redactCommandSecrets(cmd, knownSecrets)
 		verdict := ""
 		noise := ev.OpsecNoiseScore
 		if dec, ok := decisions[ev.OpsecDecisionID]; ok {
@@ -734,11 +815,15 @@ var htmlReportTmpl = template.Must(template.New("report").Parse(`<!DOCTYPE html>
 </html>
 `))
 
-func writeHTML(path string, sum *Summary) error {
+func writeHTML(path string, sum *Summary) (err error) {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
 		return fmt.Errorf("create html %s: %w", path, err)
 	}
-	defer f.Close()
+	defer func() {
+		if cErr := f.Close(); cErr != nil && err == nil {
+			err = fmt.Errorf("close html %s: %w", path, cErr)
+		}
+	}()
 	return htmlReportTmpl.Execute(f, sum)
 }

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -271,5 +272,87 @@ func TestRunBoundedCommandKillsProcessGroupOnTimeout(t *testing.T) {
 	}
 	if elapsed > 1200*time.Millisecond {
 		t.Fatalf("runBoundedCommand hung on pipeline timeout: elapsed=%v", elapsed)
+	}
+}
+
+func TestTriggerHardeningH43H47M47(t *testing.T) {
+	// H4.7: extractCommandBinaries handles timeout/sudo/env wrapper flags and splitShellSegments handles \n and escaped quotes.
+	bins := extractCommandBinaries("sudo -u root -E env FOO=1 timeout -k 5 10s getTGT.py corp/user\necho \"escaped \\\"quote\\\"\" ; proxychains4 -q kinit admin")
+	joined := strings.Join(bins, ",")
+	for _, want := range []string{"sudo", "env", "timeout", "getTGT.py", "echo", "proxychains4", "kinit"} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("H4.7: expected %q in extracted binaries %v", want, bins)
+		}
+	}
+
+	segs := splitShellSegments("echo \"a\\\"|b\" && echo 'c|d'\nwhoami")
+	if len(segs) != 3 {
+		t.Fatalf("H4.7: expected 3 segments (respecting escaped quotes and newline), got %d: %#v", len(segs), segs)
+	}
+
+	// H4.3: Execute skips FIFOs/non-regular files without blocking.
+	tmp := t.TempDir()
+	fifoPath := filepath.Join(tmp, "pipe.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("Mkfifo: %v", err)
+	}
+	regPath1 := filepath.Join(tmp, "d1", "a.txt")
+	regPath2 := filepath.Join(tmp, "d2", "a.txt")
+	regPath3 := filepath.Join(tmp, "d3", "1_a.txt")
+	for idx, p := range []string{regPath1, regPath2, regPath3} {
+		_ = os.MkdirAll(filepath.Dir(p), 0o750)
+		_ = os.WriteFile(p, []byte("file-"+string(rune('1'+idx))), 0o640)
+	}
+
+	rules, err := ParseYAML([]byte(`
+rules:
+  - name: dedup-and-fifo
+    binaries: [getTGT.py]
+    timeout_ms: 1000
+    snapshot_files:
+      - "` + fifoPath + `"
+      - "` + regPath1 + `"
+      - "` + regPath2 + `"
+      - "` + regPath3 + `"
+    run_command:
+      - name: check
+        command: "echo c1"
+      - name: check
+        command: "echo c2"
+      - name: check_1
+        command: "echo c3"
+`))
+	if err != nil {
+		t.Fatalf("ParseYAML: %v", err)
+	}
+
+	// ParseYAML rejects duplicate rule names, so pass two rules with distinct names sharing command names via ParseYAML or construct Rules.
+	artDir := filepath.Join(tmp, "artifacts")
+	manifest, err := Execute(context.Background(), rules, artDir, true, nil)
+	if err != nil {
+		t.Fatalf("Execute failed: %v", err)
+	}
+	// M4.7: Verify all 3 snapshot files and all 3 command outputs exist without overwriting each other.
+	if len(manifest.CollectedFiles) != 6 {
+		t.Fatalf("M4.7/H4.3: expected 6 collected files (FIFO skipped, 3 distinct snapshots, 3 distinct cmd outputs), got %v", manifest.CollectedFiles)
+	}
+	seen := make(map[string]bool)
+	for _, cf := range manifest.CollectedFiles {
+		if seen[cf] {
+			t.Fatalf("M4.7: duplicate collected file %q in %v", cf, manifest.CollectedFiles)
+		}
+		seen[cf] = true
+		if strings.Contains(cf, "pipe.fifo") {
+			t.Fatalf("H4.3: FIFO should not be collected: %v", manifest.CollectedFiles)
+		}
+	}
+
+	// H4.3: Cancelled context aborts copyBoundedFile cleanly.
+	bigSrc := filepath.Join(tmp, "big.bin")
+	_ = os.WriteFile(bigSrc, make([]byte, 128*1024), 0o600)
+	cCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := copyBoundedFile(cCtx, bigSrc, filepath.Join(tmp, "big.out"), 128*1024); err == nil {
+		t.Fatal("H4.3: expected cancelled context to abort copyBoundedFile")
 	}
 }

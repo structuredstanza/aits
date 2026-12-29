@@ -141,9 +141,10 @@ function buildSystemPrompt({ persona = 'operator', rules = [], skills = [], brie
  * - `.aits/hooks.json`
  *
  * @param {string} workspaceDir
+ * @param {{ trusted?: boolean }} [opts]
  * @returns {{ rules: Array<{ name: string, path: string, content: string }>, skills: Array<{ name: string, path: string, content: string }>, brief: string, hooks: Record<string, any>, hooksError?: string }}
  */
-function loadWorkspaceCustomizations(workspaceDir) {
+function loadWorkspaceCustomizations(workspaceDir, opts) {
   /** @type {{ rules: Array<{ name: string, path: string, content: string }>, skills: Array<{ name: string, path: string, content: string }>, brief: string, hooks: Record<string, any>, hooksError?: string }} */
   const result = {
     rules: [],
@@ -152,7 +153,7 @@ function loadWorkspaceCustomizations(workspaceDir) {
     hooks: {}
   };
 
-  if (!workspaceDir || typeof workspaceDir !== 'string') {
+  if ((opts && opts.trusted === false) || !workspaceDir || typeof workspaceDir !== 'string') {
     return result;
   }
 

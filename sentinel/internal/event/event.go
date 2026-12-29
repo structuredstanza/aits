@@ -155,3 +155,49 @@ func RedactEnvMap(env map[string]string, redact bool, patterns []string) map[str
 	}
 	return out
 }
+
+type cmdRedactRule struct {
+	re          *regexp.Regexp
+	replacement string
+}
+
+var commandRedactRules = func() []cmdRedactRule {
+	specs := []struct {
+		pattern     string
+		replacement string
+	}{
+		{`-----BEGIN [A-Z0-9 ]+ PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+ PRIVATE KEY-----`, "[REDACTED:PRIVATE_KEY]"},
+		{`\bAKIA[0-9A-Z]{16}\b`, "[REDACTED:AWS_ACCESS_KEY]"},
+		{`\bgh[pousr]_[A-Za-z0-9]{36,}\b`, "[REDACTED:GITHUB_TOKEN]"},
+		{`\bsk-[A-Za-z0-9_-]{20,}\b`, "[REDACTED:API_KEY]"},
+		{`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`, "[REDACTED:JWT]"},
+		{`\b[a-fA-F0-9]{32}:[a-fA-F0-9]{32}\b`, "[REDACTED:NTLM_HASH]"},
+		{`(:)[a-fA-F0-9]{32}\b`, "${1}" + RedactedPlaceholder},
+		{`(?i)((?:^|\s)(?:export\s+)?[A-Za-z0-9_]*(?:PASS(?:WORD|WD)?|TOKEN|SECRET|KEY|HASH)[A-Za-z0-9_]*=)(?:'[^']*'|"[^"]*"|[^$\s'"][^\s'"]*)`, "${1}" + RedactedPlaceholder},
+		{`(?i)((?:^|\s)--(?:password|passwd|pass)(?:=|\s+))(?:'[^']*'|"[^"]*"|[^$\s'"-][^\s'"]*)`, "${1}" + RedactedPlaceholder},
+		{`((?:^|\s)-p(?:=|\s+))(?:'[^']*'|"[^"]*"|[^$\s'"-][^\s'"]*)`, "${1}" + RedactedPlaceholder},
+		{`(?i)(authorization\s*:\s*(?:bearer|basic|token)\s+)[^\s'"]+`, "${1}" + RedactedPlaceholder},
+		{`((?:^|[\s'"/]|://)[^:\s/@'"]+:)(?:[^$\s/@'"][^\s/@'"]*)@`, "${1}" + RedactedPlaceholder + "@"},
+		{`((?:^|\s|['"])[A-Za-z0-9._-]+[/\\][A-Za-z0-9._-]+:)(?:'[^']*'|"[^"]*"|[^$\s'"@][^\s'"@]*)`, "${1}" + RedactedPlaceholder},
+	}
+	rules := make([]cmdRedactRule, 0, len(specs))
+	for _, s := range specs {
+		rules = append(rules, cmdRedactRule{
+			re:          regexp.MustCompile(s.pattern),
+			replacement: s.replacement,
+		})
+	}
+	return rules
+}()
+
+// RedactCommand scrubs inline credentials, tokens, hashes, and secret exports from a command string.
+func RedactCommand(cmd string) string {
+	if cmd == "" {
+		return cmd
+	}
+	out := cmd
+	for _, rule := range commandRedactRules {
+		out = rule.re.ReplaceAllString(out, rule.replacement)
+	}
+	return out
+}

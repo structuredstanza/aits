@@ -148,7 +148,7 @@ function aih --wraps=aits-hist --description "AITS credential & host environment
             if test $_rc -eq 0 -a -n "$_out"
                 eval "$_out"
                 if test -n "$TMUX"; and command -q tmux
-                    for _v in TARGET IP DOMAIN USER AITS_CRED_ID
+                    for _v in TARGET IP DOMAIN USER AITS_CRED_ID AITS_PIVOT AITS_SOCKS_ADDR PROXYCHAINS_CONF_FILE KRB5CCNAME
                         if set -q $_v; and test -n "$$_v"
                             command tmux setenv "$_v" "$$_v" >/dev/null 2>&1
                         else
@@ -440,9 +440,31 @@ function _aits_sentinel_fish_postexec --on-event fish_postexec
             set redact_flag "--redact=false"
     end
 
-    set -l ctr (set -q AITS_CONTAINER_NAME; and echo $AITS_CONTAINER_NAME; or hostname -s 2>/dev/null; or echo unknown)
-    set -l img (set -q AITS_IMAGE_TAG; and echo $AITS_IMAGE_TAG; or set -q AITS_IMAGE; and echo $AITS_IMAGE; or echo unknown)
-    set -l op (set -q AITS_OPERATOR_USER; and echo $AITS_OPERATOR_USER; or set -q USER; and echo $USER; or echo unknown)
+    set -l ctr unknown
+    if set -q AITS_CONTAINER_NAME; and test -n "$AITS_CONTAINER_NAME"
+        set ctr "$AITS_CONTAINER_NAME"
+    else
+        set -l _hn (hostname -s 2>/dev/null)
+        if test -n "$_hn"
+            set ctr "$_hn"
+        end
+    end
+
+    set -l img unknown
+    if set -q AITS_IMAGE_TAG; and test -n "$AITS_IMAGE_TAG"
+        set img "$AITS_IMAGE_TAG"
+    else if set -q AITS_IMAGE; and test -n "$AITS_IMAGE"
+        set img "$AITS_IMAGE"
+    end
+
+    set -l op unknown
+    if set -q AITS_OPERATOR_USER; and test -n "$AITS_OPERATOR_USER"
+        set op "$AITS_OPERATOR_USER"
+    else if set -q AITS_OPERATOR; and test -n "$AITS_OPERATOR"
+        set op "$AITS_OPERATOR"
+    else if set -q USER; and test -n "$USER"
+        set op "$USER"
+    end
 
     set -l extra_args
     if set -q AITS_SENTINEL_TRIGGERS; and test -n "$AITS_SENTINEL_TRIGGERS"

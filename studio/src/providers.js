@@ -102,10 +102,44 @@ const REDACTION_RULES = [
     replacement: '[REDACTED:NTLM_HASH]'
   },
   {
-    pattern: /(\b(?:password|passwd|secret|api_key|apikey|token)\s*[:=]\s*)(["']?)[^\s"';,]{4,}\2/gi,
+    pattern: /(\b(?:password|passwd|secret|api_key|apikey|token)\s*[:=]\s*)(?:"(?:\\.|[^"\\\r\n]){4,}"|'(?:\\.|[^'\\\r\n]){4,}'|[^\s"';,]{4,})/gi,
     replacement: '$1[REDACTED:SECRET]'
   }
 ];
+
+const DEFAULT_CHAT_TIMEOUT_MS = 120000;
+
+/**
+ * Normalizes chat messages for provider APIs: drops empty messages, merges adjacent same-role turns,
+ * and optionally strips leading non-user messages (required by Anthropic and Gemini).
+ * @param {ChatMessage[]} messages
+ * @param {{ dropLeadingNonUser?: boolean }} [opts]
+ * @returns {ChatMessage[]}
+ */
+function normalizeChatMessages(messages, opts = {}) {
+  /** @type {ChatMessage[]} */
+  const merged = [];
+  for (const m of messages || []) {
+    if (!m) continue;
+    const content = String(m.content || '');
+    if (!content.trim()) continue;
+    const role = m.role;
+    if (merged.length > 0 && merged[merged.length - 1].role === role) {
+      merged[merged.length - 1] = {
+        role,
+        content: `${merged[merged.length - 1].content}\n\n${content}`
+      };
+    } else {
+      merged.push({ role, content });
+    }
+  }
+  if (opts.dropLeadingNonUser) {
+    while (merged.length > 0 && merged[0].role !== 'user') {
+      merged.shift();
+    }
+  }
+  return merged;
+}
 
 /**
  * Redacts private keys, API keys, JWTs, NTLM hashes, bearer tokens, and inline secrets.
@@ -161,6 +195,9 @@ class LLMRouter {
     this.lmStudioUrl = opts.lmStudioUrl || PROVIDERS.lmstudio.baseUrl;
     this.opsecClient = opts.opsecClient || null;
     this.oracleEnabled = opts.oracleEnabled !== undefined ? Boolean(opts.oracleEnabled) : true;
+    this.chatTimeoutMs = typeof opts.chatTimeoutMs === 'number' && opts.chatTimeoutMs > 0
+      ? opts.chatTimeoutMs
+      : DEFAULT_CHAT_TIMEOUT_MS;
   }
 
   /**
@@ -246,9 +283,10 @@ class LLMRouter {
    * @param {string} [params.systemPrompt]
    * @param {number} [params.temperature]
    * @param {number} [params.maxTokens]
+   * @param {number} [params.timeoutMs]
    * @returns {Promise<{ content: string, provider: string, model: string, isLocal: boolean, redacted: boolean, usage?: any }>}
    */
-  async chat({ provider, model, messages, systemPrompt = '', temperature, maxTokens }) {
+  async chat({ provider, model, messages, systemPrompt = '', temperature, maxTokens, timeoutMs }) {
     const cfg = PROVIDERS[provider];
     if (!cfg) {
       throw new Error(`Unknown LLM provider: "${provider}"`);
@@ -307,46 +345,65 @@ class LLMRouter {
       }
     }
 
+    const effectiveTimeoutMs = typeof timeoutMs === 'number' && timeoutMs > 0 ? timeoutMs : this.chatTimeoutMs;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), effectiveTimeoutMs) : null;
+    if (timer && typeof timer.unref === 'function') timer.unref();
+    const signal = controller ? controller.signal : undefined;
+
     let result;
-    if (provider === 'anthropic') {
-      result = await this._callAnthropic({
-        baseUrl: cfg.baseUrl,
-        apiKey: /** @type {string} */ (apiKey),
-        model: resolvedModel,
-        messages: safeMessages,
-        systemPrompt: safeSystem,
-        temperature,
-        maxTokens
-      });
-    } else if (provider === 'gemini') {
-      result = await this._callGemini({
-        baseUrl: cfg.baseUrl,
-        apiKey: /** @type {string} */ (apiKey),
-        model: resolvedModel,
-        messages: safeMessages,
-        systemPrompt: safeSystem,
-        temperature,
-        maxTokens
-      });
-    } else if (provider === 'ollama') {
-      result = await this._callOllama({
-        baseUrl: this.ollamaUrl,
-        model: resolvedModel,
-        messages: safeMessages,
-        systemPrompt: safeSystem,
-        temperature
-      });
-    } else {
-      const baseUrl = provider === 'lmstudio' ? this.lmStudioUrl : cfg.baseUrl;
-      result = await this._callOpenAICompatible({
-        baseUrl,
-        apiKey,
-        model: resolvedModel,
-        messages: safeMessages,
-        systemPrompt: safeSystem,
-        temperature,
-        maxTokens
-      });
+    try {
+      if (provider === 'anthropic') {
+        result = await this._callAnthropic({
+          baseUrl: cfg.baseUrl,
+          apiKey: /** @type {string} */ (apiKey),
+          model: resolvedModel,
+          messages: safeMessages,
+          systemPrompt: safeSystem,
+          temperature,
+          maxTokens,
+          signal
+        });
+      } else if (provider === 'gemini') {
+        result = await this._callGemini({
+          baseUrl: cfg.baseUrl,
+          apiKey: /** @type {string} */ (apiKey),
+          model: resolvedModel,
+          messages: safeMessages,
+          systemPrompt: safeSystem,
+          temperature,
+          maxTokens,
+          signal
+        });
+      } else if (provider === 'ollama') {
+        result = await this._callOllama({
+          baseUrl: this.ollamaUrl,
+          model: resolvedModel,
+          messages: safeMessages,
+          systemPrompt: safeSystem,
+          temperature,
+          signal
+        });
+      } else {
+        const baseUrl = provider === 'lmstudio' ? this.lmStudioUrl : cfg.baseUrl;
+        result = await this._callOpenAICompatible({
+          baseUrl,
+          apiKey,
+          model: resolvedModel,
+          messages: safeMessages,
+          systemPrompt: safeSystem,
+          temperature,
+          maxTokens,
+          signal
+        });
+      }
+    } catch (err) {
+      if (err && err.name === 'AbortError') {
+        throw new Error(`Provider "${provider}" timed out after ${effectiveTimeoutMs}ms`);
+      }
+      throw err;
+    } finally {
+      if (timer) clearTimeout(timer);
     }
 
     let finalContent = result.content;
@@ -374,13 +431,21 @@ class LLMRouter {
    * @param {string} p.systemPrompt
    * @param {number} [p.temperature]
    * @param {number} [p.maxTokens]
+   * @param {AbortSignal} [p.signal]
    */
-  async _callAnthropic({ baseUrl, apiKey, model, messages, systemPrompt, temperature, maxTokens }) {
+  async _callAnthropic({ baseUrl, apiKey, model, messages, systemPrompt, temperature, maxTokens, signal }) {
+    const normalized = normalizeChatMessages(
+      messages.filter((m) => m.role !== 'system'),
+      { dropLeadingNonUser: true }
+    );
+    if (normalized.length === 0) {
+      throw new Error('messages must contain at least one non-empty user message');
+    }
     /** @type {Record<string, any>} */
     const body = {
       model,
       max_tokens: maxTokens || 2048,
-      messages: messages.filter((m) => m.role !== 'system')
+      messages: normalized
     };
     if (systemPrompt) {
       body.system = systemPrompt;
@@ -396,7 +461,8 @@ class LLMRouter {
         'x-api-key': apiKey,
         'anthropic-version': '2023-06-01'
       },
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
+      signal
     });
 
     const data = await parseJsonResponse(resp, 'anthropic');
@@ -415,14 +481,16 @@ class LLMRouter {
    * @param {string} p.systemPrompt
    * @param {number} [p.temperature]
    * @param {number} [p.maxTokens]
+   * @param {AbortSignal} [p.signal]
    */
-  async _callOpenAICompatible({ baseUrl, apiKey, model, messages, systemPrompt, temperature, maxTokens }) {
+  async _callOpenAICompatible({ baseUrl, apiKey, model, messages, systemPrompt, temperature, maxTokens, signal }) {
+    const normalized = normalizeChatMessages(messages, { dropLeadingNonUser: false });
     /** @type {ChatMessage[]} */
     const fullMessages = [];
     if (systemPrompt) {
       fullMessages.push({ role: 'system', content: systemPrompt });
     }
-    for (const m of messages) {
+    for (const m of normalized) {
       fullMessages.push(m);
     }
 
@@ -447,7 +515,8 @@ class LLMRouter {
     const resp = await this.fetchImpl(`${trimSlash(baseUrl)}/v1/chat/completions`, {
       method: 'POST',
       headers,
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
+      signal
     });
 
     const data = await parseJsonResponse(resp, 'openai');
@@ -464,16 +533,22 @@ class LLMRouter {
    * @param {string} p.systemPrompt
    * @param {number} [p.temperature]
    * @param {number} [p.maxTokens]
+   * @param {AbortSignal} [p.signal]
    */
-  async _callGemini({ baseUrl, apiKey, model, messages, systemPrompt, temperature, maxTokens }) {
+  async _callGemini({ baseUrl, apiKey, model, messages, systemPrompt, temperature, maxTokens, signal }) {
+    const normalized = normalizeChatMessages(
+      messages.filter((m) => m.role !== 'system'),
+      { dropLeadingNonUser: true }
+    );
+    if (normalized.length === 0) {
+      throw new Error('messages must contain at least one non-empty user message');
+    }
     /** @type {Record<string, any>} */
     const body = {
-      contents: messages
-        .filter((m) => m.role !== 'system')
-        .map((m) => ({
-          role: m.role === 'assistant' ? 'model' : 'user',
-          parts: [{ text: m.content }]
-        }))
+      contents: normalized.map((m) => ({
+        role: m.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: m.content }]
+      }))
     };
     if (systemPrompt) {
       body.systemInstruction = { parts: [{ text: systemPrompt }] };
@@ -491,7 +566,8 @@ class LLMRouter {
         'content-type': 'application/json',
         'x-goog-api-key': apiKey
       },
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
+      signal
     });
 
     const data = await parseJsonResponse(resp, 'gemini');
@@ -507,14 +583,16 @@ class LLMRouter {
    * @param {ChatMessage[]} p.messages
    * @param {string} p.systemPrompt
    * @param {number} [p.temperature]
+   * @param {AbortSignal} [p.signal]
    */
-  async _callOllama({ baseUrl, model, messages, systemPrompt, temperature }) {
+  async _callOllama({ baseUrl, model, messages, systemPrompt, temperature, signal }) {
+    const normalized = normalizeChatMessages(messages, { dropLeadingNonUser: false });
     /** @type {ChatMessage[]} */
     const fullMessages = [];
     if (systemPrompt) {
       fullMessages.push({ role: 'system', content: systemPrompt });
     }
-    for (const m of messages) {
+    for (const m of normalized) {
       fullMessages.push(m);
     }
 
@@ -531,7 +609,8 @@ class LLMRouter {
     const resp = await this.fetchImpl(`${trimSlash(baseUrl)}/api/chat`, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
+      signal
     });
 
     const data = await parseJsonResponse(resp, 'ollama');
@@ -679,6 +758,7 @@ async function listProviderModels(provider, opts = {}) {
 module.exports = {
   PROVIDERS,
   redactSensitive,
+  normalizeChatMessages,
   listProviderModels,
   LLMRouter
 };

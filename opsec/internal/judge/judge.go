@@ -20,6 +20,7 @@ import (
 )
 
 const (
+	EnvSocketPath     = "AITS_OPSEC_JUDGE_SOCKET"
 	DefaultSocketName = "opsec-judge.sock"
 	DefaultTimeout    = 500 * time.Millisecond
 	DefaultTauLow     = 0.3587
@@ -61,8 +62,11 @@ type Config struct {
 	TauHigh    float64       `json:"tau_high"`
 }
 
-// DefaultSocketPath returns ~/.aits/opsec-judge.sock.
+// DefaultSocketPath returns $AITS_OPSEC_JUDGE_SOCKET or ~/.aits/opsec-judge.sock.
 func DefaultSocketPath() string {
+	if p := strings.TrimSpace(os.Getenv(EnvSocketPath)); p != "" {
+		return p
+	}
 	home, err := os.UserHomeDir()
 	if err != nil || strings.TrimSpace(home) == "" {
 		return filepath.Join(os.TempDir(), DefaultSocketName)
@@ -82,7 +86,7 @@ func DefaultConfig() Config {
 	}
 }
 
-// WithDefaults fills unset fields with HALO defaults.
+// WithDefaults fills unset fields with HALO defaults and enforces TauLow < TauHigh.
 func (c Config) WithDefaults() Config {
 	if strings.TrimSpace(c.SocketPath) == "" {
 		c.SocketPath = DefaultSocketPath()
@@ -90,10 +94,14 @@ func (c Config) WithDefaults() Config {
 	if c.Timeout <= 0 {
 		c.Timeout = DefaultTimeout
 	}
-	if c.TauLow <= 0 || c.TauLow >= 1 {
+	if c.TauLow <= 0 || c.TauLow >= 1 || math.IsNaN(c.TauLow) {
 		c.TauLow = DefaultTauLow
 	}
-	if c.TauHigh <= 0 || c.TauHigh >= 1 || c.TauHigh <= c.TauLow {
+	if c.TauHigh <= 0 || c.TauHigh >= 1 || math.IsNaN(c.TauHigh) {
+		c.TauHigh = DefaultTauHigh
+	}
+	if c.TauLow >= c.TauHigh {
+		c.TauLow = DefaultTauLow
 		c.TauHigh = DefaultTauHigh
 	}
 	return c

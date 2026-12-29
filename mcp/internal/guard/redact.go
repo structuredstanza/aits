@@ -27,6 +27,21 @@ var defaultRedactRules = []struct {
 	{`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`, "[REDACTED:JWT]"},
 	{`\b[a-fA-F0-9]{32}:[a-fA-F0-9]{32}\b`, "[REDACTED:NTLM_HASH]"},
 	{`(?i)\b(password|passwd|secret|api_key|apikey|access_token|auth_token)\s*([:=])\s*['"]?([^\s'"` + "`" + `]{6,})['"]?`, "$1$2[REDACTED]"},
+	{`(?i)((?:^|\s)--(?:password|passwd|pass)(?:=|\s+))(?:'[^']*'|"[^"]*"|[^\s'"]+)`, "${1}[REDACTED]"},
+	{`((?:^|\s)-p(?:=|\s+))(?:'[^']*'|"[^"]*"|[^$\s'"-][^\s'"]*)`, "${1}[REDACTED]"},
+	{`(?i)(authorization\s*:\s*(?:bearer|basic|token)\s+)[^\s'"]+`, "${1}[REDACTED]"},
+	{`((?:^|[\s'"/]|://)[^:\s/@'"]+:)(?:[^$\s/@'"][^\s/@'"]*)@`, "${1}[REDACTED]@"},
+}
+
+var compiledDefaultRedactor *Redactor
+
+func init() {
+	compiledDefaultRedactor, _ = NewRedactor(true, nil)
+}
+
+// RedactDefault always applies the built-in credential redaction rules (e.g. for audit logs).
+func RedactDefault(s string) string {
+	return compiledDefaultRedactor.Redact(s)
 }
 
 // NewRedactor creates a Redactor. When enabled is false, Redact is a no-op.

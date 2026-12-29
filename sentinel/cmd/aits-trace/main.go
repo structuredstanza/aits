@@ -193,6 +193,13 @@ func runRecord(args []string, _ io.Writer) int {
 		return 0
 	}
 
+	loggedRaw := *rawCmd
+	loggedResolved := resCmd
+	if *redact {
+		loggedRaw = event.RedactCommand(loggedRaw)
+		loggedResolved = event.RedactCommand(loggedResolved)
+	}
+
 	ev := &event.Event{
 		EventID:           evID,
 		TimestampStart:    event.FormatTimestamp(sNS),
@@ -205,8 +212,8 @@ func runRecord(args []string, _ io.Writer) int {
 		SessionID:         *sessionID,
 		PID:               procPID,
 		CWD:               workDir,
-		RawCommand:        *rawCmd,
-		ResolvedCommand:   resCmd,
+		RawCommand:        loggedRaw,
+		ResolvedCommand:   loggedResolved,
 		ReferencedEnvVars: refEnv,
 		ExitCode:          *exitCode,
 		ArtifactID:        artifactID,
