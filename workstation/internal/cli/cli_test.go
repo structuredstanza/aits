@@ -3,7 +3,11 @@ package cli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +25,8 @@ type stubRuntime struct {
 	execSpecs   []runtime.ExecSpec
 	stopped     []string
 	started     []string
+	paused      []string
+	unpaused    []string
 	removed     []string
 	pulled      []string
 	built       []runtime.BuildSpec
@@ -55,6 +61,14 @@ func (s *stubRuntime) Start(_ context.Context, name string) error {
 }
 func (s *stubRuntime) Stop(_ context.Context, name string, _ int) error {
 	s.stopped = append(s.stopped, name)
+	return nil
+}
+func (s *stubRuntime) Pause(_ context.Context, name string) error {
+	s.paused = append(s.paused, name)
+	return nil
+}
+func (s *stubRuntime) Unpause(_ context.Context, name string) error {
+	s.unpaused = append(s.unpaused, name)
 	return nil
 }
 func (s *stubRuntime) Remove(_ context.Context, name string, _ bool) error {
@@ -1048,5 +1062,119 @@ func TestCLI_UIRawModeRestoreEnterAutoStartAndPolish(t *testing.T) {
 
 	if gotMax := uiMaxRows(40, false, false); gotMax <= 12 {
 		t.Errorf("expected hardcoded 12-row cap removed on tall terminal (rows=40), got %d", gotMax)
+	}
+}
+
+func TestCLI_HaltAndResume(t *testing.T) {
+	rt := &stubRuntime{
+		listResult: []runtime.ContainerInfo{
+			{Name: "aits-box1", State: "running"},
+			{Name: "aits-box2", State: "exited"},
+		},
+	}
+	app, out, errBuf, tmp := newTestApp(t, rt)
+
+	// Start mock Oracle UDS server accepting POST /v1/halt.
+	sockPath := filepath.Join(tmp, "opsec.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	defer ln.Close()
+
+	var haltPayloads []map[string]any
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/halt", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		var m map[string]any
+		_ = json.Unmarshal(b, &m)
+		haltPayloads = append(haltPayloads, m)
+		w.WriteHeader(http.StatusOK)
+	})
+	srv := &http.Server{Handler: mux}
+	go func() { _ = srv.Serve(ln) }()
+	defer srv.Close()
+
+	if code := app.Run(context.Background(), []string{"halt", "--reason", "blue team alert"}); code != 0 {
+		t.Fatalf("halt exit=%d stderr=%s", code, errBuf.String())
+	}
+	if len(rt.paused) != 1 || rt.paused[0] != "aits-box1" {
+		t.Fatalf("paused = %v, want [aits-box1]", rt.paused)
+	}
+	if !strings.Contains(out.String(), "aits-box1") || !strings.Contains(out.String(), "Oracle: halted") {
+		t.Errorf("unexpected halt output:\n%s", out.String())
+	}
+
+	// Simulate box1 now paused and resume.
+	rt.listResult[0].State = "paused"
+	out.Reset()
+	if code := app.Run(context.Background(), []string{"resume"}); code != 0 {
+		t.Fatalf("resume exit=%d stderr=%s", code, errBuf.String())
+	}
+	if len(rt.unpaused) != 1 || rt.unpaused[0] != "aits-box1" {
+		t.Fatalf("unpaused = %v, want [aits-box1]", rt.unpaused)
+	}
+	if len(haltPayloads) != 2 || haltPayloads[0]["halted"] != true || haltPayloads[1]["halted"] != false {
+		t.Fatalf("unexpected oracle halt payloads: %+v", haltPayloads)
+	}
+
+	// Without Oracle socket running, halt still succeeds with warning.
+	_ = srv.Close()
+	_ = os.Remove(sockPath)
+	rt.paused = nil
+	rt.listResult[0].State = "running"
+	errBuf.Reset()
+	if code := app.Run(context.Background(), []string{"halt"}); code != 0 {
+		t.Fatalf("halt without oracle exit=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "warn:") || len(rt.paused) != 1 {
+		t.Errorf("expected warning and container pause when oracle down: stderr=%q paused=%v", errBuf.String(), rt.paused)
+	}
+}
+
+func TestCLI_CloseoutReportAndSync(t *testing.T) {
+	rt := &stubRuntime{inspectErr: errors.New("not found")}
+	app, out, errBuf, tmp := newTestApp(t, rt)
+
+	ws := filepath.Join(tmp, "workspaces", "acme")
+	if err := os.MkdirAll(ws, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, ".aits-history.json"), []byte(`{"version":1,"next_cred_id":1,"next_host_id":2,"creds":[],"hosts":[{"id":"H-1","ip":"10.0.0.5"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Report
+	reportOut := filepath.Join(tmp, "rep")
+	if code := app.Run(context.Background(), []string{"report", "acme", "--format", "all", "--out", reportOut}); code != 0 {
+		t.Fatalf("report exit=%d stderr=%s", code, errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(reportOut, "engagement-report.html")); err != nil {
+		t.Fatalf("missing html report: %v", err)
+	}
+
+	// Sync init + push + pull
+	if code := app.Run(context.Background(), []string{"sync", "init", "acme"}); code != 0 {
+		t.Fatalf("sync init exit=%d stderr=%s", code, errBuf.String())
+	}
+	if code := app.Run(context.Background(), []string{"sync", "push", "acme"}); code != 0 {
+		t.Fatalf("sync push exit=%d stderr=%s", code, errBuf.String())
+	}
+	if code := app.Run(context.Background(), []string{"sync", "pull", "acme"}); code != 0 {
+		t.Fatalf("sync pull exit=%d stderr=%s", code, errBuf.String())
+	}
+
+	// Closeout with encryption + wipe
+	t.Setenv("AITS_TEST_PASS", "archive-secret-99")
+	archPath := filepath.Join(tmp, "acme.tar.gz")
+	out.Reset()
+	if code := app.Run(context.Background(), []string{"closeout", "acme", "--archive", archPath, "--passphrase-env", "AITS_TEST_PASS", "--wipe", "-y"}); code != 0 {
+		t.Fatalf("closeout exit=%d stderr=%s", code, errBuf.String())
+	}
+	if _, err := os.Stat(archPath + ".enc"); err != nil {
+		t.Fatalf("expected encrypted archive %s.enc: %v", archPath, err)
+	}
+	if _, err := os.Stat(ws); !os.IsNotExist(err) {
+		t.Fatalf("expected workspace %s wiped after closeout --wipe", ws)
 	}
 }

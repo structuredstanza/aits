@@ -65,6 +65,7 @@ type DecisionReceipt struct {
 // Response is the full deterministic evaluation result.
 type Response struct {
 	Verdict           Verdict         `json:"verdict"`
+	Stage             string          `json:"stage,omitempty"`
 	DecisionID        string          `json:"decision_id"`
 	RoEHash           string          `json:"roe_hash"`
 	ContextHash       string          `json:"context_hash"`
@@ -139,7 +140,16 @@ func matchIfaceName(name, pattern string) bool {
 const (
 	DefaultBurstWindow = 60 * time.Second
 	DefaultBurstLimit  = 12
+
+	dnsLookupTimeout   = 1500 * time.Millisecond
+	dnsCacheTTL        = 60 * time.Second
+	dnsCacheMaxEntries = 256
 )
+
+type dnsCacheEntry struct {
+	ips       []net.IP
+	expiresAt time.Time
+}
 
 // Evaluator runs the fail-closed OPSEC evaluation pipeline.
 type Evaluator struct {
@@ -155,6 +165,16 @@ type Evaluator struct {
 	Now           func() time.Time
 	BurstWindow   time.Duration
 	BurstLimit    int
+	ResolveDNS    bool
+	DNSResolver   func(ctx context.Context, host string) ([]net.IP, error)
+
+	haltMu     sync.RWMutex
+	halted     bool
+	haltReason string
+	haltedAt   time.Time
+
+	dnsMu    sync.Mutex
+	dnsCache map[string]dnsCacheEntry
 
 	mu              sync.Mutex
 	lastReceiptHash string
@@ -206,6 +226,37 @@ func (e *Evaluator) SetOracleEnabled(v bool) {
 		e.OracleEnabled = &atomic.Bool{}
 	}
 	e.OracleEnabled.Store(v)
+}
+
+// SetHalted activates or clears the non-bypassable global emergency halt lock.
+func (e *Evaluator) SetHalted(halted bool, reason string) {
+	if e == nil {
+		return
+	}
+	now := time.Now().UTC()
+	if e.Now != nil {
+		now = e.Now().UTC()
+	}
+	e.haltMu.Lock()
+	defer e.haltMu.Unlock()
+	e.halted = halted
+	if halted {
+		e.haltReason = strings.TrimSpace(reason)
+		e.haltedAt = now
+	} else {
+		e.haltReason = ""
+		e.haltedAt = time.Time{}
+	}
+}
+
+// HaltState returns whether the global emergency halt is active, its reason, and timestamp.
+func (e *Evaluator) HaltState() (halted bool, reason string, at time.Time) {
+	if e == nil {
+		return false, "", time.Time{}
+	}
+	e.haltMu.RLock()
+	defer e.haltMu.RUnlock()
+	return e.halted, e.haltReason, e.haltedAt
 }
 
 // Evaluate executes the 5-stage fail-closed policy pipeline and emits a signed receipt.
@@ -260,6 +311,19 @@ func (e *Evaluator) Evaluate(req Request) Response {
 		return resp
 	}
 
+	if halted, haltReason, _ := e.HaltState(); halted {
+		reasonMsg := "GLOBAL HALT ACTIVE: " + haltReason
+		if haltReason == "" {
+			reasonMsg = "GLOBAL HALT ACTIVE: operator emergency stop"
+		}
+		return finalize(Response{
+			Verdict:    VerdictDeny,
+			Stage:      "panic_halt",
+			NoiseScore: 100,
+			Reason:     reasonMsg,
+		})
+	}
+
 	if !e.IsOracleEnabled() {
 		return finalize(Response{
 			Verdict: VerdictAllow,
@@ -297,12 +361,19 @@ func (e *Evaluator) Evaluate(req Request) Response {
 		})
 	}
 
-	// Stage 3b: RoE scope check (CIDRs, IPs, domains/hostnames)
-	if ok, reason := checkScope(e.RoE, req.Command, req.TargetHosts); !ok {
+	// Stage 3b: RoE scope check (CIDRs, IPs, domains/hostnames, optional pre-flight DNS resolution)
+	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	resolveDNS := e.ResolveDNS || e.RoE.ResolveDNS
+	var scopeAskReason string
+	if sv, sStage, sReason := checkScopePolicy(e.RoE, req.Command, req.TargetHosts, mode, resolveDNS, e.resolveDomainIPs); sv == VerdictDeny {
+		reason := fmt.Sprintf("scope violation: %s", sReason)
 		return finalize(Response{
 			Verdict: VerdictDeny,
-			Reason:  fmt.Sprintf("scope violation: %s", reason),
+			Stage:   sStage,
+			Reason:  reason,
 		})
+	} else if sv == VerdictAsk {
+		scopeAskReason = sReason
 	}
 
 	// Stage 4: VPN / Egress kill-switch
@@ -424,7 +495,6 @@ func (e *Evaluator) Evaluate(req Request) Response {
 
 	const taintReason = "CaMeL taint policy: state-changing/elevated action after untrusted output requires human decision_id approval"
 	elevated := IsStateChangingOrElevated(cmdToAnalyze, req.Tool, maxNoise)
-	mode := strings.ToLower(strings.TrimSpace(req.Mode))
 
 	threshold := e.RoE.Posture.MaxNoiseScore()
 	if maxNoise > threshold {
@@ -473,6 +543,10 @@ func (e *Evaluator) Evaluate(req Request) Response {
 			MatchedDetections: detections,
 			SaferAlternatives: alternatives,
 			Reason:            reason,
+		}
+		if scopeAskReason != "" {
+			resp.Stage = "scope_dns"
+			resp.Reason = scopeAskReason + "; " + resp.Reason
 		}
 		if req.ApprovalID != "" && e.Approvals != nil {
 			if _, ok := e.Approvals.ConsumeApproved(req.ApprovalID, bindingHash); ok {
@@ -530,6 +604,16 @@ func (e *Evaluator) Evaluate(req Request) Response {
 			// Fail-closed on unexpected verdict
 			resp.Verdict = VerdictAsk
 			resp.Reason = fmt.Sprintf("%s; tier-2 judge unexpected verdict %q", resp.Reason, jRes.Verdict)
+		}
+	}
+
+	if scopeAskReason != "" && resp.Verdict != VerdictDeny {
+		resp.Stage = "scope_dns"
+		if resp.Verdict == VerdictAllow {
+			resp.Verdict = VerdictAsk
+			resp.Reason = scopeAskReason
+		} else {
+			resp.Reason = scopeAskReason + "; " + resp.Reason
 		}
 	}
 
@@ -891,22 +975,133 @@ var knownDNSTLDs = map[string]bool{
 	"nip": true, "xip": true, "sslip": true,
 }
 
+func (e *Evaluator) resolveDomainIPs(host string) ([]net.IP, error) {
+	key := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
+	now := time.Now().UTC()
+	if e != nil && e.Now != nil {
+		now = e.Now().UTC()
+	}
+	if e != nil {
+		e.dnsMu.Lock()
+		if e.dnsCache != nil {
+			if entry, ok := e.dnsCache[key]; ok && now.Before(entry.expiresAt) {
+				ips := append([]net.IP(nil), entry.ips...)
+				e.dnsMu.Unlock()
+				return ips, nil
+			}
+		}
+		e.dnsMu.Unlock()
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), dnsLookupTimeout)
+	defer cancel()
+
+	var ips []net.IP
+	var err error
+	if e != nil && e.DNSResolver != nil {
+		ips, err = e.DNSResolver(ctx, key)
+	} else {
+		ips, err = net.DefaultResolver.LookupIP(ctx, "ip", key)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("no IP addresses resolved for %s", key)
+	}
+
+	if e != nil {
+		copied := append([]net.IP(nil), ips...)
+		e.dnsMu.Lock()
+		if e.dnsCache == nil {
+			e.dnsCache = make(map[string]dnsCacheEntry)
+		}
+		if _, exists := e.dnsCache[key]; !exists && len(e.dnsCache) >= dnsCacheMaxEntries {
+			for k, v := range e.dnsCache {
+				if !now.Before(v.expiresAt) {
+					delete(e.dnsCache, k)
+				}
+			}
+			for k := range e.dnsCache {
+				if len(e.dnsCache) < dnsCacheMaxEntries {
+					break
+				}
+				delete(e.dnsCache, k)
+			}
+		}
+		e.dnsCache[key] = dnsCacheEntry{
+			ips:       copied,
+			expiresAt: now.Add(dnsCacheTTL),
+		}
+		e.dnsMu.Unlock()
+	}
+	return ips, nil
+}
+
 func checkScope(r *roe.RoE, command string, targetHosts []string) (bool, string) {
+	v, _, reason := checkScopePolicy(r, command, targetHosts, "", false, nil)
+	return v == VerdictAllow, reason
+}
+
+func checkScopePolicy(r *roe.RoE, command string, targetHosts []string, mode string, resolveDNS bool, resolveFn func(string) ([]net.IP, error)) (Verdict, string, string) {
+	var askReason string
+	record := func(v Verdict, stage, reason string) (bool, Verdict, string, string) {
+		switch v {
+		case VerdictDeny:
+			return true, VerdictDeny, stage, reason
+		case VerdictAsk:
+			if askReason == "" {
+				askReason = reason
+			}
+		}
+		return false, VerdictAllow, "", ""
+	}
+
+	checkDomain := func(dom string) (Verdict, string, string) {
+		if ok, reason := r.IsDomainAllowed(dom); !ok {
+			return VerdictDeny, "", reason
+		}
+		if !resolveDNS || resolveFn == nil || strings.EqualFold(dom, "localhost") {
+			return VerdictAllow, "", ""
+		}
+		ips, err := resolveFn(dom)
+		if err != nil {
+			return VerdictAsk, "scope_dns", fmt.Sprintf("unresolved host %s under resolve_dns: %v", dom, err)
+		}
+		for _, ip := range ips {
+			if oos, reason := r.IsIPOutOfScope(ip); oos {
+				return VerdictDeny, "scope_dns", fmt.Sprintf("domain %s resolved to out_of_scope IP %s (%s)", dom, ip.String(), reason)
+			}
+		}
+		if r.HasInScopeIPOrCIDR() {
+			for _, ip := range ips {
+				if ok, reason := r.IsIPAllowed(ip); !ok {
+					msg := fmt.Sprintf("CDN/third-party IP spillover: domain %s resolved to IP %s (%s)", dom, ip.String(), reason)
+					if mode == "strict" || mode == "autonomous" {
+						return VerdictDeny, "scope_dns", msg
+					}
+					return VerdictAsk, "scope_dns", msg
+				}
+			}
+		}
+		return VerdictAllow, "", ""
+	}
+
 	// 1. Validate explicit target_hosts first
 	for _, th := range targetHosts {
 		t := strings.TrimSpace(th)
 		if t == "" {
 			continue
 		}
-		if ok, reason := validateTarget(r, t); !ok {
-			return false, reason
+		if stop, v, st, rs := record(validateTargetWithDNS(r, t, checkDomain)); stop {
+			return v, st, rs
 		}
 	}
 
 	// 2. Validate CIDRs in command
 	for _, cidr := range reCIDRToken.FindAllString(command, -1) {
 		if ok, reason := r.IsCIDRAllowed(cidr); !ok {
-			return false, reason
+			return VerdictDeny, "", reason
 		}
 	}
 	// Strip CIDRs before scanning bare IPs so network base IP isn't double-checked as bare IP
@@ -917,21 +1112,21 @@ func checkScope(r *roe.RoE, command string, targetHosts []string) (bool, string)
 		trimmed := strings.TrimRight(rawURL, "),;\"'")
 		host, ok := extractURLHost(trimmed)
 		if !ok {
-			return false, fmt.Sprintf("unparseable URL %q (fail-closed)", trimmed)
+			return VerdictDeny, "", fmt.Sprintf("unparseable URL %q (fail-closed)", trimmed)
 		}
 		if host == "" {
 			continue
 		}
-		if ok, reason := validateTarget(r, host); !ok {
-			return false, reason
+		if stop, v, st, rs := record(validateTargetWithDNS(r, host, checkDomain)); stop {
+			return v, st, rs
 		}
 	}
 
 	// 4. Validate user@target patterns (e.g., impacket-psexec domain/user@dc01.acme.local)
 	for _, m := range reAtTarget.FindAllStringSubmatch(stripped, -1) {
 		if len(m) >= 2 {
-			if ok, reason := validateTarget(r, m[1]); !ok {
-				return false, reason
+			if stop, v, st, rs := record(validateTargetWithDNS(r, m[1], checkDomain)); stop {
+				return v, st, rs
 			}
 		}
 	}
@@ -957,7 +1152,7 @@ func checkScope(r *roe.RoE, command string, targetHosts []string) (bool, string)
 			continue
 		}
 		if ok, reason := r.IsIPAllowed(ip); !ok {
-			return false, reason
+			return VerdictDeny, "", reason
 		}
 	}
 
@@ -975,7 +1170,7 @@ func checkScope(r *roe.RoE, command string, targetHosts []string) (bool, string)
 		if strings.Contains(clean, "/") {
 			if _, _, err := net.ParseCIDR(clean); err == nil {
 				if ok, reason := r.IsCIDRAllowed(clean); !ok {
-					return false, reason
+					return VerdictDeny, "", reason
 				}
 				continue
 			}
@@ -1003,7 +1198,7 @@ func checkScope(r *roe.RoE, command string, targetHosts []string) (bool, string)
 				if ip := parseIPToken(clean[1:closeIdx]); ip != nil {
 					if !ip.IsLoopback() && !ip.IsUnspecified() {
 						if ok, reason := r.IsIPAllowed(ip); !ok {
-							return false, reason
+							return VerdictDeny, "", reason
 						}
 					}
 					continue
@@ -1020,7 +1215,7 @@ func checkScope(r *roe.RoE, command string, targetHosts []string) (bool, string)
 		if ip := parseIPToken(clean); ip != nil {
 			if !ip.IsLoopback() && !ip.IsUnspecified() {
 				if ok, reason := r.IsIPAllowed(ip); !ok {
-					return false, reason
+					return VerdictDeny, "", reason
 				}
 			}
 			continue
@@ -1033,7 +1228,7 @@ func checkScope(r *roe.RoE, command string, targetHosts []string) (bool, string)
 		if ip := parseIPToken(clean); ip != nil {
 			if !ip.IsLoopback() && !ip.IsUnspecified() {
 				if ok, reason := r.IsIPAllowed(ip); !ok {
-					return false, reason
+					return VerdictDeny, "", reason
 				}
 			}
 			continue
@@ -1048,12 +1243,15 @@ func checkScope(r *roe.RoE, command string, targetHosts []string) (bool, string)
 		if !looksLikeHostname(clean, r) {
 			continue
 		}
-		if ok, reason := r.IsDomainAllowed(clean); !ok {
-			return false, reason
+		if stop, v, st, rs := record(checkDomain(clean)); stop {
+			return v, st, rs
 		}
 	}
 
-	return true, ""
+	if askReason != "" {
+		return VerdictAsk, "scope_dns", askReason
+	}
+	return VerdictAllow, "", ""
 }
 
 func extractURLHost(raw string) (string, bool) {
@@ -1210,25 +1408,31 @@ func isAllDigits(s string) bool {
 	return true
 }
 
-func validateTarget(r *roe.RoE, target string) (bool, string) {
+func validateTargetWithDNS(r *roe.RoE, target string, checkDomain func(string) (Verdict, string, string)) (Verdict, string, string) {
 	t := strings.TrimSpace(target)
 	if t == "" {
-		return true, ""
+		return VerdictAllow, "", ""
 	}
 	if strings.Contains(t, "/") {
-		return r.IsCIDRAllowed(t)
+		if ok, reason := r.IsCIDRAllowed(t); !ok {
+			return VerdictDeny, "", reason
+		}
+		return VerdictAllow, "", ""
 	}
 	if ip := parseIPToken(t); ip != nil {
 		if ip.IsLoopback() || ip.IsUnspecified() {
-			return true, ""
+			return VerdictAllow, "", ""
 		}
-		return r.IsIPAllowed(ip)
+		if ok, reason := r.IsIPAllowed(ip); !ok {
+			return VerdictDeny, "", reason
+		}
+		return VerdictAllow, "", ""
 	}
 	t = strings.TrimRight(t, ".")
 	if strings.EqualFold(t, "localhost") {
-		return true, ""
+		return VerdictAllow, "", ""
 	}
-	return r.IsDomainAllowed(t)
+	return checkDomain(t)
 }
 
 func looksLikeHostname(tok string, r *roe.RoE) bool {

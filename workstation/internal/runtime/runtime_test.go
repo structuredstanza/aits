@@ -100,6 +100,18 @@ func TestCLIRuntime_DockerAndPodmanRunExecLifecycle(t *testing.T) {
 			if err := rt.Stop(context.Background(), "aits-client1", 5); err != nil {
 				t.Fatalf("Stop: %v", err)
 			}
+			if err := rt.Pause(context.Background(), "aits-client1"); err != nil {
+				t.Fatalf("Pause: %v", err)
+			}
+			if last := mx.calls[len(mx.calls)-1]; !reflect.DeepEqual(last.args, []string{"pause", "aits-client1"}) {
+				t.Errorf("pause args = %v", last.args)
+			}
+			if err := rt.Unpause(context.Background(), "aits-client1"); err != nil {
+				t.Fatalf("Unpause: %v", err)
+			}
+			if last := mx.calls[len(mx.calls)-1]; !reflect.DeepEqual(last.args, []string{"unpause", "aits-client1"}) {
+				t.Errorf("unpause args = %v", last.args)
+			}
 			if err := rt.Remove(context.Background(), "aits-client1", true); err != nil {
 				t.Fatalf("Remove: %v", err)
 			}

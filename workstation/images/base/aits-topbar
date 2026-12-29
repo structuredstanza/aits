@@ -338,7 +338,7 @@ detect_oracle_segment() {
     [[ -n "$cand" && -S "$cand" ]] && { sock="$cand"; break; }
   done
 
-  local enabled="" posture="" judge="" judge_ms="" burst=0 cloud_pol="" roe_file="" rt_noise=0 rt_alerts=0 pending_approvals=0
+  local enabled="" posture="" judge="" judge_ms="" burst=0 cloud_pol="" roe_file="" rt_noise=0 rt_alerts=0 pending_approvals=0 halted="false"
   for cand in "${AITS_ROE_FILE:-}" "/workspace/roe.yml" "/etc/aits/roe.yml" "${HOME}/.aits/roe.yml"; do
     [[ -n "$cand" && -r "$cand" ]] && { roe_file="$cand"; break; }
   done
@@ -352,8 +352,8 @@ detect_oracle_segment() {
       raw="$(curl --unix-socket "$sock" -s -m 0.15 http://localhost/v1/status 2>/dev/null || true)"
     fi
     if [[ -n "$raw" ]] && command -v jq >/dev/null 2>&1; then
-      local _en="" _po="" _jg="" _jm="" _bu="" _cp="" _vp="" _rn="" _ra="" _pa=""
-      IFS=$'\t' read -r _en _po _jg _jm _bu _cp _vp _rn _ra _pa < <(
+      local _en="" _po="" _jg="" _jm="" _bu="" _cp="" _vp="" _rn="" _ra="" _pa="" _ha=""
+      IFS=$'\t' read -r _en _po _jg _jm _bu _cp _vp _rn _ra _pa _ha < <(
         printf '%s' "$raw" | jq -r '[
           (if .oracle_enabled == null then "-" else (.oracle_enabled | tostring) end),
           (.posture // "-" | if . == "" then "-" else . end),
@@ -364,7 +364,8 @@ detect_oracle_segment() {
           (if has("vpn_ok") and .vpn_ok != null then (.vpn_ok | tostring) else "-" end),
           (.runtime_noise_score // 0 | tostring),
           (.runtime_alerts // [] | length | tostring),
-          (.pending_approvals // 0 | tostring)
+          (.pending_approvals // 0 | tostring),
+          (if .halted == true then "true" else "false" end)
         ] | @tsv' 2>/dev/null || true
       )
       [[ "$_en" != "-" ]] && enabled="$_en"
@@ -377,6 +378,7 @@ detect_oracle_segment() {
       [[ "$_rn" =~ ^[0-9]+$ ]] && rt_noise="$_rn"
       [[ "$_ra" =~ ^[0-9]+$ ]] && rt_alerts="$_ra"
       [[ "$_pa" =~ ^[0-9]+$ ]] && pending_approvals="$_pa"
+      [[ "$_ha" == "true" ]] && halted="true"
     fi
   fi
 
@@ -462,6 +464,36 @@ detect_oracle_segment() {
     ORACLE_SEG="#[fg=#787878]ORACLE:OFF#[default]"
     ORACLE_SEG_COMPACT="$ORACLE_SEG"
   fi
+
+  if [[ "$halted" == "true" ]]; then
+    local halt_badge="#[fg=#ffffff,bg=#a63a3a,bold] HALTED #[default]"
+    ORACLE_SEG="${halt_badge} ${ORACLE_SEG}"
+    ORACLE_SEG_COMPACT="${halt_badge} ${ORACLE_SEG_COMPACT}"
+  fi
+}
+
+detect_pivot_segment() {
+  local pivot="${AITS_PIVOT:-}"
+  local socks="${AITS_SOCKS_ADDR:-}"
+  if [[ -z "$pivot" || -z "$socks" ]] && command -v tmux >/dev/null 2>&1; then
+    local _line
+    while IFS= read -r _line; do
+      case "$_line" in
+        AITS_PIVOT=*)      [[ -z "$pivot" ]] && pivot="${_line#AITS_PIVOT=}" ;;
+        AITS_SOCKS_ADDR=*) [[ -z "$socks" ]] && socks="${_line#AITS_SOCKS_ADDR=}" ;;
+      esac
+    done < <(tmux show-environment 2>/dev/null || true)
+  fi
+  local seg=""
+  if [[ -n "$pivot" ]]; then
+    seg+="#[fg=#d4b982]PIVOT:${pivot}#[default]"
+  fi
+  if [[ -n "$socks" ]]; then
+    local port="${socks##*:}"
+    [[ -n "$seg" ]] && seg+=" "
+    seg+="#[fg=#a9b8c6]SOCKS:${port}#[default]"
+  fi
+  printf '%s' "$seg"
 }
 
 detect_trace_segment() {
@@ -525,9 +557,10 @@ detect_desktop_segment() {
 }
 
 assemble_right() {
-  local sep="$1" o="$2" r="$3" t="$4" m="$5" d="$6" n="$7" c="$8"
+  local sep="$1" o="$2" r="$3" p="$4" t="$5" m="$6" d="$7" n="$8" c="$9"
   local out="$o"
   [[ -n "$r" ]] && out+="${sep}${r}"
+  [[ -n "$p" ]] && out+="${sep}${p}"
   [[ -n "$t" ]] && out+="${sep}${t}"
   [[ -n "$m" ]] && out+="${sep}${m}"
   [[ -n "$d" ]] && out+="${sep}${d}"
@@ -537,10 +570,11 @@ assemble_right() {
 }
 
 render_right() {
-  local oracle_seg roe_seg trace_seg mcp_seg desk_seg net_seg clk_seg sep out
+  local oracle_seg roe_seg pivot_seg trace_seg mcp_seg desk_seg net_seg clk_seg sep out
   detect_oracle_segment
   oracle_seg="$ORACLE_SEG"
   roe_seg="$(detect_roe_window_segment "$ORACLE_VPN_OK")"
+  pivot_seg="$(detect_pivot_segment)"
   trace_seg="$(detect_trace_segment)"
   mcp_seg="$(detect_mcp_segment)"
   desk_seg="$(detect_desktop_segment)"
@@ -548,34 +582,34 @@ render_right() {
   clk_seg="#[fg=#a8a8a8]$(date -u '+%H:%M:%S UTC')#[default]"
   sep=" #[fg=#303030]│ #[default]"
 
-  out="$(assemble_right "$sep" "$oracle_seg" "$roe_seg" "$trace_seg" "$mcp_seg" "$desk_seg" "$net_seg" "$clk_seg")"
+  out="$(assemble_right "$sep" "$oracle_seg" "$roe_seg" "$pivot_seg" "$trace_seg" "$mcp_seg" "$desk_seg" "$net_seg" "$clk_seg")"
 
   if (( WIDTH > 0 )); then
     local budget=$(( WIDTH - 42 ))
     (( budget < 36 )) && budget=36
     if (( $(visible_len "$out") > budget )); then
       clk_seg=""
-      out="$(assemble_right "$sep" "$oracle_seg" "$roe_seg" "$trace_seg" "$mcp_seg" "$desk_seg" "$net_seg" "$clk_seg")"
+      out="$(assemble_right "$sep" "$oracle_seg" "$roe_seg" "$pivot_seg" "$trace_seg" "$mcp_seg" "$desk_seg" "$net_seg" "$clk_seg")"
     fi
     if (( $(visible_len "$out") > budget )); then
       oracle_seg="$ORACLE_SEG_COMPACT"
-      out="$(assemble_right "$sep" "$oracle_seg" "$roe_seg" "$trace_seg" "$mcp_seg" "$desk_seg" "$net_seg" "$clk_seg")"
+      out="$(assemble_right "$sep" "$oracle_seg" "$roe_seg" "$pivot_seg" "$trace_seg" "$mcp_seg" "$desk_seg" "$net_seg" "$clk_seg")"
     fi
     if (( $(visible_len "$out") > budget )); then
       desk_seg=""
-      out="$(assemble_right "$sep" "$oracle_seg" "$roe_seg" "$trace_seg" "$mcp_seg" "$desk_seg" "$net_seg" "$clk_seg")"
+      out="$(assemble_right "$sep" "$oracle_seg" "$roe_seg" "$pivot_seg" "$trace_seg" "$mcp_seg" "$desk_seg" "$net_seg" "$clk_seg")"
     fi
     if (( $(visible_len "$out") > budget )); then
       mcp_seg=""
-      out="$(assemble_right "$sep" "$oracle_seg" "$roe_seg" "$trace_seg" "$mcp_seg" "$desk_seg" "$net_seg" "$clk_seg")"
+      out="$(assemble_right "$sep" "$oracle_seg" "$roe_seg" "$pivot_seg" "$trace_seg" "$mcp_seg" "$desk_seg" "$net_seg" "$clk_seg")"
     fi
     if (( $(visible_len "$out") > budget )); then
       net_seg=""
-      out="$(assemble_right "$sep" "$oracle_seg" "$roe_seg" "$trace_seg" "$mcp_seg" "$desk_seg" "$net_seg" "$clk_seg")"
+      out="$(assemble_right "$sep" "$oracle_seg" "$roe_seg" "$pivot_seg" "$trace_seg" "$mcp_seg" "$desk_seg" "$net_seg" "$clk_seg")"
     fi
     if (( $(visible_len "$out") > budget )); then
       trace_seg=""
-      out="$(assemble_right "$sep" "$oracle_seg" "$roe_seg" "$trace_seg" "$mcp_seg" "$desk_seg" "$net_seg" "$clk_seg")"
+      out="$(assemble_right "$sep" "$oracle_seg" "$roe_seg" "$pivot_seg" "$trace_seg" "$mcp_seg" "$desk_seg" "$net_seg" "$clk_seg")"
     fi
   fi
 

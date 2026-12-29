@@ -80,6 +80,7 @@ type RoE struct {
 	RequireVPN          bool           `json:"require_vpn"`
 	AllowedEgressIfaces []string       `json:"allowed_egress_ifaces,omitempty"`
 	ExpectedEgressCIDRs []string       `json:"expected_egress_cidrs,omitempty"`
+	ResolveDNS          bool           `json:"resolve_dns,omitempty"`
 	CloudLLMPolicy      CloudLLMPolicy `json:"cloud_llm_policy"`
 	ClientNames         []string       `json:"client_names,omitempty"`
 	InternalDomains     []string       `json:"internal_domains,omitempty"`
@@ -230,6 +231,29 @@ func (r *RoE) CompiledCustomRegex() []*regexp.Regexp {
 	return r.compiledCustomRegex
 }
 
+// IsIPOutOfScope checks whether an IP address matches any explicit out_of_scope IP or CIDR.
+func (r *RoE) IsIPOutOfScope(ip net.IP) (bool, string) {
+	if r == nil || ip == nil {
+		return false, ""
+	}
+	for _, exIP := range r.outIPs {
+		if exIP.Equal(ip) {
+			return true, fmt.Sprintf("IP %s is explicitly in out_of_scope", ip.String())
+		}
+	}
+	for _, exNet := range r.outNets {
+		if exNet.Contains(ip) {
+			return true, fmt.Sprintf("IP %s is within out_of_scope CIDR %s", ip.String(), exNet.String())
+		}
+	}
+	return false, ""
+}
+
+// HasInScopeIPOrCIDR reports whether the RoE defines any explicit in_scope IPs or CIDRs.
+func (r *RoE) HasInScopeIPOrCIDR() bool {
+	return r != nil && (len(r.inIPs) > 0 || len(r.inNets) > 0)
+}
+
 // IsIPAllowed checks whether an IP address is permitted by the RoE.
 // out_of_scope exclusions always take precedence over in_scope.
 func (r *RoE) IsIPAllowed(ip net.IP) (bool, string) {
@@ -240,15 +264,8 @@ func (r *RoE) IsIPAllowed(ip net.IP) (bool, string) {
 		return false, "invalid IP address"
 	}
 
-	for _, exIP := range r.outIPs {
-		if exIP.Equal(ip) {
-			return false, fmt.Sprintf("IP %s is explicitly in out_of_scope", ip.String())
-		}
-	}
-	for _, exNet := range r.outNets {
-		if exNet.Contains(ip) {
-			return false, fmt.Sprintf("IP %s is within out_of_scope CIDR %s", ip.String(), exNet.String())
-		}
+	if oos, reason := r.IsIPOutOfScope(ip); oos {
+		return false, reason
 	}
 
 	for _, inIP := range r.inIPs {
@@ -676,6 +693,12 @@ func setTopLevelField(r *RoE, key, valPart string) error {
 			return err
 		}
 		r.RequireVPN = b
+	case "resolve_dns":
+		b, err := parseBool(valPart)
+		if err != nil {
+			return err
+		}
+		r.ResolveDNS = b
 	case "allowed_egress_ifaces":
 		items, err := parseInlineList(valPart)
 		if err != nil {

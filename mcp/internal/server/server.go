@@ -629,6 +629,12 @@ func (s *Server) registerTools() {
 	}, s.toolKillJob)
 
 	s.dispatcher.RegisterTool(protocol.Tool{
+		Name:        "kill_all_jobs",
+		Description: "Emergency stop: terminate all running background jobs and their process groups.",
+		InputSchema: map[string]any{"type": "object", "properties": map[string]any{}},
+	}, s.toolKillAllJobs)
+
+	s.dispatcher.RegisterTool(protocol.Tool{
 		Name:        "list_jobs",
 		Description: "List active and recently completed background jobs (read-only).",
 		InputSchema: map[string]any{
@@ -638,6 +644,22 @@ func (s *Server) registerTools() {
 			},
 		},
 	}, s.toolListJobs)
+
+	s.dispatcher.RegisterTool(protocol.Tool{
+		Name:        "import_findings",
+		Description: "Import recon findings (nmap, gnmap, or nxc output, max 2 MiB) directly into /workspace/.aits-history.json via aits-hist.",
+		InputSchema: map[string]any{
+			"type":     "object",
+			"required": []string{"container_name", "format", "content"},
+			"properties": map[string]any{
+				"container_name": map[string]any{"type": "string", "description": "Target AITS container name."},
+				"format":         map[string]any{"type": "string", "enum": []string{"nmap", "gnmap", "nxc"}, "description": "Scan/tool output format (nmap, gnmap, or nxc)."},
+				"content":        map[string]any{"type": "string", "description": "Raw output text to import via stdin (max 2 MiB)."},
+				"agent_id":       map[string]any{"type": "string", "description": "Optional agent session identifier for taint tracking."},
+				"approval_id":    map[string]any{"type": "string", "description": "Optional operator approval ID for gated actions."},
+			},
+		},
+	}, s.toolImportFindings)
 
 	s.dispatcher.RegisterTool(protocol.Tool{
 		Name:        "workspace_read",
@@ -1053,6 +1075,118 @@ func (s *Server) toolKillJob(_ context.Context, raw json.RawMessage) (protocol.T
 	}
 	s.audit.Log(guard.AuditEvent{Tool: "kill_job", JobID: args.JobID})
 	return s.jsonResult(map[string]any{"job_id": args.JobID, "status": "killed"})
+}
+
+func (s *Server) toolKillAllJobs(_ context.Context, _ json.RawMessage) (protocol.ToolCallResult, error) {
+	killed := 0
+	if s.jobs != nil {
+		killed = s.jobs.KillAll()
+	}
+	s.audit.Log(guard.AuditEvent{Tool: "kill_all_jobs", Command: fmt.Sprintf("killed=%d", killed)})
+	return s.jsonResult(map[string]any{"killed": killed})
+}
+
+const maxImportFindingsBytes = 2 * 1024 * 1024
+
+func (s *Server) toolImportFindings(ctx context.Context, raw json.RawMessage) (protocol.ToolCallResult, error) {
+	var args struct {
+		ContainerName string `json:"container_name"`
+		Format        string `json:"format"`
+		Content       string `json:"content"`
+		AgentID       string `json:"agent_id"`
+		ApprovalID    string `json:"approval_id"`
+	}
+	if err := json.Unmarshal(raw, &args); err != nil {
+		return protocol.ToolCallResult{}, err
+	}
+	format := strings.ToLower(strings.TrimSpace(args.Format))
+	switch format {
+	case "nmap", "gnmap", "nxc":
+	default:
+		err := fmt.Errorf("unsupported format %q (expected nmap, gnmap, or nxc)", args.Format)
+		s.audit.Log(guard.AuditEvent{Tool: "import_findings", Container: args.ContainerName, Blocked: true, BlockedReason: err.Error()})
+		return protocol.ToolCallResult{}, err
+	}
+	if len(args.Content) > maxImportFindingsBytes {
+		err := fmt.Errorf("content exceeds max size of %d bytes", maxImportFindingsBytes)
+		s.audit.Log(guard.AuditEvent{Tool: "import_findings", Container: args.ContainerName, Blocked: true, BlockedReason: err.Error()})
+		return protocol.ToolCallResult{}, err
+	}
+	if strings.TrimSpace(args.Content) == "" {
+		err := fmt.Errorf("content must not be empty")
+		s.audit.Log(guard.AuditEvent{Tool: "import_findings", Container: args.ContainerName, Blocked: true, BlockedReason: err.Error()})
+		return protocol.ToolCallResult{}, err
+	}
+
+	detail, err := s.authorizeContainer(ctx, "import_findings", args.ContainerName)
+	if err != nil {
+		return protocol.ToolCallResult{}, err
+	}
+	normAgent := guard.NormalizeAgentID(args.AgentID)
+	cmdDesc := "aits-hist import --" + format + " -"
+	decisionID, err := s.preFlightOpsec(ctx, "import_findings", detail.Name, cmdDesc, normAgent, args.ApprovalID)
+	if err != nil {
+		return protocol.ToolCallResult{}, err
+	}
+
+	release, err := s.pool.Acquire(ctx)
+	if err != nil {
+		return protocol.ToolCallResult{}, fmt.Errorf("concurrency pool: %w", err)
+	}
+	defer release()
+
+	res, execErr := s.rt.ExecWithStdin(
+		ctx,
+		detail.Name,
+		guard.WorkspaceRoot,
+		strings.NewReader(args.Content),
+		s.pool.ClampTimeout(30*time.Second),
+		traceEnv(normAgent, decisionID),
+		"aits-hist", "import", "--"+format, "-",
+	)
+	if execErr != nil {
+		ev := guard.AuditEvent{Tool: "import_findings", Container: detail.Name, Command: cmdDesc, Error: execErr.Error()}
+		if res != nil {
+			ev.DurationMs = res.DurationMs
+			ev.ExitCode = res.ExitCode
+		}
+		s.audit.Log(ev)
+		return protocol.ToolCallResult{}, execErr
+	}
+	if res.ExitCode != 0 {
+		errDetail := strings.TrimSpace(res.Stderr)
+		if errDetail == "" {
+			errDetail = strings.TrimSpace(res.Stdout)
+		}
+		errMsg := fmt.Sprintf("aits-hist import --%s failed (exit %d): %s", format, res.ExitCode, errDetail)
+		s.audit.Log(guard.AuditEvent{
+			Tool:       "import_findings",
+			Container:  detail.Name,
+			Command:    cmdDesc,
+			DurationMs: res.DurationMs,
+			ExitCode:   res.ExitCode,
+			Error:      errMsg,
+		})
+		return protocol.ToolCallResult{}, fmt.Errorf("%s", errMsg)
+	}
+
+	s.audit.Log(guard.AuditEvent{
+		Tool:       "import_findings",
+		Container:  detail.Name,
+		Command:    cmdDesc,
+		DurationMs: res.DurationMs,
+		ExitCode:   res.ExitCode,
+	})
+	return s.postUntrustedJSONResult(ctx, normAgent, detail.Name, "import_findings", map[string]any{
+		"container":    detail.Name,
+		"format":       format,
+		"bytes":        len(args.Content),
+		"history_path": guard.WorkspaceRoot + "/.aits-history.json",
+		"exit_code":    res.ExitCode,
+		"duration_ms":  res.DurationMs,
+		"output":       res.Stdout,
+		"stderr":       res.Stderr,
+	})
 }
 
 func (s *Server) toolListJobs(_ context.Context, raw json.RawMessage) (protocol.ToolCallResult, error) {

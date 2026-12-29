@@ -88,7 +88,8 @@ aits-oracle rehydrate --input "Review findings on HOST_01 (DOMAIN_01)"
 | `aits-oracle telemetry` | Display live per-container runtime network behavioral telemetry (`GET /v1/telemetry`). |
 | `aits-oracle approvals` | List, approve, or deny queued taint/operator approval requests (`ls`, `approve <decision_id>`, `deny <decision_id>`). |
 | `aits-oracle session` | Toggle live daemon settings (`on \| off \| status \| tier2 on\|off`). |
-| `aits-oracle tui` | Launch inline live audit-log & status TUI (`o`: oracle, `t`: judge, `f`: verdict filter, `/`: search, `Enter`: inspect, `a`/`x`: approve/deny pending `ASK`). |
+| `aits-oracle halt` / `resume` | Emergency global `DENY` lock (`POST /v1/halt`) blocking all evaluations regardless of posture or approvals until resumed. |
+| `aits-oracle tui` | Launch inline live audit-log & status TUI (`o`: oracle, `t`: judge, `f`: verdict filter, `/`: search, `Enter`: inspect, `p`: pending approvals, `a`/`x`: approve/deny). |
 | `aits-oracle version` | Print `aits-oracle` version information. |
 
 ### UDS HTTP/JSON Endpoints (`~/.aits/opsec.sock`, `0600`)
@@ -100,7 +101,10 @@ aits-oracle rehydrate --input "Review findings on HOST_01 (DOMAIN_01)"
 - `GET|POST /v1/kb/search` — Offline detection-awareness KB search
 - `GET /v1/status` — Daemon health, RoE posture, O(1) KB rule count, judge telemetry, and runtime summary
 - `GET /v1/telemetry` — Per-container rolling 60s behavioral socket & byte-rate snapshot
-- `POST /v1/config` — Runtime toggle for `oracle_enabled` and `judge_enabled`
+- `POST /v1/config` — Runtime toggle for `oracle_enabled` and `judge_enabled` (host UDS only)
+- `POST /v1/halt` — Emergency global `DENY` lock/resume (host UDS only)
+- **Restricted Container UDS (`~/.aits/opsec-container.sock`, `0600`):** Served alongside `opsec.sock` and auto-mounted into AITS Core containers. Allows read/evaluate routes while returning `403 Forbidden` on `/v1/config`, `/v1/rehydrate`, `/v1/approvals/decide`, and `/v1/halt`.
+- **Pre-Flight DNS-to-CIDR Scope Resolution (`resolve_dns: true` / `--resolve-dns`):** Optional RoE setting resolving in-scope domains before `ALLOW` to catch out-of-scope IP or CDN spillover.
 
 ## Offline Knowledge Base & Compiler
 

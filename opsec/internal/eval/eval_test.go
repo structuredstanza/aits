@@ -973,3 +973,162 @@ func TestEvaluate_ScopeFailClosedHardening(t *testing.T) {
 		}
 	}
 }
+
+func TestEvaluator_GlobalEmergencyHaltAndResume(t *testing.T) {
+	ev := testEvaluator(t, true)
+	ev.RoE.Posture = roe.PostureLoud
+	auditPath := filepath.Join(t.TempDir(), "halt-audit.ndjson")
+	ev.AuditLogPath = auditPath
+
+	// Create and approve an approval_id before engaging halt.
+	askResp := ev.Evaluate(Request{
+		Caller:   "mcp",
+		AgentID:  "agent-1",
+		Command:  "curl -X POST -d 'x' http://10.10.20.14/api",
+		TaintIDs: []string{"t-1"},
+	})
+	if askResp.Verdict != VerdictAsk {
+		t.Fatalf("expected ASK, got %s (%s)", askResp.Verdict, askResp.Reason)
+	}
+	if _, _, err := ev.DecideApproval(askResp.DecisionID, "approve", "pre-halt"); err != nil {
+		t.Fatalf("DecideApproval failed: %v", err)
+	}
+
+	// Disable oracle and engage global halt: halt must STILL block everything.
+	ev.SetOracleEnabled(false)
+	ev.SetHalted(true, "unexpected exfiltration burst")
+
+	halted, reason, at := ev.HaltState()
+	if !halted || reason != "unexpected exfiltration burst" || at.IsZero() {
+		t.Fatalf("unexpected HaltState: halted=%v reason=%q at=%v", halted, reason, at)
+	}
+
+	haltResp := ev.Evaluate(Request{
+		Caller:     "mcp",
+		AgentID:    "agent-1",
+		Command:    "curl -X POST -d 'x' http://10.10.20.14/api",
+		TaintIDs:   []string{"t-1"},
+		ApprovalID: askResp.DecisionID,
+	})
+	if haltResp.Verdict != VerdictDeny || haltResp.Stage != "panic_halt" || haltResp.NoiseScore != 100 {
+		t.Fatalf("expected panic_halt DENY with noise 100, got %+v", haltResp)
+	}
+	if haltResp.Reason != "GLOBAL HALT ACTIVE: unexpected exfiltration burst" {
+		t.Fatalf("unexpected halt reason: %q", haltResp.Reason)
+	}
+	if haltResp.ApprovalConsumed != "" {
+		t.Fatalf("halt must not consume approval_id, got %q", haltResp.ApprovalConsumed)
+	}
+
+	// Resume and re-enable oracle -> normal evaluation and approval consumption work again.
+	ev.SetHalted(false, "")
+	if h, r, _ := ev.HaltState(); h || r != "" {
+		t.Fatalf("expected cleared HaltState after resume, got halted=%v reason=%q", h, r)
+	}
+	ev.SetOracleEnabled(true)
+
+	resumedResp := ev.Evaluate(Request{
+		Caller:     "mcp",
+		AgentID:    "agent-1",
+		Command:    "curl -X POST -d 'x' http://10.10.20.14/api",
+		TaintIDs:   []string{"t-1"},
+		ApprovalID: askResp.DecisionID,
+	})
+	if resumedResp.Verdict != VerdictAllow || resumedResp.ApprovalConsumed != askResp.DecisionID {
+		t.Fatalf("expected ALLOW after resume consuming approval_id, got %+v", resumedResp)
+	}
+
+	// Verify full hash-chained audit log includes the panic_halt receipt.
+	raw, err := os.ReadFile(auditPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) != 4 {
+		t.Fatalf("expected 4 audit receipts (ask, approve, halt, resumed allow), got %d", len(lines))
+	}
+	prevHash := ""
+	foundHaltReceipt := false
+	for i, line := range lines {
+		var rec DecisionReceipt
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("line %d unmarshal: %v", i, err)
+		}
+		if want := ComputeReceiptHash(rec, prevHash); rec.ReceiptHash != want {
+			t.Fatalf("line %d broken receipt chain: got %s want %s", i, rec.ReceiptHash, want)
+		}
+		if rec.DecisionID == haltResp.DecisionID && rec.Verdict == VerdictDeny && rec.NoiseScore == 100 {
+			foundHaltReceipt = true
+		}
+		prevHash = rec.ReceiptHash
+	}
+	if !foundHaltReceipt {
+		t.Fatal("audit log missing panic_halt receipt")
+	}
+}
+
+func TestEvaluate_PreFlightDNSResolutionAndCache(t *testing.T) {
+	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	ev := testEvaluator(t, true)
+	ev.RoE.Posture = roe.PostureLoud
+	ev.ResolveDNS = true
+	ev.Now = func() time.Time { return now }
+
+	calls := make(map[string]int)
+	records := map[string][]net.IP{
+		"inscope.acme.local": {net.ParseIP("10.10.20.14")},
+		"oos.acme.local":     {net.ParseIP("10.10.20.14"), net.ParseIP("10.10.20.1")}, // 10.10.20.1 is out_of_scope
+		"cdn.acme.local":     {net.ParseIP("104.16.1.5")},                             // outside 10.10.20.0/24
+	}
+	ev.DNSResolver = func(_ context.Context, host string) ([]net.IP, error) {
+		calls[host]++
+		if ips, ok := records[host]; ok {
+			return ips, nil
+		}
+		return nil, errors.New("dns lookup timeout")
+	}
+
+	// 1. Valid in-scope resolved IP -> ALLOW + 60s cache reuse
+	r1 := ev.Evaluate(Request{Caller: "mcp", Command: "curl https://inscope.acme.local/health"})
+	if r1.Verdict != VerdictAllow {
+		t.Fatalf("expected ALLOW for in-scope resolved IP, got %+v", r1)
+	}
+	r2 := ev.Evaluate(Request{Caller: "mcp", Command: "curl https://inscope.acme.local/api"})
+	if r2.Verdict != VerdictAllow {
+		t.Fatalf("expected ALLOW on cached lookup, got %+v", r2)
+	}
+	if calls["inscope.acme.local"] != 1 {
+		t.Fatalf("expected 1 DNS lookup due to 60s cache, got %d", calls["inscope.acme.local"])
+	}
+
+	// Advance clock past 60s TTL -> refreshes DNS lookup
+	now = now.Add(61 * time.Second)
+	r3 := ev.Evaluate(Request{Caller: "mcp", Command: "curl https://inscope.acme.local/api"})
+	if r3.Verdict != VerdictAllow || calls["inscope.acme.local"] != 2 {
+		t.Fatalf("expected cache expiry after 61s (calls=%d), resp=%+v", calls["inscope.acme.local"], r3)
+	}
+
+	// 2. Resolved IP in explicit out_of_scope -> strict DENY (stage: scope_dns)
+	rOOS := ev.Evaluate(Request{Caller: "mcp", Command: "curl https://oos.acme.local/"})
+	if rOOS.Verdict != VerdictDeny || rOOS.Stage != "scope_dns" || !strings.Contains(rOOS.Reason, "oos.acme.local") || !strings.Contains(rOOS.Reason, "10.10.20.1") {
+		t.Fatalf("expected scope_dns DENY naming domain & out-of-scope IP, got %+v", rOOS)
+	}
+
+	// 3. Resolved IP outside in_scope CIDRs/IPs (CDN spillover) -> ASK in normal mode, DENY in strict/autonomous
+	rCDN := ev.Evaluate(Request{Caller: "mcp", Command: "curl https://cdn.acme.local/"})
+	if rCDN.Verdict != VerdictAsk || rCDN.Stage != "scope_dns" || !strings.Contains(rCDN.Reason, "104.16.1.5") {
+		t.Fatalf("expected scope_dns ASK on CDN spillover, got %+v", rCDN)
+	}
+	for _, mode := range []string{"strict", "autonomous"} {
+		rStrict := ev.Evaluate(Request{Caller: "mcp", Mode: mode, Command: "curl https://cdn.acme.local/"})
+		if rStrict.Verdict != VerdictDeny || rStrict.Stage != "scope_dns" {
+			t.Fatalf("mode=%s: expected scope_dns DENY on CDN spillover, got %+v", mode, rStrict)
+		}
+	}
+
+	// 4. DNS resolution failure/timeout -> fail safely with ASK noting unresolved host under resolve_dns
+	rFail := ev.Evaluate(Request{Caller: "mcp", Command: "curl https://missing.acme.local/"})
+	if rFail.Verdict != VerdictAsk || rFail.Stage != "scope_dns" || !strings.Contains(rFail.Reason, "resolve_dns") || !strings.Contains(rFail.Reason, "missing.acme.local") {
+		t.Fatalf("expected scope_dns ASK on DNS failure, got %+v", rFail)
+	}
+}

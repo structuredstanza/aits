@@ -62,6 +62,10 @@ func run(args []string) int {
 		return cmdSession(args[1:])
 	case "approvals":
 		return cmdApprovals(args[1:])
+	case "halt":
+		return cmdHalt(args[1:])
+	case "resume":
+		return cmdResume(args[1:])
 	case "tui":
 		return cmdTUI(args[1:])
 	case "version", "--version", "-v":
@@ -96,6 +100,8 @@ Commands:
   telemetry     Query live container runtime behavioral telemetry from the daemon
   session       Manage session state (on | off | status | tier2 on|off)
   approvals     List, approve, or deny pending human-approval requests
+  halt          Engage global emergency stop (blocks all evaluations immediately)
+  resume        Clear global emergency stop and resume normal evaluation
   tui           Launch opt-in inline live audit-log & status view
   version       Print version information
 `, Version)
@@ -209,6 +215,7 @@ func judgeConfigFromRoE(r *roe.RoE) judge.Config {
 func cmdServe(args []string) int {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	sock := fs.String("socket", server.DefaultSocketPath(), "Unix domain socket path (0600)")
+	containerSock := fs.String("container-socket", server.DefaultContainerSocketPath(server.DefaultSocketPath()), "Restricted container Unix domain socket path (0600; pass \"\" to disable)")
 	roePath := fs.String("roe", defaultRoEPath(), "Path to authoritative roe.yml")
 	mapPath := fs.String("map", "", "Path to 0600 pseudonymization map (.aits-oracle-map.json)")
 	histPath := fs.String("history", defaultHistoryPath(), "Path to optional aits-hist .aits-history.json")
@@ -218,6 +225,7 @@ func cmdServe(args []string) int {
 	judgeSock := fs.String("judge-socket", judge.DefaultSocketPath(), "Tier-2 UDS judge socket path (0600)")
 	judgeEnabled := fs.Bool("judge-enabled", false, "Enable Tier-2 UDS HALO Judge")
 	judgeRequired := fs.Bool("judge-required", false, "Fail-closed DENY (instead of ASK) when Tier-2 judge fails")
+	resolveDNS := fs.Bool("resolve-dns", false, "Enable pre-flight DNS-to-CIDR scope resolution")
 	telemetryEnabled := fs.Bool("telemetry", true, "Enable rootless container runtime behavioral telemetry (/proc/net)")
 	telemetryInterval := fs.Duration("telemetry-interval", telemetry.DefaultInterval, "Container runtime telemetry poll interval")
 	if err := fs.Parse(args); err != nil {
@@ -257,6 +265,9 @@ func cmdServe(args []string) int {
 
 	ev := eval.NewEvaluator(r, roeErr, idx)
 	ev.AuditLogPath = *auditLog
+	if *resolveDNS {
+		ev.ResolveDNS = true
+	}
 
 	jCfg := judgeConfigFromRoE(r)
 	if visited["judge-socket"] {
@@ -276,6 +287,11 @@ func cmdServe(args []string) int {
 	ev.Judge = jc
 
 	srv := server.NewServer(*sock, Version, ev, sc, idx)
+	cSock := *containerSock
+	if !visited["container-socket"] {
+		cSock = server.DefaultContainerSocketPath(*sock)
+	}
+	srv.ContainerSocketPath = cSock
 	var col *telemetry.Collector
 	if *telemetryEnabled {
 		col = telemetry.NewCollector(telemetry.Config{
@@ -300,6 +316,9 @@ func cmdServe(args []string) int {
 	}
 
 	fmt.Fprintf(os.Stderr, "aits-oracle %s listening on unix://%s (0600)\n", Version, *sock)
+	if cSock != "" && filepath.Clean(cSock) != filepath.Clean(*sock) {
+		fmt.Fprintf(os.Stderr, "aits-oracle %s restricted container socket on unix://%s (0600)\n", Version, cSock)
+	}
 	if err := srv.Serve(ctx); err != nil {
 		fmt.Fprintf(os.Stderr, "server error: %v\n", err)
 		return 1
@@ -320,6 +339,7 @@ func cmdEvaluate(args []string) int {
 	kbDir := fs.String("kb-dir", "", "Optional KB directory (direct mode)")
 	toolManifest := fs.String("tool-manifest", "", "Optional build-time tool manifest JSON path (direct mode)")
 	auditLog := fs.String("audit-log", "", "Optional JSONL audit log path (direct mode)")
+	resolveDNS := fs.Bool("resolve-dns", false, "Enable pre-flight DNS-to-CIDR scope resolution (direct mode)")
 	interactive := fs.Bool("interactive", false, "Prompt interactively on ASK verdict for human callers")
 	nonInteractive := fs.Bool("non-interactive", false, "Strictly fail-closed on ASK verdict without prompting")
 	asJSON := fs.Bool("json", false, "Output JSON (also automatic when stdout is not a TTY)")
@@ -371,6 +391,9 @@ func cmdEvaluate(args []string) int {
 		r, roeErr := roe.LoadFile(rp)
 		ev := eval.NewEvaluator(r, roeErr, idx)
 		ev.AuditLogPath = *auditLog
+		if *resolveDNS {
+			ev.ResolveDNS = true
+		}
 		if r != nil && r.Judge != nil && r.Judge.Enabled {
 			jc, err := judge.NewClient(judgeConfigFromRoE(r))
 			if err != nil {
@@ -1007,6 +1030,54 @@ func cmdApprovals(args []string) int {
 		fmt.Fprintf(os.Stderr, "unknown approvals action %q (expected ls, approve <id>, or deny <id>)\n", action)
 		return 1
 	}
+}
+
+func cmdHalt(args []string) int {
+	return runHaltCommand(args, true)
+}
+
+func cmdResume(args []string) int {
+	return runHaltCommand(args, false)
+}
+
+func runHaltCommand(args []string, halted bool) int {
+	name := "resume"
+	if halted {
+		name = "halt"
+	}
+	fs := flag.NewFlagSet(name, flag.ContinueOnError)
+	sock := fs.String("socket", server.DefaultSocketPath(), "Unix domain socket path")
+	var reason *string
+	if halted {
+		reason = fs.String("reason", "", "Reason for engaging global emergency halt")
+	}
+	asJSON := fs.Bool("json", false, "Output JSON (also automatic when stdout is not a TTY)")
+	if err := fs.Parse(args); err != nil {
+		return 1
+	}
+
+	reasonVal := ""
+	if halted && reason != nil {
+		reasonVal = strings.TrimSpace(*reason)
+		if reasonVal == "" && fs.NArg() > 0 {
+			reasonVal = strings.TrimSpace(strings.Join(fs.Args(), " "))
+		}
+	}
+
+	client := server.NewClient(*sock, 3*time.Second)
+	st, err := client.SetHalt(context.Background(), halted, reasonVal)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		return 1
+	}
+	if *asJSON || !tui.IsTTY(os.Stdout) {
+		enc := json.NewEncoder(os.Stdout)
+		enc.SetIndent("", "  ")
+		_ = enc.Encode(st)
+		return 0
+	}
+	fmt.Print(formatStatusTTY(*st, termWidth(), tui.DetectTheme(os.Stdout)))
+	return 0
 }
 
 func readTextInput(flagVal string, positional []string) (string, error) {

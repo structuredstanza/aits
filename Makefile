@@ -161,6 +161,7 @@ lint-scripts: ## Validate shell scripts syntax with bash -n (and zsh -n if insta
 		"$(WORKSTATION_DIR)/images/base/entrypoint.sh" \
 		"$(WORKSTATION_DIR)/images/base/aits-topbar" \
 		"$(WORKSTATION_DIR)/images/base/aits-net" \
+		"$(WORKSTATION_DIR)/images/base/aits-skew" \
 		"$(WORKSTATION_DIR)/images/scripts/resources-sync.sh" \
 		"$(WORKSTATION_DIR)/images/scripts/smoke-test.sh" \
 		"$(SENTINEL_DIR)/hooks/sentinel.bash" \

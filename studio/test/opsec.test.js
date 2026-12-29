@@ -874,3 +874,97 @@ test('BenchCore includes tool/guardrail history, bridges Oracle ASK queue, notif
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('OpsecClient.setHalt and BenchCore toggleHalt sync halted state, call kill_all_jobs, and resume', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aits-bench-halt-'));
+  let halted = false;
+  let haltReason = '';
+  const haltCalls = [];
+
+  const srv = await startMockUdsServer((req, body, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.url === '/v1/halt' && req.method === 'POST') {
+      haltCalls.push(body);
+      halted = Boolean(body.halted);
+      haltReason = body.reason || '';
+      res.end(JSON.stringify({ ok: true, halted, halt_reason: haltReason }));
+      return;
+    }
+    if (req.url === '/v1/status' && req.method === 'GET') {
+      res.end(JSON.stringify({
+        status: 'ok',
+        oracle_enabled: true,
+        posture: 'stealth',
+        vpn_ok: true,
+        kb_rule_count: 10,
+        judge_enabled: false,
+        roe_loaded: true,
+        halted,
+        halt_reason: haltReason
+      }));
+      return;
+    }
+    if (req.url && req.url.startsWith('/v1/approvals?status=pending') && req.method === 'GET') {
+      res.end(JSON.stringify({ approvals: [] }));
+      return;
+    }
+    res.end('{}');
+  });
+
+  try {
+    const client = new OpsecClient({ socketPath: srv.socketPath });
+    const directRes = await client.setHalt(true, 'direct test halt');
+    assert.equal(directRes.halted, true);
+    assert.deepEqual(haltCalls[0], { halted: true, reason: 'direct test halt' });
+
+    await client.setHalt(false, '');
+    assert.deepEqual(haltCalls[1], { halted: false, reason: '' });
+
+    const mcpCalls = [];
+    const emitted = [];
+    const core = new BenchCore({
+      aitsHome: tmpDir,
+      storageDir: tmpDir,
+      opsecClient: client,
+      listContainers: async () => [],
+      mcpBridge: {
+        isRunning: true,
+        callTool: async (name, args) => {
+          mcpCalls.push({ name, args });
+          return { killed: 3 };
+        }
+      },
+      onEmit: (m) => emitted.push(m)
+    });
+
+    // Activate emergency halt
+    await core.handleMessage({ type: 'toggleHalt', halted: true, reason: 'operator emergency halt' });
+    assert.deepEqual(haltCalls[2], { halted: true, reason: 'operator emergency halt' });
+    assert.deepEqual(mcpCalls, [{ name: 'kill_all_jobs', args: {} }]);
+
+    const haltSnap = core.buildStateSnapshot();
+    assert.equal(haltSnap.oracle.halted, true);
+    assert.equal(haltSnap.oracle.haltReason, 'operator emergency halt');
+    assert.match(core.notice, /HALT/i);
+    assert.match(core.notice, /KILLED 3 JOB/i);
+
+    // Resume from halt
+    await core.handleMessage({ type: 'toggleHalt', halted: false });
+    assert.deepEqual(haltCalls[3], { halted: false, reason: '' });
+    const resumeSnap = core.buildStateSnapshot();
+    assert.equal(resumeSnap.oracle.halted, false);
+    assert.equal(resumeSnap.oracle.haltReason, '');
+    assert.match(core.notice, /RESUMED/i);
+
+    // If bridge is not started, toggleHalt must skip kill_all_jobs cleanly
+    const mcpCallsBefore = mcpCalls.length;
+    core.mcpBridge.isRunning = false;
+    await core.handleMessage({ type: 'toggleHalt', halted: true });
+    assert.equal(mcpCalls.length, mcpCallsBefore, 'unstarted mcpBridge must not be spawned on toggleHalt');
+    assert.equal(core.buildStateSnapshot().oracle.halted, true);
+    assert.equal(core.buildStateSnapshot().oracle.haltReason, 'operator halt from AITS Bench');
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -438,6 +438,17 @@ class MCPBridge extends EventEmitter {
   }
 
   /**
+   * Calls an arbitrary MCP tool by name with JSON arguments.
+   * @param {string} name
+   * @param {Record<string, any>} [args]
+   * @param {number} [timeoutMs]
+   * @returns {Promise<any>}
+   */
+  async callTool(name, args = {}, timeoutMs) {
+    return this._callTool(name, args || {}, timeoutMs);
+  }
+
+  /**
    * @param {string} name
    * @param {Record<string, any>} args
    * @param {number} [timeoutMs]

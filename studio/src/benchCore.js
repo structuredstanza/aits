@@ -31,6 +31,8 @@ function applyOracleStatus(state, st) {
   state.runtimeNoiseScore = typeof st.runtime_noise_score === 'number' ? st.runtime_noise_score : 0;
   state.runtimeAlerts = Array.isArray(st.runtime_alerts) ? st.runtime_alerts : [];
   state.pendingApprovals = typeof st.pending_approvals === 'number' ? st.pending_approvals : 0;
+  state.halted = Boolean(st.halted);
+  state.haltReason = typeof st.halt_reason === 'string' ? st.halt_reason : '';
 }
 
 /**
@@ -231,7 +233,9 @@ class BenchCore {
       runtimeContainers: 0,
       runtimeNoiseScore: 0,
       runtimeAlerts: [],
-      pendingApprovals: 0
+      pendingApprovals: 0,
+      halted: false,
+      haltReason: ''
     };
 
     this.llmRouter = opts.llmRouter || new LLMRouter({
@@ -542,6 +546,8 @@ class BenchCore {
         runtimeNoiseScore: this.oracleState.runtimeNoiseScore,
         runtimeAlerts: this.oracleState.runtimeAlerts,
         pendingApprovals: this.oracleState.pendingApprovals,
+        halted: Boolean(this.oracleState.halted),
+        haltReason: this.oracleState.haltReason || '',
         socketPath: (this.opsecClient && this.opsecClient.socketPath) || ''
       },
       notice: this.notice
@@ -887,6 +893,74 @@ class BenchCore {
         }
         await this.syncOracleStatus();
         this.postState(sink);
+        return;
+      }
+
+      case 'toggleHalt': {
+        const oracleConfigured = Boolean(
+          this.opsecClient &&
+          (typeof this.opsecClient.isConfigured !== 'function' || this.opsecClient.isConfigured())
+        );
+
+        if (msg.halted === true) {
+          const reason = typeof msg.reason === 'string' && msg.reason.trim()
+            ? msg.reason.trim()
+            : 'operator halt from AITS Bench';
+          let haltErr = '';
+          if (oracleConfigured && typeof this.opsecClient.setHalt === 'function') {
+            try {
+              await this.opsecClient.setHalt(true, reason);
+            } catch (err) {
+              haltErr = err && err.message ? err.message : String(err);
+            }
+          }
+          this.oracleState.halted = true;
+          this.oracleState.haltReason = reason;
+
+          let killedCount = null;
+          const bridgeStarted = Boolean(
+            this.mcpBridge &&
+            typeof this.mcpBridge.callTool === 'function' &&
+            (typeof this.mcpBridge.isRunning !== 'boolean' || this.mcpBridge.isRunning)
+          );
+          if (bridgeStarted) {
+            try {
+              const res = await this.mcpBridge.callTool('kill_all_jobs', {});
+              if (res && typeof res.killed === 'number') {
+                killedCount = res.killed;
+              }
+            } catch (_) {
+              // Best-effort emergency stop of running MCP background jobs
+            }
+          }
+
+          await this.syncOracleStatus();
+          const jobSuffix = killedCount !== null ? ` · KILLED ${killedCount} JOB(S)` : '';
+          this.notice = haltErr
+            ? `HALT ACTIVE (ORACLE ERR: ${haltErr})${jobSuffix}`
+            : `EMERGENCY HALT ACTIVE · ${reason}${jobSuffix}`;
+          this.postState(sink);
+          return;
+        }
+
+        if (msg.halted === false) {
+          let resumeErr = '';
+          if (oracleConfigured && typeof this.opsecClient.setHalt === 'function') {
+            try {
+              await this.opsecClient.setHalt(false, '');
+            } catch (err) {
+              resumeErr = err && err.message ? err.message : String(err);
+            }
+          }
+          if (!resumeErr) {
+            this.oracleState.halted = false;
+            this.oracleState.haltReason = '';
+          }
+          await this.syncOracleStatus();
+          this.notice = resumeErr ? `RESUME ERROR: ${resumeErr}` : 'HALT CLEARED · OPERATIONS RESUMED';
+          this.postState(sink);
+          return;
+        }
         return;
       }
 

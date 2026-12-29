@@ -5,6 +5,8 @@ import (
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
+	"net"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -26,6 +28,17 @@ var HostEnvVars = []string{
 	"DC_IP",
 	"ROLE",
 	"AITS_HOST_ID",
+}
+
+// PivotEnvVars lists the shell environment variables managed for pivots and Kerberos.
+var PivotEnvVars = []string{
+	"AITS_PIVOT",
+	"AITS_PIVOT_KIND",
+	"AITS_SOCKS_ADDR",
+	"AITS_PIVOT_IFACE",
+	"AITS_PIVOT_TARGET",
+	"PROXYCHAINS_CONF_FILE",
+	"KRB5CCNAME",
 }
 
 // ShellQuote wraps s in POSIX/zsh-safe single quotes so no command substitution,
@@ -116,8 +129,90 @@ func isDCRole(role string) bool {
 	return false
 }
 
+// ExportPivotShell returns POSIX/zsh-safe export statements for a pivot and optional
+// proxychains config path and KRB5CCNAME.
+func ExportPivotShell(p Pivot, proxychainsPath string) string {
+	return exportPivotShellWith(p, proxychainsPath, false)
+}
+
+// ExportPivotShellFish returns Fish-safe `set -gx` statements for a pivot.
+func ExportPivotShellFish(p Pivot, proxychainsPath string) string {
+	return exportPivotShellWith(p, proxychainsPath, true)
+}
+
+func exportPivotShellWith(p Pivot, proxychainsPath string, fish bool) string {
+	var b strings.Builder
+	writeVar := func(k, v string) {
+		if fish {
+			fmt.Fprintf(&b, "set -gx %s %s\n", k, FishQuote(v))
+		} else {
+			fmt.Fprintf(&b, "export %s=%s\n", k, ShellQuote(v))
+		}
+	}
+	writeVar("AITS_PIVOT", p.Name)
+	writeVar("AITS_PIVOT_KIND", p.Kind)
+	writeVar("AITS_SOCKS_ADDR", p.ListenAddr)
+	writeVar("AITS_PIVOT_IFACE", p.Interface)
+	writeVar("AITS_PIVOT_TARGET", p.TargetCIDR)
+	if proxychainsPath != "" {
+		writeVar("PROXYCHAINS_CONF_FILE", proxychainsPath)
+	}
+	if p.Krb5CCName != "" {
+		writeVar("KRB5CCNAME", p.Krb5CCName)
+	}
+	return b.String()
+}
+
+// ExportProxychainsConf renders a proxychains4.conf containing socks5/socks4/http
+// proxy pivots with valid ListenAddr host:port entries.
+func ExportProxychainsConf(pivots []Pivot) string {
+	var b strings.Builder
+	b.WriteString("strict_chain\n")
+	b.WriteString("proxy_dns\n")
+	b.WriteString("tcp_read_time_out 15000\n")
+	b.WriteString("tcp_connect_time_out 8000\n\n")
+	b.WriteString("[ProxyList]\n")
+	for _, p := range pivots {
+		kind := strings.ToLower(strings.TrimSpace(p.Kind))
+		if kind != "socks5" && kind != "socks4" && kind != "http" {
+			continue
+		}
+		host, port, ok := parseProxyListenAddr(p.ListenAddr)
+		if !ok {
+			continue
+		}
+		fmt.Fprintf(&b, "%s %s %s\n", kind, host, port)
+	}
+	return b.String()
+}
+
+func parseProxyListenAddr(addr string) (host, port string, ok bool) {
+	addr = strings.TrimSpace(addr)
+	if addr == "" {
+		return "", "", false
+	}
+	h, p, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", "", false
+	}
+	h = sanitizeHostsToken(h)
+	if h == "" {
+		h = "127.0.0.1"
+	}
+	pn, err := strconv.Atoi(p)
+	if err != nil || pn < 1 || pn > 65535 {
+		return "", "", false
+	}
+	return h, strconv.Itoa(pn), true
+}
+
+// UnsetShell is an alias for FormatUnset for POSIX/zsh-safe unset statements.
+func UnsetShell(scope string) (string, error) {
+	return FormatUnset(scope)
+}
+
 // FormatUnset returns POSIX/zsh-safe unset statements for the given scope
-// ("creds", "hosts", or "" / "all" for both).
+// ("creds", "hosts", "pivots", or "" / "all" for all).
 func FormatUnset(scope string) (string, error) {
 	return formatUnsetWith(scope, false)
 }
@@ -137,13 +232,16 @@ func formatUnsetWith(scope string, fish bool) (string, error) {
 		return prefix + strings.Join(CredEnvVars, " ") + "\n", nil
 	case "hosts", "host":
 		return prefix + strings.Join(HostEnvVars, " ") + "\n", nil
+	case "pivots", "pivot":
+		return prefix + strings.Join(PivotEnvVars, " ") + "\n", nil
 	case "", "all":
-		all := make([]string, 0, len(CredEnvVars)+len(HostEnvVars))
+		all := make([]string, 0, len(CredEnvVars)+len(HostEnvVars)+len(PivotEnvVars))
 		all = append(all, CredEnvVars...)
 		all = append(all, HostEnvVars...)
+		all = append(all, PivotEnvVars...)
 		return prefix + strings.Join(all, " ") + "\n", nil
 	default:
-		return "", fmt.Errorf("unknown unset scope %q (expected creds, hosts, or all)", scope)
+		return "", fmt.Errorf("unknown unset scope %q (expected creds, hosts, pivots, or all)", scope)
 	}
 }
 
@@ -165,6 +263,18 @@ func ExportHostsJSON(hosts []Host) ([]byte, error) {
 		hosts = []Host{}
 	}
 	b, err := json.MarshalIndent(hosts, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(b, '\n'), nil
+}
+
+// ExportPivotsJSON marshals pivots as indented JSON.
+func ExportPivotsJSON(pivots []Pivot) ([]byte, error) {
+	if pivots == nil {
+		pivots = []Pivot{}
+	}
+	b, err := json.MarshalIndent(pivots, "", "  ")
 	if err != nil {
 		return nil, err
 	}

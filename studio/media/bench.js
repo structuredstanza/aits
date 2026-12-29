@@ -26,7 +26,7 @@
     sessionTaints: {},
     oracleApprovals: [],
     customizations: { rules: 0, skills: 0, hasBrief: false, hooks: 0 },
-    oracle: { configured: false, enabled: true, judgeEnabled: false, posture: 'STANDALONE', noiseScore: 0, coverageStatus: 'STANDALONE', pendingApprovals: 0 },
+    oracle: { configured: false, enabled: true, judgeEnabled: false, posture: 'STANDALONE', noiseScore: 0, coverageStatus: 'STANDALONE', pendingApprovals: 0, halted: false, haltReason: '' },
     atlasResults: [],
     atlasDocument: null,
     notice: ''
@@ -59,6 +59,7 @@
     statusTargets: /** @type {HTMLElement | null} */ (document.getElementById('status-targets')),
     statusCustomizations: /** @type {HTMLElement} */ (document.getElementById('status-customizations')),
     oraclePosture: /** @type {HTMLElement | null} */ (document.getElementById('oracle-posture')),
+    btnHaltToggle: /** @type {HTMLButtonElement | null} */ (document.getElementById('btn-halt-toggle')),
     oracleNoiseLabel: /** @type {HTMLElement | null} */ (document.getElementById('oracle-noise-label')),
     oracleNoiseBar: /** @type {HTMLProgressElement | null} */ (document.getElementById('oracle-noise-bar')),
     oracleCoverage: /** @type {HTMLElement | null} */ (document.getElementById('oracle-coverage')),
@@ -303,6 +304,7 @@
 
   function renderOracleStatus() {
     const o = appState.oracle || {};
+    const halted = Boolean(o.halted);
     const posture = o.configured ? (o.enabled === false ? 'OFF' : (o.posture || 'ACTIVE')) : 'STANDALONE';
     const noise = Math.max(0, Math.min(100, Number(o.noiseScore || 0)));
     const cov = o.coverageStatus || (o.configured ? 'READY' : 'STANDALONE');
@@ -313,14 +315,28 @@
       const hasRtAlerts = active && Array.isArray(o.runtimeAlerts) && o.runtimeAlerts.length > 0;
       const pendingAskCount = active ? Number(o.pendingApprovals || 0) : 0;
       const pendingAsk = pendingAskCount > 0 ? ` · ASK:${pendingAskCount}` : '';
-      els.oraclePosture.textContent = `ORACLE: ${String(posture).toUpperCase()}${hasRtAlerts ? ` · RT:${o.runtimeAlerts.length}!` : ''}${pendingAsk}`;
-      els.oraclePosture.title = hasRtAlerts
-        ? o.runtimeAlerts.join('\n')
-        : (o.runtimeContainers > 0 ? `Runtime containers: ${o.runtimeContainers} (noise=${o.runtimeNoiseScore || 0})` : '');
-      const badgeClass = hasRtAlerts
-        ? 'oracle-badge-danger'
-        : (pendingAskCount > 0 ? 'oracle-badge-warn' : (active ? 'oracle-badge-on' : 'oracle-badge-off'));
-      els.oraclePosture.className = `status-pill ${badgeClass}`;
+      if (halted) {
+        els.oraclePosture.textContent = 'ORACLE: HALTED';
+        els.oraclePosture.title = o.haltReason ? `HALTED: ${o.haltReason}` : 'Emergency HALT active';
+        els.oraclePosture.className = 'status-pill oracle-badge-danger';
+      } else {
+        els.oraclePosture.textContent = `ORACLE: ${String(posture).toUpperCase()}${hasRtAlerts ? ` · RT:${o.runtimeAlerts.length}!` : ''}${pendingAsk}`;
+        els.oraclePosture.title = hasRtAlerts
+          ? o.runtimeAlerts.join('\n')
+          : (o.runtimeContainers > 0 ? `Runtime containers: ${o.runtimeContainers} (noise=${o.runtimeNoiseScore || 0})` : '');
+        const badgeClass = hasRtAlerts
+          ? 'oracle-badge-danger'
+          : (pendingAskCount > 0 ? 'oracle-badge-warn' : (active ? 'oracle-badge-on' : 'oracle-badge-off'));
+        els.oraclePosture.className = `status-pill ${badgeClass}`;
+      }
+    }
+    if (els.btnHaltToggle) {
+      els.btnHaltToggle.textContent = halted ? 'RESUME' : 'HALT';
+      els.btnHaltToggle.className = halted ? 'btn-compact btn-halt-active' : 'btn-compact btn-halt';
+      els.btnHaltToggle.title = halted
+        ? `Resume operations (${o.haltReason || 'operator halt'})`
+        : 'Emergency HALT: block Oracle evaluations and kill running MCP jobs';
+      els.btnHaltToggle.setAttribute('aria-pressed', halted ? 'true' : 'false');
     }
     if (els.oracleNoiseLabel) {
       els.oracleNoiseLabel.textContent = `NOISE: ${noise}`;
@@ -341,6 +357,7 @@
     const noticeText = appState.notice || 'READY · ZERO TELEMETRY';
     els.statusNotice.textContent = noticeText;
     els.statusNotice.title = noticeText;
+    els.statusNotice.classList.toggle('notice-halted', halted);
   }
 
   function renderOracleApprovals() {
@@ -1353,6 +1370,23 @@
   els.btnRefresh.addEventListener('click', () => {
     vscode.postMessage({ type: 'refreshContainers' });
   });
+
+  if (els.btnHaltToggle) {
+    els.btnHaltToggle.addEventListener('click', () => {
+      const halted = Boolean(appState.oracle && appState.oracle.halted);
+      if (halted) {
+        vscode.postMessage({ type: 'toggleHalt', halted: false });
+        return;
+      }
+      requestConfirm(
+        'EMERGENCY HALT',
+        'Activate emergency HALT? This blocks new Oracle executions and terminates all running MCP background jobs.',
+        () => {
+          vscode.postMessage({ type: 'toggleHalt', halted: true, reason: 'operator emergency halt' });
+        }
+      );
+    });
+  }
 
   els.btnTmapRefresh.addEventListener('click', () => {
     vscode.postMessage({ type: 'refreshTargetMap' });

@@ -428,3 +428,144 @@ func TestServer_ApprovalsRoundTripAndStatusCount(t *testing.T) {
 		t.Fatalf("Serve: %v", err)
 	}
 }
+
+func TestServer_HaltEndpointAndRestrictedContainerSocket(t *testing.T) {
+	dir := t.TempDir()
+	hostSock := filepath.Join(dir, "opsec.sock")
+	containerSock := DefaultContainerSocketPath(hostSock)
+	if containerSock != filepath.Join(dir, "opsec-container.sock") {
+		t.Fatalf("unexpected DefaultContainerSocketPath: %q", containerSock)
+	}
+
+	loudYAML := strings.Replace(roe.Template("trust-boundary"), "posture: stealth", "posture: loud", 1)
+	r, err := roe.Parse([]byte(loudYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := eval.NewEvaluator(r, nil, nil)
+	ev.VPN = alwaysUpVPN{}
+	ev.Now = func() time.Time { return time.Date(2026, 12, 9, 11, 0, 0, 0, time.UTC) }
+
+	sc, err := scrub.New(scrub.Options{RoE: r, MapPath: filepath.Join(dir, "map.json")})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	srv := NewServer(hostSock, "0.1.0-test", ev, sc, nil)
+	srv.ContainerSocketPath = containerSock
+	if err := srv.Listen(); err != nil {
+		t.Fatalf("Listen: %v", err)
+	}
+
+	// Verify both sockets exist with 0600 perms.
+	for _, p := range []string{hostSock, containerSock} {
+		fi, err := os.Stat(p)
+		if err != nil {
+			t.Fatalf("stat %s: %v", p, err)
+		}
+		if fi.Mode().Perm() != 0o600 {
+			t.Fatalf("%s perms = %o, want 0600", p, fi.Mode().Perm())
+		}
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- srv.Serve(ctx) }()
+
+	hostClient := NewClient(hostSock, 2*time.Second)
+	containerClient := NewClient(containerSock, 2*time.Second)
+
+	// Allowed endpoints on restricted container socket return 200.
+	if st, err := containerClient.Status(ctx); err != nil || !st.RoELoaded {
+		t.Fatalf("container /v1/status failed: st=%+v err=%v", st, err)
+	}
+	if _, err := containerClient.Telemetry(ctx); err != nil {
+		t.Fatalf("container /v1/telemetry failed: %v", err)
+	}
+	if _, err := containerClient.ListApprovals(ctx, ""); err != nil {
+		t.Fatalf("container /v1/approvals failed: %v", err)
+	}
+	if matches, err := containerClient.KBSearch(ctx, "psexec", 3); err != nil || len(matches) == 0 {
+		t.Fatalf("container /v1/kb/search failed: matches=%d err=%v", len(matches), err)
+	}
+	evResp := containerClient.Evaluate(ctx, eval.Request{Caller: "agent", Command: "nmap -sS -T2 10.10.20.14"})
+	if evResp.Verdict != eval.VerdictAllow {
+		t.Fatalf("container /v1/evaluate expected ALLOW, got %+v", evResp)
+	}
+	scrResp := containerClient.Screen(ctx, judge.HeadPromptInjection, "PORT 80/tcp open http")
+	if scrResp.Verdict != eval.VerdictAllow {
+		t.Fatalf("container /v1/screen expected ALLOW, got %+v", scrResp)
+	}
+	if scrubRes := containerClient.Scrub(ctx, "target 10.10.20.14"); scrubRes.Blocked {
+		t.Fatalf("container /v1/scrub unexpected block: %+v", scrubRes)
+	}
+
+	// Privileged host-only endpoints MUST return 403 Forbidden on container socket.
+	privileged := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/v1/config", `{"oracle_enabled":false}`},
+		{http.MethodPost, "/v1/rehydrate", `{"text":"hello"}`},
+		{http.MethodPost, "/v1/approvals/decide", `{"decision_id":"dec-1","decision":"approve"}`},
+		{http.MethodPost, "/v1/halt", `{"halted":true,"reason":"test"}`},
+	}
+	for _, tc := range privileged {
+		req, err := http.NewRequestWithContext(ctx, tc.method, "http://unix"+tc.path, strings.NewReader(tc.body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := containerClient.HTTP.Do(req)
+		if err != nil {
+			t.Fatalf("%s on container socket failed: %v", tc.path, err)
+		}
+		var errBody map[string]string
+		_ = json.NewDecoder(resp.Body).Decode(&errBody)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("%s on container socket returned %d, want 403", tc.path, resp.StatusCode)
+		}
+		if errBody["error"] != "forbidden on restricted container socket" {
+			t.Fatalf("%s on container socket unexpected error payload: %+v", tc.path, errBody)
+		}
+	}
+
+	// Host socket POST /v1/halt activates global halt; reflected in status and evaluate.
+	stHalt, err := hostClient.SetHalt(ctx, true, "emergency containment")
+	if err != nil {
+		t.Fatalf("host SetHalt(true) failed: %v", err)
+	}
+	if !stHalt.Halted || stHalt.HaltReason != "emergency containment" {
+		t.Fatalf("unexpected halted status: %+v", stHalt)
+	}
+	haltedEval := containerClient.Evaluate(ctx, eval.Request{Caller: "agent", Command: "nmap -sS -T2 10.10.20.14"})
+	if haltedEval.Verdict != eval.VerdictDeny || haltedEval.Stage != "panic_halt" {
+		t.Fatalf("expected panic_halt DENY while halted, got %+v", haltedEval)
+	}
+
+	// Host socket POST /v1/halt (halted=false) resumes normal operation.
+	stResumed, err := hostClient.SetHalt(ctx, false, "")
+	if err != nil {
+		t.Fatalf("host SetHalt(false) failed: %v", err)
+	}
+	if stResumed.Halted || stResumed.HaltReason != "" {
+		t.Fatalf("expected cleared halt status, got %+v", stResumed)
+	}
+	okEval := containerClient.Evaluate(ctx, eval.Request{Caller: "agent", Command: "nmap -sS -T2 10.10.20.14"})
+	if okEval.Verdict != eval.VerdictAllow {
+		t.Fatalf("expected ALLOW after resume, got %+v", okEval)
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("Serve: %v", err)
+	}
+	for _, p := range []string{hostSock, containerSock} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be removed on shutdown, stat err=%v", p, err)
+		}
+	}
+}

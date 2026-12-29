@@ -145,6 +145,7 @@ RUN mkdir -p \
 COPY workstation/images/base/entrypoint.sh /usr/local/bin/aits-entrypoint.sh
 COPY workstation/images/base/aits-topbar /usr/local/bin/aits-topbar
 COPY workstation/images/base/aits-net /usr/local/bin/aits-net
+COPY workstation/images/base/aits-skew /usr/local/bin/aits-skew
 COPY workstation/images/base/zshrc /etc/aits/zshrc
 COPY workstation/images/base/config.fish /etc/aits/config.fish
 COPY workstation/images/base/fish_history.seed /etc/aits/fish_history.seed
@@ -154,7 +155,7 @@ COPY sentinel/hooks/sentinel.zsh /etc/aits/sentinel.zsh
 COPY sentinel/hooks/sentinel.bash /etc/aits/sentinel.bash
 COPY sentinel/profiles/default-triggers.yml /etc/aits/default-triggers.yml
 
-RUN chmod 0755 /usr/local/bin/aits-entrypoint.sh /usr/local/bin/aits-topbar /usr/local/bin/aits-net \
+RUN chmod 0755 /usr/local/bin/aits-entrypoint.sh /usr/local/bin/aits-topbar /usr/local/bin/aits-net /usr/local/bin/aits-skew \
     && chmod 0644 /etc/aits/sentinel.zsh /etc/aits/sentinel.bash /etc/aits/default-triggers.yml \
     && chmod 0644 /etc/fish/completions/*.fish \
     && printf 'export PATH="/opt/tools/bin:$PATH"\n' > /etc/profile.d/aits-path.sh \

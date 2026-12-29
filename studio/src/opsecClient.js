@@ -307,6 +307,19 @@ class OpsecClient {
       operator_reason: operatorReason
     });
   }
+
+  /**
+   * Calls POST /v1/halt to activate or clear emergency HALT mode.
+   * @param {boolean} halted
+   * @param {string} [reason]
+   * @returns {Promise<any>}
+   */
+  async setHalt(halted, reason = '') {
+    return this._request('POST', '/v1/halt', {
+      halted: Boolean(halted),
+      reason: String(reason || '')
+    });
+  }
 }
 
 module.exports = {

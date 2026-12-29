@@ -257,6 +257,9 @@ func formatStatusTTY(st server.StatusResponse, width int, theme tui.Theme) strin
 		statusKind = "ok"
 	}
 	switch {
+	case st.Halted:
+		statusLabel = "HALTED"
+		statusKind = "err"
 	case !st.OracleEnabled:
 		statusLabel = "OFF"
 		statusKind = "warn"
@@ -276,6 +279,13 @@ func formatStatusTTY(st server.StatusResponse, width int, theme tui.Theme) strin
 	lines = append(lines, tui.Rule(width, theme))
 
 	lines = append(lines, tui.KVLine("status", st.Status, keyW, width, theme))
+	if st.Halted {
+		hr := strings.TrimSpace(st.HaltReason)
+		if hr == "" {
+			hr = "operator emergency stop"
+		}
+		lines = append(lines, tui.KVLine("halt_reason", theme.Err(hr), keyW, width, theme))
+	}
 	oracleVal := theme.Ok("on")
 	if !st.OracleEnabled {
 		oracleVal = theme.Err("off (bypassed)")
@@ -1291,6 +1301,9 @@ func (s *oracleTUIState) render(width, maxRows int, theme tui.Theme) []string {
 	meter := tui.NoiseMeter(lastNoise, thresh, 10, theme)
 
 	var badges []string
+	if s.statusErr == nil && s.status != nil && s.status.Halted {
+		badges = append(badges, theme.Badge("HALTED", "err"))
+	}
 	if s.approvalsView {
 		badges = append(badges, theme.Badge("[PENDING]", "warn"))
 	} else if s.verdictFilter != "" {

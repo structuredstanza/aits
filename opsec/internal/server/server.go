@@ -42,6 +42,14 @@ func DefaultSocketPath() string {
 	return filepath.Join(home, ".aits", "opsec.sock")
 }
 
+// DefaultContainerSocketPath returns the restricted container UDS path alongside hostSocket.
+func DefaultContainerSocketPath(hostSocket string) string {
+	if strings.TrimSpace(hostSocket) == "" {
+		hostSocket = DefaultSocketPath()
+	}
+	return filepath.Join(filepath.Dir(hostSocket), "opsec-container.sock")
+}
+
 // TextRequest is used for /v1/scrub and /v1/rehydrate.
 type TextRequest struct {
 	Text string `json:"text"`
@@ -74,6 +82,12 @@ type ScreenRequest struct {
 type ConfigRequest struct {
 	OracleEnabled *bool `json:"oracle_enabled,omitempty"`
 	JudgeEnabled  *bool `json:"judge_enabled,omitempty"`
+}
+
+// HaltRequest is accepted by POST /v1/halt.
+type HaltRequest struct {
+	Halted bool   `json:"halted"`
+	Reason string `json:"reason,omitempty"`
 }
 
 // TelemetryResponse is returned by GET /v1/telemetry.
@@ -123,19 +137,24 @@ type StatusResponse struct {
 	RuntimeNoiseScore int      `json:"runtime_noise_score,omitempty"`
 	RuntimeAlerts     []string `json:"runtime_alerts,omitempty"`
 	PendingApprovals  int      `json:"pending_approvals,omitempty"`
+	Halted            bool     `json:"halted,omitempty"`
+	HaltReason        string   `json:"halt_reason,omitempty"`
 }
 
 // Server is the local-only Unix Domain Socket HTTP/JSON daemon (zero TCP exposure).
 type Server struct {
-	SocketPath string
-	Version    string
-	Evaluator  *eval.Evaluator
-	Scrubber   *scrub.Scrubber
-	KB         *kb.Index
-	Telemetry  *telemetry.Collector
+	SocketPath          string
+	ContainerSocketPath string
+	Version             string
+	Evaluator           *eval.Evaluator
+	Scrubber            *scrub.Scrubber
+	KB                  *kb.Index
+	Telemetry           *telemetry.Collector
 
-	httpServer *http.Server
-	listener   net.Listener
+	httpServer          *http.Server
+	listener            net.Listener
+	containerHTTPServer *http.Server
+	containerListener   net.Listener
 }
 
 // NewServer constructs a UDS daemon with the given components.
@@ -167,6 +186,7 @@ func NewServer(socketPath, version string, ev *eval.Evaluator, sc *scrub.Scrubbe
 	mux.HandleFunc("/v1/evaluate", s.handleEvaluate)
 	mux.HandleFunc("/v1/screen", s.handleScreen)
 	mux.HandleFunc("/v1/config", s.handleConfig)
+	mux.HandleFunc("/v1/halt", s.handleHalt)
 	mux.HandleFunc("/v1/scrub", s.handleScrub)
 	mux.HandleFunc("/v1/rehydrate", s.handleRehydrate)
 	mux.HandleFunc("/v1/kb/search", s.handleKBSearch)
@@ -182,37 +202,83 @@ func NewServer(socketPath, version string, ev *eval.Evaluator, sc *scrub.Scrubbe
 		WriteTimeout:      15 * time.Second,
 		IdleTimeout:       60 * time.Second,
 	}
+
+	containerMux := http.NewServeMux()
+	containerMux.HandleFunc("/v1/status", s.handleStatus)
+	containerMux.HandleFunc("/v1/telemetry", s.handleTelemetry)
+	containerMux.HandleFunc("/v1/approvals", s.handleApprovals)
+	containerMux.HandleFunc("/v1/kb/search", s.handleKBSearch)
+	containerMux.HandleFunc("/v1/evaluate", s.handleEvaluate)
+	containerMux.HandleFunc("/v1/screen", s.handleScreen)
+	containerMux.HandleFunc("/v1/scrub", s.handleScrub)
+	containerMux.HandleFunc("/v1/config", handleContainerForbidden)
+	containerMux.HandleFunc("/v1/rehydrate", handleContainerForbidden)
+	containerMux.HandleFunc("/v1/approvals/decide", handleContainerForbidden)
+	containerMux.HandleFunc("/v1/halt", handleContainerForbidden)
+	containerMux.HandleFunc("/", handleContainerForbidden)
+
+	s.containerHTTPServer = &http.Server{
+		Handler:           containerMux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
 	return s
 }
 
-// Listen binds the Unix Domain Socket with strict 0600 permissions.
-func (s *Server) Listen() error {
-	dir := filepath.Dir(s.SocketPath)
+func handleContainerForbidden(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusForbidden, map[string]string{"error": "forbidden on restricted container socket"})
+}
+
+func listenUDS(socketPath string) (net.Listener, error) {
+	dir := filepath.Dir(socketPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return fmt.Errorf("create socket dir %s: %w", dir, err)
+		return nil, fmt.Errorf("create socket dir %s: %w", dir, err)
 	}
-	if fi, err := os.Lstat(s.SocketPath); err == nil {
+	if fi, err := os.Lstat(socketPath); err == nil {
 		if fi.IsDir() {
-			return fmt.Errorf("socket path %s is a directory", s.SocketPath)
+			return nil, fmt.Errorf("socket path %s is a directory", socketPath)
 		}
-		if err := os.Remove(s.SocketPath); err != nil {
-			return fmt.Errorf("remove stale socket %s: %w", s.SocketPath, err)
+		if err := os.Remove(socketPath); err != nil {
+			return nil, fmt.Errorf("remove stale socket %s: %w", socketPath, err)
 		}
 	}
-	ln, err := net.Listen("unix", s.SocketPath)
+	ln, err := net.Listen("unix", socketPath)
 	if err != nil {
-		return fmt.Errorf("listen unix %s: %w", s.SocketPath, err)
+		return nil, fmt.Errorf("listen unix %s: %w", socketPath, err)
 	}
-	if err := os.Chmod(s.SocketPath, 0o600); err != nil {
+	if err := os.Chmod(socketPath, 0o600); err != nil {
 		_ = ln.Close()
-		_ = os.Remove(s.SocketPath)
-		return fmt.Errorf("chmod 0600 %s: %w", s.SocketPath, err)
+		_ = os.Remove(socketPath)
+		return nil, fmt.Errorf("chmod 0600 %s: %w", socketPath, err)
+	}
+	return ln, nil
+}
+
+// Listen binds the host UDS (and optional restricted container UDS) with strict 0600 permissions.
+func (s *Server) Listen() error {
+	ln, err := listenUDS(s.SocketPath)
+	if err != nil {
+		return err
 	}
 	s.listener = ln
+
+	cSock := strings.TrimSpace(s.ContainerSocketPath)
+	if cSock != "" && filepath.Clean(cSock) != filepath.Clean(s.SocketPath) {
+		cLn, err := listenUDS(cSock)
+		if err != nil {
+			_ = ln.Close()
+			_ = os.Remove(s.SocketPath)
+			s.listener = nil
+			return err
+		}
+		s.containerListener = cLn
+	}
 	return nil
 }
 
-// Serve serves requests on the already-bound UDS listener until ctx is cancelled or Shutdown is called.
+// Serve serves requests on the bound UDS listener(s) until ctx is cancelled or Shutdown/Close is called.
 func (s *Server) Serve(ctx context.Context) error {
 	if s.listener == nil {
 		if err := s.Listen(); err != nil {
@@ -226,20 +292,49 @@ func (s *Server) Serve(ctx context.Context) error {
 		_ = s.Shutdown(shutCtx)
 	}()
 
-	err := s.httpServer.Serve(s.listener)
-	if errors.Is(err, http.ErrServerClosed) {
-		return nil
+	if s.containerListener == nil {
+		err := s.httpServer.Serve(s.listener)
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
 	}
-	return err
+
+	errCh := make(chan error, 2)
+	go func() { errCh <- s.httpServer.Serve(s.listener) }()
+	go func() { errCh <- s.containerHTTPServer.Serve(s.containerListener) }()
+
+	var firstErr error
+	for i := 0; i < 2; i++ {
+		if err := <-errCh; err != nil && !errors.Is(err, http.ErrServerClosed) && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
 }
 
-// Shutdown gracefully stops the HTTP server and removes the socket file.
+// Shutdown gracefully stops the HTTP server(s) and removes bound socket files.
 func (s *Server) Shutdown(ctx context.Context) error {
 	err := s.httpServer.Shutdown(ctx)
+	if s.containerListener != nil && s.containerHTTPServer != nil {
+		if cErr := s.containerHTTPServer.Shutdown(ctx); cErr != nil && err == nil {
+			err = cErr
+		}
+		if s.ContainerSocketPath != "" {
+			_ = os.Remove(s.ContainerSocketPath)
+		}
+	}
 	if s.SocketPath != "" {
 		_ = os.Remove(s.SocketPath)
 	}
 	return err
+}
+
+// Close shuts down the server(s) with a bounded timeout.
+func (s *Server) Close() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	return s.Shutdown(ctx)
 }
 
 func (s *Server) handleEvaluate(w http.ResponseWriter, r *http.Request) {
@@ -367,6 +462,22 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, s.currentStatus())
 }
 
+func (s *Server) handleHalt(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "POST required"})
+		return
+	}
+	var req HaltRequest
+	if err := decodeJSON(r.Body, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		return
+	}
+	if s.Evaluator != nil {
+		s.Evaluator.SetHalted(req.Halted, req.Reason)
+	}
+	writeJSON(w, http.StatusOK, s.currentStatus())
+}
+
 func (s *Server) currentStatus() StatusResponse {
 	st := StatusResponse{
 		Status:        "ok",
@@ -380,6 +491,10 @@ func (s *Server) currentStatus() StatusResponse {
 	if s.Evaluator != nil {
 		st.OracleEnabled = s.Evaluator.IsOracleEnabled()
 		st.BurstRate1m = s.Evaluator.BurstRate1m()
+		if halted, haltReason, _ := s.Evaluator.HaltState(); halted {
+			st.Halted = true
+			st.HaltReason = haltReason
+		}
 		if s.Evaluator.Judge != nil {
 			st.JudgeEnabled = s.Evaluator.Judge.Enabled()
 			st.JudgeLatencyMS = s.Evaluator.Judge.LastLatencyMS()
@@ -703,11 +818,20 @@ func (c *Client) Screen(ctx context.Context, head judge.Head, text string) eval.
 
 // SetConfig calls POST /v1/config over UDS to toggle oracle_enabled and/or judge_enabled.
 func (c *Client) SetConfig(ctx context.Context, req ConfigRequest) (*StatusResponse, error) {
-	raw, err := json.Marshal(req)
+	return c.postStatusEndpoint(ctx, "/v1/config", "config", req)
+}
+
+// SetHalt calls POST /v1/halt over UDS to engage or release the global emergency halt.
+func (c *Client) SetHalt(ctx context.Context, halted bool, reason string) (*StatusResponse, error) {
+	return c.postStatusEndpoint(ctx, "/v1/halt", "halt", HaltRequest{Halted: halted, Reason: reason})
+}
+
+func (c *Client) postStatusEndpoint(ctx context.Context, path, label string, payload any) (*StatusResponse, error) {
+	raw, err := json.Marshal(payload)
 	if err != nil {
 		return nil, err
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/v1/config", bytes.NewReader(raw))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix"+path, bytes.NewReader(raw))
 	if err != nil {
 		return nil, err
 	}
@@ -722,9 +846,9 @@ func (c *Client) SetConfig(ctx context.Context, req ConfigRequest) (*StatusRespo
 		var errBody map[string]string
 		_ = json.NewDecoder(io.LimitReader(resp.Body, maxBodyBytes)).Decode(&errBody)
 		if msg := errBody["error"]; msg != "" {
-			return nil, fmt.Errorf("config returned HTTP %d: %s", resp.StatusCode, msg)
+			return nil, fmt.Errorf("%s returned HTTP %d: %s", label, resp.StatusCode, msg)
 		}
-		return nil, fmt.Errorf("config returned HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("%s returned HTTP %d", label, resp.StatusCode)
 	}
 	var out StatusResponse
 	if err := json.NewDecoder(io.LimitReader(resp.Body, maxBodyBytes)).Decode(&out); err != nil {

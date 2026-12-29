@@ -336,29 +336,44 @@ func (jm *JobManager) KillJob(jobID string) error {
 	return nil
 }
 
-// Close kills all active background jobs cleanly on server exit.
-func (jm *JobManager) Close() {
-	jm.mu.Lock()
-	jm.closed = true
+// KillAll terminates all running background jobs and their process groups cleanly,
+// returning the number of terminated jobs.
+func (jm *JobManager) KillAll() int {
+	jm.mu.RLock()
 	jobs := make([]*backgroundJob, 0, len(jm.jobs))
 	for _, j := range jm.jobs {
 		jobs = append(jobs, j)
 	}
-	jm.mu.Unlock()
+	jm.mu.RUnlock()
 
+	killed := 0
 	for _, j := range jobs {
 		j.mu.Lock()
-		if j.state == JobRunning {
+		if j.state == JobRunning && !j.killed {
 			j.killed = true
-			if j.cancel != nil {
-				j.cancel()
+			cancel := j.cancel
+			proc := j.proc
+			j.mu.Unlock()
+			if cancel != nil {
+				cancel()
 			}
-			if j.proc != nil {
-				_ = j.proc.Kill()
+			if proc != nil {
+				_ = proc.Kill()
 			}
+			killed++
+		} else {
+			j.mu.Unlock()
 		}
-		j.mu.Unlock()
 	}
+	return killed
+}
+
+// Close kills all active background jobs cleanly on server exit.
+func (jm *JobManager) Close() {
+	jm.mu.Lock()
+	jm.closed = true
+	jm.mu.Unlock()
+	jm.KillAll()
 }
 
 func newJobID() string {

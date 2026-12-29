@@ -336,6 +336,35 @@ textarea:focus-visible {
   border-color: var(--border-hairline);
 }
 
+.btn-halt {
+  background: transparent;
+  border-color: var(--danger-border);
+  color: var(--danger-fg);
+  font-weight: 600;
+}
+
+.btn-halt:hover {
+  background: var(--danger-bg);
+  border-color: var(--danger-fg);
+}
+
+.btn-halt-active {
+  background: #b91c1c;
+  border-color: #ef4444;
+  color: #ffffff;
+  font-weight: 700;
+}
+
+.btn-halt-active:hover {
+  background: #dc2626;
+  border-color: #fca5a5;
+}
+
+#status-notice.notice-halted {
+  color: var(--danger-fg);
+  font-weight: 600;
+}
+
 #status-notice {
   max-width: 360px;
   min-width: 0;

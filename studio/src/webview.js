@@ -112,6 +112,7 @@ function getWebviewHtml(opts) {
       </div>
       <div class="status-strip-group oracle-meter" aria-label="Room OPSEC Meter">
         <span id="oracle-posture" class="status-pill">ORACLE: STANDALONE</span>
+        <button id="btn-halt-toggle" type="button" class="btn-compact btn-halt" title="Emergency HALT: block Oracle evaluations and kill running MCP jobs">HALT</button>
         <span class="oracle-noise-wrap">
           <span id="oracle-noise-label" class="status-pill">NOISE: 0</span>
           <progress id="oracle-noise-bar" class="oracle-noise-bar" max="100" value="0"></progress>

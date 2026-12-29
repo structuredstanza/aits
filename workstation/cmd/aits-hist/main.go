@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/aits/tui"
@@ -37,6 +38,10 @@ func main() {
 }
 
 func run(args []string, stdout, stderr io.Writer, getenv func(string) string, selector selectorFunc) int {
+	return runWithStdin(args, os.Stdin, stdout, stderr, getenv, selector)
+}
+
+func runWithStdin(args []string, stdin io.Reader, stdout, stderr io.Writer, getenv func(string) string, selector selectorFunc) int {
 	// Parse optional global -f/--file flag before the subcommand.
 	var storePath string
 	for len(args) > 0 {
@@ -93,6 +98,8 @@ dispatch:
 		err = cmdUnset(rest, stdout, stderr, getenv)
 	case "export":
 		err = cmdExport(store, rest, stdout, stderr)
+	case "import":
+		err = cmdImport(store, rest, stdin, stdout, stderr)
 	case "env":
 		err = cmdEnv(rest, stdout, stderr, getenv)
 	default:
@@ -112,25 +119,28 @@ dispatch:
 }
 
 func printUsage(w io.Writer) {
-	fmt.Fprint(w, `aits-hist (aih) - AITS Core Credential & Host Manager
+	fmt.Fprint(w, `aits-hist (aih) - AITS Core Credential, Host & Pivot Manager
 
 Usage:
   aits-hist [--file PATH] <command> [arguments]
 
 Commands:
-  add creds  -u USER [-p PASS] [-H NT_HASH] [-d DOMAIN] [-s SERVICE] [-n NOTES]
-  add hosts  --ip IP [-n HOSTNAME] [-r ROLE] [--os OS] [--notes NOTES]
-  ls         [creds|hosts] [--filter QUERY] [--json] [--reveal]
-  rm         <creds|hosts> <id>
-  update     <creds|hosts> <id> [flags]
-  set        <creds|hosts> [<id>] [--fish]  Emit shell exports (interactive TTY selector if <id> omitted)
-  unset      [creds|hosts] [--fish]         Emit shell unset statements
-  export     <creds|hosts> [--etc-hosts | --csv | --json]
-  env        [--reveal]                  Show active AITS target environment variables
+  add creds   -u USER [-p PASS] [-H NT_HASH] [-d DOMAIN] [-s SERVICE] [-n NOTES]
+  add hosts   --ip IP [-n HOSTNAME] [-r ROLE] [--os OS] [--notes NOTES]
+  add pivots  --name NAME --kind <socks5|socks4|http|ligolo|ssh> [--listen ADDR] [--target CIDR] [--iface IFACE] [--krb5 PATH] [--notes NOTES]
+  import      [--nmap FILE|-] [--gnmap FILE|-] [--nxc FILE|-] [--json]
+  ls          [creds|hosts|pivots] [--filter QUERY] [--json] [--reveal]
+  rm          <creds|hosts|pivots> <id|name>
+  update      <creds|hosts> <id> [flags]
+  set         <creds|hosts|pivots> [<id|name>] [--fish]  Emit shell exports (interactive TTY selector if omitted)
+  unset       [creds|hosts|pivots] [--fish]              Emit shell unset statements
+  export      <creds|hosts|pivots> [--etc-hosts | --csv | --json | --proxychains] [--out PATH]
+  env         [--reveal]                                 Show active AITS target environment variables
 
 Shell integration example:
   eval "$(aits-hist set creds)"
   eval "$(aits-hist set hosts)"
+  eval "$(aits-hist set pivots)"
   eval "$(aits-hist unset)"
 `)
 }
@@ -141,6 +151,8 @@ func normalizeKind(s string) (string, bool) {
 		return "creds", true
 	case "hosts", "host", "h":
 		return "hosts", true
+	case "pivots", "pivot", "p":
+		return "pivots", true
 	default:
 		return "", false
 	}
@@ -148,11 +160,11 @@ func normalizeKind(s string) (string, bool) {
 
 func cmdAdd(store *history.Store, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: aits-hist add <creds|hosts> [flags]")
+		return errors.New("usage: aits-hist add <creds|hosts|pivots> [flags]")
 	}
 	kind, ok := normalizeKind(args[0])
 	if !ok {
-		return fmt.Errorf("unknown resource %q (expected creds or hosts)", args[0])
+		return fmt.Errorf("unknown resource %q (expected creds, hosts, or pivots)", args[0])
 	}
 
 	switch kind {
@@ -206,6 +218,27 @@ func cmdAdd(store *history.Store, args []string, stdout, stderr io.Writer) error
 			label = fmt.Sprintf("%s / %s", created.IP, created.Hostname)
 		}
 		fmt.Fprintf(stdout, "Added host %s (%s)\n", created.ID, label)
+		return nil
+
+	case "pivots":
+		fs := flag.NewFlagSet("add pivots", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		var p history.Pivot
+		fs.StringVar(&p.Name, "name", "", "pivot name (required)")
+		fs.StringVar(&p.Kind, "kind", "", "pivot kind: socks5|socks4|http|ligolo|ssh (required)")
+		fs.StringVar(&p.ListenAddr, "listen", "", "listen address (e.g. 127.0.0.1:1080)")
+		fs.StringVar(&p.TargetCIDR, "target", "", "target CIDR (e.g. 10.10.20.0/24)")
+		fs.StringVar(&p.Interface, "iface", "", "tunnel interface (e.g. ligolo0)")
+		fs.StringVar(&p.Krb5CCName, "krb5", "", "Kerberos ccache path (e.g. /workspace/t.ccache)")
+		fs.StringVar(&p.Notes, "notes", "", "notes")
+		if err := fs.Parse(args[1:]); err != nil {
+			return err
+		}
+		created, err := store.AddPivot(p)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Added pivot %s (%s / %s)\n", created.ID, created.Name, created.Kind)
 		return nil
 	}
 	return nil
@@ -285,7 +318,7 @@ func cmdList(store *history.Store, args []string, stdout, stderr io.Writer, gete
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		k, ok := normalizeKind(args[0])
 		if !ok {
-			return fmt.Errorf("unknown resource %q (expected creds or hosts)", args[0])
+			return fmt.Errorf("unknown resource %q (expected creds, hosts, or pivots)", args[0])
 		}
 		kind = k
 		flagArgs = args[1:]
@@ -305,7 +338,7 @@ func cmdList(store *history.Store, args []string, stdout, stderr io.Writer, gete
 	if kind == "" && fs.NArg() > 0 {
 		k, ok := normalizeKind(fs.Arg(0))
 		if !ok {
-			return fmt.Errorf("unknown resource %q (expected creds or hosts)", fs.Arg(0))
+			return fmt.Errorf("unknown resource %q (expected creds, hosts, or pivots)", fs.Arg(0))
 		}
 		kind = k
 	}
@@ -343,6 +376,22 @@ func cmdList(store *history.Store, args []string, stdout, stderr io.Writer, gete
 		renderHostsTable(stdout, hosts, getenv("AITS_HOST_ID"))
 		return nil
 
+	case "pivots":
+		pivots, err := store.ListPivots(filter)
+		if err != nil {
+			return err
+		}
+		if asJSON {
+			out, err := history.ExportPivotsJSON(pivots)
+			if err != nil {
+				return err
+			}
+			_, err = stdout.Write(out)
+			return err
+		}
+		renderPivotsTable(stdout, pivots, getenv("AITS_PIVOT"))
+		return nil
+
 	default:
 		creds, err := store.ListCreds(filter)
 		if err != nil {
@@ -352,13 +401,19 @@ func cmdList(store *history.Store, args []string, stdout, stderr io.Writer, gete
 		if err != nil {
 			return err
 		}
+		pivots, err := store.ListPivots(filter)
+		if err != nil {
+			return err
+		}
 		if asJSON {
 			payload := struct {
-				Creds []history.Credential `json:"creds"`
-				Hosts []history.Host       `json:"hosts"`
+				Creds  []history.Credential `json:"creds"`
+				Hosts  []history.Host       `json:"hosts"`
+				Pivots []history.Pivot      `json:"pivots"`
 			}{
-				Creds: maskCreds(creds, reveal),
-				Hosts: hosts,
+				Creds:  maskCreds(creds, reveal),
+				Hosts:  hosts,
+				Pivots: pivots,
 			}
 			enc, err := json.MarshalIndent(payload, "", "  ")
 			if err != nil {
@@ -372,6 +427,9 @@ func cmdList(store *history.Store, args []string, stdout, stderr io.Writer, gete
 		fmt.Fprintln(stdout)
 		fmt.Fprintln(stdout, "HOSTS")
 		renderHostsTable(stdout, hosts, getenv("AITS_HOST_ID"))
+		fmt.Fprintln(stdout)
+		fmt.Fprintln(stdout, "PIVOTS")
+		renderPivotsTable(stdout, pivots, getenv("AITS_PIVOT"))
 		return nil
 	}
 }
@@ -451,6 +509,15 @@ func renderHostsTable(w io.Writer, hosts []history.Host, activeID string) {
 		if activeID != "" && h.ID == activeID {
 			active = th.Accent("*")
 		}
+		notes := h.Notes
+		if len(h.Tags) > 0 {
+			tagStr := strings.Join(h.Tags, ", ")
+			if notes == "" {
+				notes = tagStr
+			} else {
+				notes = notes + " [" + tagStr + "]"
+			}
+		}
 		rows = append(rows, []string{
 			active,
 			th.Primary(h.ID),
@@ -458,7 +525,7 @@ func renderHostsTable(w io.Writer, hosts []history.Host, activeID string) {
 			th.Muted(h.Hostname),
 			th.Accent(h.Role),
 			th.Muted(h.OS),
-			th.Muted(h.Notes),
+			th.Muted(notes),
 		})
 	}
 	tui.RenderTable(w, []tui.Column{
@@ -472,13 +539,52 @@ func renderHostsTable(w io.Writer, hosts []history.Host, activeID string) {
 	}, rows)
 }
 
+func renderPivotsTable(w io.Writer, pivots []history.Pivot, activeName string) {
+	if len(pivots) == 0 {
+		fmt.Fprintln(w, "(no pivots)")
+		return
+	}
+	th, _, _ := tui.DetectRenderContext(w)
+	rows := make([][]string, 0, len(pivots))
+	for _, p := range pivots {
+		active := ""
+		if activeName != "" && (strings.EqualFold(p.Name, activeName) || p.ID == activeName) {
+			active = th.Accent("*")
+		}
+		endpoint := p.ListenAddr
+		if endpoint == "" {
+			endpoint = p.Interface
+		}
+		rows = append(rows, []string{
+			active,
+			th.Primary(p.ID),
+			th.Primary(p.Name),
+			th.Accent(p.Kind),
+			th.Muted(endpoint),
+			th.Muted(p.TargetCIDR),
+			th.Muted(p.Krb5CCName),
+			th.Muted(p.Notes),
+		})
+	}
+	tui.RenderTable(w, []tui.Column{
+		{Header: "*", Priority: tui.P0, MinWidth: 1, MaxWidth: 1},
+		{Header: "ID", Priority: tui.P0, MinWidth: 3},
+		{Header: "NAME", Priority: tui.P0, MinWidth: 6},
+		{Header: "KIND", Priority: tui.P0, MinWidth: 6},
+		{Header: "LISTEN/IFACE", Priority: tui.P1, MinWidth: 12},
+		{Header: "TARGET", Priority: tui.P1, MinWidth: 10},
+		{Header: "KRB5CCNAME", Priority: tui.P2, MinWidth: 10},
+		{Header: "NOTES", Priority: tui.P2, MinWidth: 8},
+	}, rows)
+}
+
 func cmdRemove(store *history.Store, args []string, stdout, _ io.Writer) error {
 	if len(args) != 2 {
-		return errors.New("usage: aits-hist rm <creds|hosts> <id>")
+		return errors.New("usage: aits-hist rm <creds|hosts|pivots> <id|name>")
 	}
 	kind, ok := normalizeKind(args[0])
 	if !ok {
-		return fmt.Errorf("unknown resource %q (expected creds or hosts)", args[0])
+		return fmt.Errorf("unknown resource %q (expected creds, hosts, or pivots)", args[0])
 	}
 	id := args[1]
 
@@ -493,6 +599,11 @@ func cmdRemove(store *history.Store, args []string, stdout, _ io.Writer) error {
 			return err
 		}
 		fmt.Fprintf(stdout, "Removed host %s\n", id)
+	case "pivots":
+		if err := store.RemovePivot(id); err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Removed pivot %s\n", id)
 	}
 	return nil
 }
@@ -527,11 +638,11 @@ func cmdSet(store *history.Store, args []string, stdout, stderr io.Writer, selec
 		pos = append(pos, a)
 	}
 	if len(pos) < 1 || len(pos) > 2 {
-		return errors.New("usage: aits-hist set <creds|hosts> [<id>] [--fish]")
+		return errors.New("usage: aits-hist set <creds|hosts|pivots> [<id|name>] [--fish]")
 	}
 	kind, ok := normalizeKind(pos[0])
 	if !ok {
-		return fmt.Errorf("unknown resource %q (expected creds or hosts)", pos[0])
+		return fmt.Errorf("unknown resource %q (expected creds, hosts, or pivots)", pos[0])
 	}
 	fish := useFishShell(fishFlag, getenv)
 
@@ -611,8 +722,82 @@ func cmdSet(store *history.Store, args []string, stdout, stderr io.Writer, selec
 		}
 		_, err = io.WriteString(stdout, out)
 		return err
+
+	case "pivots":
+		var pivot history.Pivot
+		var err error
+		if len(pos) == 2 {
+			pivot, err = store.FindPivot(pos[1])
+			if err != nil {
+				return err
+			}
+		} else {
+			pivots, err := store.ListPivots("")
+			if err != nil {
+				return err
+			}
+			if len(pivots) == 0 {
+				return errors.New("no pivots stored")
+			}
+			cfg := buildPivotPickerConfig(pivots)
+			chosen, err := selector(cfg)
+			if err != nil {
+				return err
+			}
+			for _, p := range pivots {
+				if p.ID == chosen.ID {
+					pivot = p
+					break
+				}
+			}
+			if pivot.ID == "" {
+				return fmt.Errorf("pivot %q not found", chosen.ID)
+			}
+		}
+
+		proxychainsPath := ""
+		if isProxyPivot(pivot) {
+			conf := history.ExportProxychainsConf([]history.Pivot{pivot})
+			if !strings.HasSuffix(strings.TrimSpace(conf), "[ProxyList]") {
+				proxychainsPath = resolveProxychainsPath(store, getenv)
+				if err := os.MkdirAll(filepath.Dir(proxychainsPath), 0o700); err != nil {
+					return fmt.Errorf("create proxychains dir: %w", err)
+				}
+				if err := os.WriteFile(proxychainsPath, []byte(conf), 0o600); err != nil {
+					return fmt.Errorf("write proxychains config: %w", err)
+				}
+			}
+		}
+
+		out := history.ExportPivotShell(pivot, proxychainsPath)
+		if fish {
+			out = history.ExportPivotShellFish(pivot, proxychainsPath)
+		}
+		_, err = io.WriteString(stdout, out)
+		return err
 	}
 	return nil
+}
+
+func isProxyPivot(p history.Pivot) bool {
+	switch strings.ToLower(strings.TrimSpace(p.Kind)) {
+	case "socks5", "socks4", "http":
+		return strings.TrimSpace(p.ListenAddr) != ""
+	default:
+		return false
+	}
+}
+
+func resolveProxychainsPath(store *history.Store, getenv func(string) string) string {
+	if getenv != nil {
+		if p := strings.TrimSpace(getenv("AITS_PROXYCHAINS_CONF")); p != "" {
+			return p
+		}
+	}
+	if fi, err := os.Stat("/workspace"); err == nil && fi.IsDir() {
+		return "/workspace/proxychains.conf"
+	}
+	return filepath.Join(filepath.Dir(store.Path()), "proxychains.conf")
 }
 
 func cmdUnset(args []string, stdout, stderr io.Writer, getenv func(string) string) error {
@@ -635,7 +820,7 @@ func cmdUnset(args []string, stdout, stderr io.Writer, getenv func(string) strin
 		pos = append(pos, a)
 	}
 	if len(pos) > 1 {
-		return errors.New("usage: aits-hist unset [creds|hosts] [--fish]")
+		return errors.New("usage: aits-hist unset [creds|hosts|pivots] [--fish]")
 	}
 	scope := ""
 	if len(pos) == 1 {
@@ -657,14 +842,14 @@ func cmdUnset(args []string, stdout, stderr io.Writer, getenv func(string) strin
 
 func cmdExport(store *history.Store, args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("usage: aits-hist export <creds|hosts> [--etc-hosts | --csv | --json]")
+		return errors.New("usage: aits-hist export <creds|hosts|pivots> [--etc-hosts | --csv | --json | --proxychains] [--out PATH]")
 	}
 	var kind string
 	flagArgs := args
 	if !strings.HasPrefix(args[0], "-") {
 		k, ok := normalizeKind(args[0])
 		if !ok {
-			return fmt.Errorf("unknown resource %q (expected creds or hosts)", args[0])
+			return fmt.Errorf("unknown resource %q (expected creds, hosts, or pivots)", args[0])
 		}
 		kind = k
 		flagArgs = args[1:]
@@ -675,10 +860,14 @@ func cmdExport(store *history.Store, args []string, stdout, stderr io.Writer) er
 	var etcHosts bool
 	var asCSV bool
 	var asJSON bool
+	var proxychains bool
+	var outPath string
 	var filter string
 	fs.BoolVar(&etcHosts, "etc-hosts", false, "output /etc/hosts format (hosts only)")
 	fs.BoolVar(&asCSV, "csv", false, "output CSV format")
 	fs.BoolVar(&asJSON, "json", false, "output JSON format")
+	fs.BoolVar(&proxychains, "proxychains", false, "output proxychains4.conf format (pivots only)")
+	fs.StringVar(&outPath, "out", "", "write output to file path instead of stdout")
 	fs.StringVar(&filter, "filter", "", "case-insensitive search filter")
 	if err := fs.Parse(flagArgs); err != nil {
 		return err
@@ -686,18 +875,18 @@ func cmdExport(store *history.Store, args []string, stdout, stderr io.Writer) er
 	if kind == "" && fs.NArg() > 0 {
 		k, ok := normalizeKind(fs.Arg(0))
 		if !ok {
-			return fmt.Errorf("unknown resource %q (expected creds or hosts)", fs.Arg(0))
+			return fmt.Errorf("unknown resource %q (expected creds, hosts, or pivots)", fs.Arg(0))
 		}
 		kind = k
 	}
 	if kind == "" {
-		return errors.New("usage: aits-hist export <creds|hosts> [--etc-hosts | --csv | --json]")
+		return errors.New("usage: aits-hist export <creds|hosts|pivots> [--etc-hosts | --csv | --json | --proxychains] [--out PATH]")
 	}
 
 	switch kind {
 	case "creds":
-		if etcHosts {
-			return errors.New("--etc-hosts is only supported for hosts")
+		if etcHosts || proxychains {
+			return errors.New("--etc-hosts and --proxychains are not supported for creds")
 		}
 		creds, err := store.ListCreds(filter)
 		if err != nil {
@@ -708,42 +897,165 @@ func cmdExport(store *history.Store, args []string, stdout, stderr io.Writer) er
 			if err != nil {
 				return err
 			}
-			_, err = io.WriteString(stdout, csvOut)
-			return err
+			return writeExportOutput(stdout, outPath, []byte(csvOut))
 		}
 		// Default to JSON.
 		jsonOut, err := history.ExportCredsJSON(creds)
 		if err != nil {
 			return err
 		}
-		_, err = stdout.Write(jsonOut)
-		return err
+		return writeExportOutput(stdout, outPath, jsonOut)
 
 	case "hosts":
+		if proxychains {
+			return errors.New("--proxychains is only supported for pivots")
+		}
 		hosts, err := store.ListHosts(filter)
 		if err != nil {
 			return err
 		}
 		if etcHosts {
-			_, err = io.WriteString(stdout, history.ExportEtcHosts(hosts))
-			return err
+			return writeExportOutput(stdout, outPath, []byte(history.ExportEtcHosts(hosts)))
 		}
 		if asCSV {
 			csvOut, err := history.ExportHostsCSV(hosts)
 			if err != nil {
 				return err
 			}
-			_, err = io.WriteString(stdout, csvOut)
-			return err
+			return writeExportOutput(stdout, outPath, []byte(csvOut))
 		}
 		jsonOut, err := history.ExportHostsJSON(hosts)
 		if err != nil {
 			return err
 		}
-		_, err = stdout.Write(jsonOut)
-		return err
+		return writeExportOutput(stdout, outPath, jsonOut)
+
+	case "pivots":
+		if etcHosts || asCSV {
+			return errors.New("--etc-hosts and --csv are not supported for pivots")
+		}
+		pivots, err := store.ListPivots(filter)
+		if err != nil {
+			return err
+		}
+		if proxychains {
+			conf := history.ExportProxychainsConf(pivots)
+			return writeExportOutput(stdout, outPath, []byte(conf))
+		}
+		jsonOut, err := history.ExportPivotsJSON(pivots)
+		if err != nil {
+			return err
+		}
+		return writeExportOutput(stdout, outPath, jsonOut)
 	}
 	return nil
+}
+
+func writeExportOutput(stdout io.Writer, outPath string, content []byte) error {
+	if strings.TrimSpace(outPath) == "" {
+		_, err := stdout.Write(content)
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
+		return fmt.Errorf("create output directory: %w", err)
+	}
+	if err := os.WriteFile(outPath, content, 0o600); err != nil {
+		return fmt.Errorf("write output file: %w", err)
+	}
+	fmt.Fprintf(stdout, "Wrote %s\n", outPath)
+	return nil
+}
+
+func cmdImport(store *history.Store, args []string, stdin io.Reader, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("import", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	var nmapPath string
+	var gnmapPath string
+	var nxcPath string
+	var asJSON bool
+	fs.StringVar(&nmapPath, "nmap", "", "Nmap XML file path (or - for stdin)")
+	fs.StringVar(&gnmapPath, "gnmap", "", "Nmap grepable file path (or - for stdin)")
+	fs.StringVar(&nxcPath, "nxc", "", "NetExec/CrackMapExec output file path (or - for stdin)")
+	fs.BoolVar(&asJSON, "json", false, "output JSON summary")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if nmapPath == "" && gnmapPath == "" && nxcPath == "" {
+		return errors.New("usage: aits-hist import [--nmap <file|->] [--gnmap <file|->] [--nxc <file|->] [--json]")
+	}
+
+	var allHosts []history.Host
+	var allCreds []history.Cred
+	stdinUsed := false
+
+	if nmapPath != "" {
+		raw, err := readImportSource(nmapPath, stdin, &stdinUsed)
+		if err != nil {
+			return fmt.Errorf("read --nmap: %w", err)
+		}
+		hosts, err := history.ParseNmapXML(raw)
+		if err != nil {
+			return err
+		}
+		allHosts = append(allHosts, hosts...)
+	}
+	if gnmapPath != "" {
+		raw, err := readImportSource(gnmapPath, stdin, &stdinUsed)
+		if err != nil {
+			return fmt.Errorf("read --gnmap: %w", err)
+		}
+		hosts, err := history.ParseGnmap(raw)
+		if err != nil {
+			return err
+		}
+		allHosts = append(allHosts, hosts...)
+	}
+	if nxcPath != "" {
+		raw, err := readImportSource(nxcPath, stdin, &stdinUsed)
+		if err != nil {
+			return fmt.Errorf("read --nxc: %w", err)
+		}
+		hosts, creds, err := history.ParseNetExec(raw)
+		if err != nil {
+			return err
+		}
+		allHosts = append(allHosts, hosts...)
+		allCreds = append(allCreds, creds...)
+	}
+
+	hostsAdded, hostsUpdated := store.ImportHosts(allHosts)
+	credsAdded := store.ImportCreds(allCreds)
+
+	if asJSON {
+		payload := struct {
+			HostsAdded   int `json:"hosts_added"`
+			HostsUpdated int `json:"hosts_updated"`
+			CredsAdded   int `json:"creds_added"`
+		}{
+			HostsAdded:   hostsAdded,
+			HostsUpdated: hostsUpdated,
+			CredsAdded:   credsAdded,
+		}
+		enc, err := json.MarshalIndent(payload, "", "  ")
+		if err != nil {
+			return err
+		}
+		_, err = stdout.Write(append(enc, '\n'))
+		return err
+	}
+	fmt.Fprintf(stdout, "Imported hosts: %d added, %d updated; creds: %d added\n", hostsAdded, hostsUpdated, credsAdded)
+	return nil
+}
+
+func readImportSource(path string, stdin io.Reader, stdinUsed *bool) ([]byte, error) {
+	if strings.TrimSpace(path) == "-" {
+		if *stdinUsed {
+			return nil, errors.New("stdin (-) can only be used for one input flag")
+		}
+		*stdinUsed = true
+		return io.ReadAll(stdin)
+	}
+	return os.ReadFile(path)
 }
 
 func cmdEnv(args []string, stdout, stderr io.Writer, getenv func(string) string) error {
@@ -756,9 +1068,10 @@ func cmdEnv(args []string, stdout, stderr io.Writer, getenv func(string) string)
 	}
 
 	th, _, _ := tui.DetectRenderContext(stdout)
-	vars := make([]string, 0, len(history.CredEnvVars)+len(history.HostEnvVars))
+	vars := make([]string, 0, len(history.CredEnvVars)+len(history.HostEnvVars)+len(history.PivotEnvVars))
 	vars = append(vars, history.CredEnvVars...)
 	vars = append(vars, history.HostEnvVars...)
+	vars = append(vars, history.PivotEnvVars...)
 
 	rows := make([][]string, 0, len(vars))
 	for _, k := range vars {
@@ -843,6 +1156,38 @@ func buildHostPickerConfig(hosts []history.Host) tui.PickerConfig {
 	}
 	return tui.PickerConfig{
 		Title: "aih set hosts",
+		Items: items,
+	}
+}
+
+func buildPivotPickerConfig(pivots []history.Pivot) tui.PickerConfig {
+	items := make([]tui.PickerItem, len(pivots))
+	for i, p := range pivots {
+		var cols []string
+		cols = append(cols, p.ID, p.Name, "["+p.Kind+"]")
+		if p.ListenAddr != "" {
+			cols = append(cols, p.ListenAddr)
+		} else if p.Interface != "" {
+			cols = append(cols, p.Interface)
+		}
+		if p.TargetCIDR != "" {
+			cols = append(cols, "-> "+p.TargetCIDR)
+		}
+		if p.Krb5CCName != "" {
+			cols = append(cols, "krb5:"+p.Krb5CCName)
+		}
+		if p.Notes != "" {
+			cols = append(cols, p.Notes)
+		}
+		items[i] = tui.PickerItem{
+			ID:         p.ID,
+			Columns:    cols,
+			Preview:    formatOneLineExport(history.ExportPivotShell(p, "")),
+			SearchText: strings.Join([]string{p.ID, p.Name, p.Kind, p.ListenAddr, p.TargetCIDR, p.Interface, p.Krb5CCName, p.Notes}, " "),
+		}
+	}
+	return tui.PickerConfig{
+		Title: "aih set pivots",
 		Items: items,
 	}
 }

@@ -105,7 +105,11 @@ make down       # Gracefully stop all daemons & clean stale sockets
 | `aits ui` | Launch the interactive inline container watch TUI (`Enter` attach, `n` new, `d` stop/rm, `/` filter, `r` refresh) |
 | `aits rm <name> [--wipe-workspace]` | Remove a container (and optionally delete its host workspace) |
 | `aits ls` | List all AITS-managed containers |
-| `aits commit <ctr> <image> [--clean]` | Snapshot a managed container into a new image (`--clean=true` scrubs `/tmp`, `/var/tmp`, and shell histories without touching `/workspace`) |
+| `aits commit <ctr> <image> [--clean]` | Snapshot a managed container into a new image (`--clean=true` scrubs `/tmp`, `/var/tmp`, WG keys, and shell histories without touching `/workspace`) |
+| `aits halt [--reason "..."]` / `aits resume` | Emergency stop: locks `aits-oracle` to `DENY` and pauses all running managed containers (`resume` unpauses and unlocks) |
+| `aits report <name> [--format md\|csv\|html\|all]` | Export SOC deconfliction CSV and engagement dossier (hosts, masked creds, MITRE ATT&CK rollup, trace chain status) |
+| `aits closeout <name> [--archive ...] [--passphrase-env VAR] [--wipe]` | Verify Trace chain, bundle SHA-256 manifest + evidence into `.tar.gz`/AES-256-GCM `.tar.gz.enc`, and zero-wipe sensitive files |
+| `aits sync <init\|push\|pull> <name> [--remote ...]` | AES-256-GCM encrypted Git-backed team sync for `.aits-history.json` (zero plaintext in Git, union merge on pull) |
 | `aits info [<name> \| --profile <name>]` | Inspect container metadata (workspace, VPN, desktop URL/creds) or a profile |
 
 #### Common `aits start` / `aits up` Flags
@@ -249,6 +253,15 @@ aih env
 
 # Export /etc/hosts entries
 aih export hosts --etc-hosts
+
+# Auto-ingest recon output (Nmap XML, gnmap, or NetExec stdout)
+nmap -sV -oX - 10.10.20.0/24 | aih import --nmap -
+aih import --nxc /workspace/nxc.log
+
+# Track SOCKS/Ligolo pivots & Kerberos ccache + generate proxychains4.conf
+aih add pivots --name corp-socks --kind socks5 --listen 127.0.0.1:1080 --target 10.10.20.0/24 --krb5 /workspace/admin.ccache
+aih set pivots
+aih export pivots --proxychains
 
 # Clear active target variables
 aih unset

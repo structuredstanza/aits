@@ -16,6 +16,8 @@ type fakeRuntime struct {
 	execCalls    []runtime.ExecSpec
 	startCalls   []string
 	stopCalls    []string
+	pauseCalls   []string
+	unpauseCalls []string
 	removeCalls  []string
 	pullCalls    []string
 	imagesReply  []runtime.ImageInfo
@@ -39,6 +41,14 @@ func (f *fakeRuntime) Start(_ context.Context, name string) error {
 }
 func (f *fakeRuntime) Stop(_ context.Context, name string, _ int) error {
 	f.stopCalls = append(f.stopCalls, name)
+	return nil
+}
+func (f *fakeRuntime) Pause(_ context.Context, name string) error {
+	f.pauseCalls = append(f.pauseCalls, name)
+	return nil
+}
+func (f *fakeRuntime) Unpause(_ context.Context, name string) error {
+	f.unpauseCalls = append(f.unpauseCalls, name)
 	return nil
 }
 func (f *fakeRuntime) Remove(_ context.Context, name string, _ bool) error {
@@ -382,5 +392,54 @@ func TestBuildRunSpec_AitsHomeUsesBaseDir(t *testing.T) {
 	}
 	if !foundRoE {
 		t.Errorf("expected roe.yml mount from Config.Paths.BaseDir (%s), got mounts: %+v", roePath, spec.Mounts)
+	}
+}
+
+func TestBuildRunSpec_OpsecSocketPreference(t *testing.T) {
+	mgr, _, tmp := newTestManager(t, nil)
+	mgr.Config.Paths.BaseDir = tmp
+
+	hostSock := filepath.Join(tmp, "opsec.sock")
+	if err := os.WriteFile(hostSock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fallback to opsec.sock when opsec-container.sock does not exist.
+	spec, _, err := mgr.BuildRunSpec(StartOptions{Name: "sock-fallback"})
+	if err != nil {
+		t.Fatalf("BuildRunSpec fallback failed: %v", err)
+	}
+	var gotSource string
+	for _, m := range spec.Mounts {
+		if m.Target == "/run/aits/opsec.sock" {
+			gotSource = m.Source
+		}
+	}
+	if gotSource != hostSock {
+		t.Fatalf("expected fallback opsec.sock source %q, got %q", hostSock, gotSource)
+	}
+	if spec.Env["AITS_OPSEC_SOCKET"] != "/run/aits/opsec.sock" {
+		t.Errorf("AITS_OPSEC_SOCKET = %q", spec.Env["AITS_OPSEC_SOCKET"])
+	}
+
+	// Prefer opsec-container.sock when present alongside opsec.sock.
+	restrictedSock := filepath.Join(tmp, "opsec-container.sock")
+	if err := os.WriteFile(restrictedSock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spec2, _, err := mgr.BuildRunSpec(StartOptions{Name: "sock-restricted"})
+	if err != nil {
+		t.Fatalf("BuildRunSpec restricted failed: %v", err)
+	}
+	var gotSource2 string
+	count := 0
+	for _, m := range spec2.Mounts {
+		if m.Target == "/run/aits/opsec.sock" {
+			gotSource2 = m.Source
+			count++
+		}
+	}
+	if count != 1 || gotSource2 != restrictedSock {
+		t.Fatalf("expected single mount from %q, got count=%d source=%q", restrictedSock, count, gotSource2)
 	}
 }

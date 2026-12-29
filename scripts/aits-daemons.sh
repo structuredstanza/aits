@@ -11,6 +11,7 @@ RUN_DIR="${AITS_HOME}/run"
 MODELS_DIR="${AITS_MODELS_DIR:-$AITS_HOME/opsec-models}"
 JUDGE_SOCK="${AITS_JUDGE_SOCKET:-$AITS_HOME/opsec-judge.sock}"
 OPSEC_SOCK="${AITS_OPSEC_SOCKET:-$AITS_HOME/opsec.sock}"
+OPSEC_CONTAINER_SOCK="${AITS_OPSEC_CONTAINER_SOCKET:-$AITS_HOME/opsec-container.sock}"
 MCP_LISTEN="${AITS_MCP_LISTEN:-127.0.0.1:8787}"
 BENCH_HOST="${AITS_BENCH_HOST:-127.0.0.1}"
 BENCH_PORT="${AITS_BENCH_PORT:-8788}"
@@ -138,6 +139,7 @@ start_oracle() {
   fi
   [[ -x "$REPO_ROOT/bin/aits-oracle" ]] || { echo "error: missing $REPO_ROOT/bin/aits-oracle" >&2; return 1; }
   clean_stale_socket "$OPSEC_SOCK"
+  clean_stale_socket "$OPSEC_CONTAINER_SOCK"
   local args=(
     serve
     --socket "$OPSEC_SOCK"
@@ -249,6 +251,7 @@ cmd_down() {
     stop_daemon "$name"
   done
   clean_stale_socket "$OPSEC_SOCK"
+  clean_stale_socket "$OPSEC_CONTAINER_SOCK"
   clean_stale_socket "$JUDGE_SOCK"
 }
 

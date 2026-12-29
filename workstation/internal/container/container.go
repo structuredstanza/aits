@@ -405,11 +405,17 @@ func (m *Manager) BuildRunSpec(opts StartOptions) (*runtime.RunSpec, *Engagement
 		aitsHomeDir = filepath.Dir(m.Config.Paths.Workspaces)
 	}
 	if aitsHomeDir != "" {
-		opsecSock := filepath.Join(aitsHomeDir, "opsec.sock")
-		if fi, err := m.Stat(opsecSock); err == nil && (fi.Mode()&os.ModeSocket != 0 || !fi.IsDir()) {
-			mounts = append(mounts, runtime.MountSpec{Source: opsecSock, Target: "/run/aits/opsec.sock", ReadOnly: false})
-			if _, exists := env["AITS_OPSEC_SOCKET"]; !exists {
-				env["AITS_OPSEC_SOCKET"] = "/run/aits/opsec.sock"
+		// Prefer the restricted container socket when present; fall back to opsec.sock.
+		for _, cand := range []string{
+			filepath.Join(aitsHomeDir, "opsec-container.sock"),
+			filepath.Join(aitsHomeDir, "opsec.sock"),
+		} {
+			if fi, err := m.Stat(cand); err == nil && (fi.Mode()&os.ModeSocket != 0 || !fi.IsDir()) {
+				mounts = append(mounts, runtime.MountSpec{Source: cand, Target: "/run/aits/opsec.sock", ReadOnly: false})
+				if _, exists := env["AITS_OPSEC_SOCKET"]; !exists {
+					env["AITS_OPSEC_SOCKET"] = "/run/aits/opsec.sock"
+				}
+				break
 			}
 		}
 		opsecAudit := filepath.Join(aitsHomeDir, "opsec-audit.ndjson")

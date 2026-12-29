@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -305,5 +306,132 @@ func TestNTHashMaskedByDefault(t *testing.T) {
 	code, out, _ = execCLI("env", "--reveal")
 	if code != 0 || !strings.Contains(out, ntHash) {
 		t.Fatalf("env --reveal missing NT_HASH: code=%d out=%q", code, out)
+	}
+}
+
+func TestCLI_ImportAndPivotWorkflow(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, ".aits-history.json")
+	pcPath := filepath.Join(dir, "proxychains.conf")
+	env := map[string]string{
+		history.EnvHistoryFile:  storePath,
+		"AITS_PROXYCHAINS_CONF": pcPath,
+	}
+	getenv := func(k string) string { return env[k] }
+	noSelect := func(tui.PickerConfig) (tui.PickerItem, error) {
+		t.Fatal("selector should not have been called")
+		return tui.PickerItem{}, nil
+	}
+
+	execCLI := func(stdin string, args ...string) (int, string, string) {
+		var out, errBuf bytes.Buffer
+		code := runWithStdin(args, strings.NewReader(stdin), &out, &errBuf, getenv, noSelect)
+		return code, out.String(), errBuf.String()
+	}
+
+	// 1. Import Nmap XML via stdin (-).
+	nmapXML := `<nmaprun><host><status state="up"/><address addr="10.10.20.14" addrtype="ipv4"/><hostnames><hostname name="dc01.acme.local"/></hostnames><ports><port protocol="tcp" portid="88"><state state="open"/><service name="kerberos"/></port><port protocol="tcp" portid="389"><state state="open"/><service name="ldap"/></port></ports></host></nmaprun>`
+	code, out, errOut := execCLI(nmapXML, "import", "--nmap", "-", "--json")
+	if code != 0 {
+		t.Fatalf("import --nmap - failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	var summary struct {
+		HostsAdded   int `json:"hosts_added"`
+		HostsUpdated int `json:"hosts_updated"`
+		CredsAdded   int `json:"creds_added"`
+	}
+	if err := json.Unmarshal([]byte(out), &summary); err != nil || summary.HostsAdded != 1 {
+		t.Fatalf("unexpected import JSON summary: %q (err=%v)", out, err)
+	}
+
+	// 2. Import NetExec from file.
+	nxcFile := filepath.Join(dir, "nxc.txt")
+	nxcContent := "SMB 10.10.20.14 445 DC01 [*] Windows Server 2022 (name:DC01) (domain:acme.local)\n" +
+		"SMB 10.10.20.14 445 DC01 [+] acme.local\\jdoe:Winter2026! (Pwn3d!)\n"
+	if err := os.WriteFile(nxcFile, []byte(nxcContent), 0o600); err != nil {
+		t.Fatalf("write nxc file: %v", err)
+	}
+	code, out, errOut = execCLI("", "import", "--nxc", nxcFile)
+	if code != 0 || !strings.Contains(out, "0 added, 1 updated; creds: 1 added") {
+		t.Fatalf("import --nxc failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// 3. Add pivots, list, set (writes proxychains.conf & exports KRB5CCNAME), export --proxychains, env, rm.
+	code, out, errOut = execCLI("", "add", "pivots", "--name", "corp-socks", "--kind", "socks5", "--listen", "127.0.0.1:1080", "--target", "10.10.20.0/24", "--krb5", "/workspace/admin.ccache", "--notes", "chisel")
+	if code != 0 || !strings.Contains(out, "Added pivot p1") {
+		t.Fatalf("add pivots failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	code, out, errOut = execCLI("", "add", "pivots", "--name", "ligolo0", "--kind", "ligolo", "--iface", "ligolo0", "--target", "172.16.0.0/16")
+	if code != 0 || !strings.Contains(out, "Added pivot p2") {
+		t.Fatalf("add ligolo pivot failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	code, out, _ = execCLI("", "ls", "pivots")
+	if code != 0 || !strings.Contains(out, "corp-socks") || !strings.Contains(out, "127.0.0.1:1080") {
+		t.Fatalf("ls pivots failed: code=%d out=%q", code, out)
+	}
+
+	code, out, errOut = execCLI("", "set", "pivots", "corp-socks")
+	if code != 0 {
+		t.Fatalf("set pivots failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	for _, want := range []string{
+		"export AITS_PIVOT='corp-socks'",
+		"export AITS_PIVOT_KIND='socks5'",
+		"export AITS_SOCKS_ADDR='127.0.0.1:1080'",
+		"export PROXYCHAINS_CONF_FILE='" + pcPath + "'",
+		"export KRB5CCNAME='/workspace/admin.ccache'",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("set pivots missing %q:\n%s", want, out)
+		}
+	}
+	pcRaw, err := os.ReadFile(pcPath)
+	if err != nil || !strings.Contains(string(pcRaw), "socks5 127.0.0.1 1080") {
+		t.Fatalf("proxychains.conf not written properly: %q (err=%v)", string(pcRaw), err)
+	}
+
+	// export pivots --proxychains --out
+	outPC := filepath.Join(dir, "exported-pc.conf")
+	code, out, errOut = execCLI("", "export", "pivots", "--proxychains", "--out", outPC)
+	if code != 0 || !strings.Contains(out, outPC) {
+		t.Fatalf("export pivots --proxychains --out failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+	exportedRaw, err := os.ReadFile(outPC)
+	if err != nil || !strings.Contains(string(exportedRaw), "socks5 127.0.0.1 1080") || strings.Contains(string(exportedRaw), "ligolo") {
+		t.Fatalf("exported proxychains invalid: %q (err=%v)", string(exportedRaw), err)
+	}
+
+	// env displays active pivot + KRB5CCNAME.
+	env["AITS_PIVOT"] = "corp-socks"
+	env["KRB5CCNAME"] = "/workspace/admin.ccache"
+	code, out, _ = execCLI("", "env")
+	if code != 0 || !strings.Contains(out, "AITS_PIVOT") || !strings.Contains(out, "KRB5CCNAME") {
+		t.Fatalf("env missing pivot/KRB5CCNAME: code=%d out=%q", code, out)
+	}
+
+	// Interactive set pivots (omitted ID/name) on ligolo pivot omits PROXYCHAINS_CONF_FILE.
+	var selOut, selErr bytes.Buffer
+	code = runWithStdin([]string{"set", "pivots"}, strings.NewReader(""), &selOut, &selErr, getenv, func(cfg tui.PickerConfig) (tui.PickerItem, error) {
+		if len(cfg.Items) != 2 || cfg.Items[1].ID != "p2" {
+			t.Fatalf("unexpected pivot picker items: %+v", cfg.Items)
+		}
+		return cfg.Items[1], nil
+	})
+	if code != 0 || !strings.Contains(selOut.String(), "export AITS_PIVOT='ligolo0'") || strings.Contains(selOut.String(), "PROXYCHAINS_CONF_FILE") {
+		t.Fatalf("interactive set pivots (ligolo) unexpected: code=%d out=%q err=%q", code, selOut.String(), selErr.String())
+	}
+
+	// Import gnmap from stdin.
+	gnmap := "Host: 10.10.20.80 (web01.acme.local)\tPorts: 80/open/tcp//http///\n"
+	code, out, errOut = execCLI(gnmap, "import", "--gnmap", "-")
+	if code != 0 || !strings.Contains(out, "1 added, 0 updated") {
+		t.Fatalf("import --gnmap - failed: code=%d out=%q err=%q", code, out, errOut)
+	}
+
+	// rm pivots by name.
+	code, out, errOut = execCLI("", "rm", "pivots", "corp-socks")
+	if code != 0 || !strings.Contains(out, "Removed pivot corp-socks") {
+		t.Fatalf("rm pivots failed: code=%d out=%q err=%q", code, out, errOut)
 	}
 }

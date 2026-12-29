@@ -234,3 +234,37 @@ judge_tau_high: 0.50
 		t.Fatal("expected validation error when judge_tau_high <= judge_tau_low")
 	}
 }
+
+func TestParse_ResolveDNSAndIPHelpers(t *testing.T) {
+	base, err := Parse([]byte(Template("dns-default")))
+	if err != nil {
+		t.Fatalf("Parse template: %v", err)
+	}
+	if base.ResolveDNS {
+		t.Fatal("expected ResolveDNS default false")
+	}
+	if !base.HasInScopeIPOrCIDR() {
+		t.Fatal("expected HasInScopeIPOrCIDR=true on template")
+	}
+	if oos, _ := base.IsIPOutOfScope(net.ParseIP("10.10.20.1")); !oos {
+		t.Fatal("expected 10.10.20.1 in out_of_scope")
+	}
+	if oos, _ := base.IsIPOutOfScope(net.ParseIP("10.10.20.14")); oos {
+		t.Fatal("expected 10.10.20.14 not in out_of_scope")
+	}
+
+	withDNS, err := Parse([]byte("engagement_name: dns-on\nposture: stealth\nin_scope:\n  - app.acme.local\nresolve_dns: true\n"))
+	if err != nil {
+		t.Fatalf("Parse resolve_dns=true: %v", err)
+	}
+	if !withDNS.ResolveDNS {
+		t.Fatal("expected ResolveDNS=true")
+	}
+	if withDNS.HasInScopeIPOrCIDR() {
+		t.Fatal("expected HasInScopeIPOrCIDR=false when only domains are in_scope")
+	}
+
+	if _, err := Parse([]byte("engagement_name: dns-bad\nposture: stealth\nin_scope: [app.acme.local]\nresolve_dns: maybe\n")); err == nil {
+		t.Fatal("expected error for invalid resolve_dns boolean")
+	}
+}

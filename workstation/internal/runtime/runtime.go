@@ -185,6 +185,8 @@ type Runtime interface {
 	Exec(ctx context.Context, spec ExecSpec) error
 	Start(ctx context.Context, name string) error
 	Stop(ctx context.Context, name string, timeoutSec int) error
+	Pause(ctx context.Context, name string) error
+	Unpause(ctx context.Context, name string) error
 	Remove(ctx context.Context, name string, force bool) error
 	List(ctx context.Context, all bool, labelFilter string) ([]ContainerInfo, error)
 	Inspect(ctx context.Context, name string) (*ContainerInfo, error)
@@ -340,6 +342,16 @@ func (r *CLIRuntime) Stop(ctx context.Context, name string, timeoutSec int) erro
 	}
 	args = append(args, name)
 	_, err := r.exec.Run(ctx, r.binary, args...)
+	return err
+}
+
+func (r *CLIRuntime) Pause(ctx context.Context, name string) error {
+	_, err := r.exec.Run(ctx, r.binary, "pause", name)
+	return err
+}
+
+func (r *CLIRuntime) Unpause(ctx context.Context, name string) error {
+	_, err := r.exec.Run(ctx, r.binary, "unpause", name)
 	return err
 }
 

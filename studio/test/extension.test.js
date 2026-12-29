@@ -243,6 +243,7 @@ test('webview.js generates strict nonce CSP with zero inline scripts or styles',
   assert.ok(html.includes('<form id="kc-form"'), 'Kill-Chain panel must use a real <form id="kc-form">');
   assert.ok(html.includes('id="kc-severity"') && html.includes('id="kc-parent"'), 'Kill-Chain form must include severity and parent selectors');
   assert.ok(html.includes('id="confirm-modal"'), 'Webview HTML must include accessible confirm modal');
+  assert.ok(html.includes('id="btn-halt-toggle"'), 'Webview HTML must include emergency HALT toggle button');
 
   // Verify media/bench.js uses zero innerHTML assignments
   const benchJs = fs.readFileSync(path.resolve(__dirname, '../media/bench.js'), 'utf8');

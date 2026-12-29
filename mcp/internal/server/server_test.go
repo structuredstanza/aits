@@ -18,10 +18,11 @@ import (
 )
 
 type mockRunner struct {
-	mu      sync.Mutex
-	calls   [][]string
-	written map[string]string
-	runFn   func(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, []byte, int, error)
+	mu       sync.Mutex
+	calls    [][]string
+	stdinLog []string
+	written  map[string]string
+	runFn    func(ctx context.Context, stdin io.Reader, name string, args ...string) ([]byte, []byte, int, error)
 }
 
 func (m *mockRunner) Run(ctx context.Context, name string, args ...string) ([]byte, []byte, int, error) {
@@ -38,6 +39,7 @@ func (m *mockRunner) RunWithStdin(ctx context.Context, stdin io.Reader, name str
 	if stdin != nil {
 		b, _ := io.ReadAll(stdin)
 		stdinStr = string(b)
+		m.stdinLog = append(m.stdinLog, stdinStr)
 	}
 	// Record atomic workspace writes (`exec -i <container> sh -c <script> _ <path>`)
 	if len(args) >= 6 && args[0] == "exec" && args[1] == "-i" && args[3] == "sh" {
@@ -99,6 +101,12 @@ func newMockServer(t *testing.T, redact bool) (*Server, *mockRunner, *bytes.Buff
 			// Handle atomic workspace_write (`exec -i <container> sh -c <script> _ <path>`)
 			if len(args) >= 6 && args[1] == "-i" && args[3] == "sh" {
 				return []byte(args[len(args)-1] + "\n"), nil, 0, nil
+			}
+			// Handle aits-hist import (`exec -i -w /workspace ... <container> aits-hist import --<fmt> -`)
+			for i, a := range args {
+				if a == "aits-hist" && i+3 < len(args) && args[i+1] == "import" {
+					return []byte("imported " + args[i+2] + "\n"), nil, 0, nil
+				}
 			}
 			// Handle realpath/head/ls
 			for _, a := range args {
@@ -186,7 +194,7 @@ func TestServerAllToolsAndGuardrails(t *testing.T) {
 	defer srv.Close()
 	d := srv.Dispatcher()
 
-	// Verify all 16 tools are registered (including list_jobs)
+	// Verify all 18 tools are registered (including kill_all_jobs and import_findings)
 	resp := d.Handle(context.Background(), &protocol.Request{
 		JSONRPC: protocol.JSONRPCVersion,
 		ID:      json.RawMessage("1"),
@@ -195,8 +203,8 @@ func TestServerAllToolsAndGuardrails(t *testing.T) {
 	rb, _ := json.Marshal(resp.Result)
 	var tl protocol.ToolsListResult
 	_ = json.Unmarshal(rb, &tl)
-	if len(tl.Tools) != 16 {
-		t.Fatalf("expected 16 tools, got %d", len(tl.Tools))
+	if len(tl.Tools) != 18 {
+		t.Fatalf("expected 18 tools, got %d", len(tl.Tools))
 	}
 
 	// list_containers only returns allowed aits-acme
@@ -514,5 +522,180 @@ func TestServerTaintTaggingPropagationAndStatus(t *testing.T) {
 	_ = json.Unmarshal([]byte(status2.Content[0].Text), &s2)
 	if s2.AgentID != "agent-2" || s2.Tainted || len(s2.TaintIDs) != 0 {
 		t.Fatalf("expected clean peer agent-2, got: %+v", s2)
+	}
+}
+
+func TestServerKillAllJobsAndImportFindings(t *testing.T) {
+	srv, mr, auditBuf := newMockServer(t, false)
+	defer srv.Close()
+	d := srv.Dispatcher()
+
+	// 1. Start two background jobs and terminate all with kill_all_jobs.
+	res1 := callTool(t, d, "start_job", map[string]any{"container_name": "aits-acme", "command": "sleep 60"})
+	res2 := callTool(t, d, "start_job", map[string]any{"container_name": "aits-acme", "command": "sleep 60"})
+	if res1.IsError || res2.IsError {
+		t.Fatalf("start_job failed: res1=%+v res2=%+v", res1, res2)
+	}
+
+	kRes := callTool(t, d, "kill_all_jobs", nil)
+	if kRes.IsError {
+		t.Fatalf("kill_all_jobs failed: %+v", kRes)
+	}
+	var kOut struct {
+		Killed int `json:"killed"`
+	}
+	if err := json.Unmarshal([]byte(kRes.Content[0].Text), &kOut); err != nil {
+		t.Fatalf("unmarshal kill_all_jobs: %v", err)
+	}
+	if kOut.Killed != 2 {
+		t.Fatalf("expected killed=2, got %+v", kOut)
+	}
+	if !strings.Contains(auditBuf.String(), `"tool":"kill_all_jobs"`) {
+		t.Fatalf("expected kill_all_jobs audit event, got:\n%s", auditBuf.String())
+	}
+
+	kRes2 := callTool(t, d, "kill_all_jobs", map[string]any{})
+	var kOut2 struct {
+		Killed int `json:"killed"`
+	}
+	_ = json.Unmarshal([]byte(kRes2.Content[0].Text), &kOut2)
+	if kOut2.Killed != 0 {
+		t.Fatalf("expected second kill_all_jobs killed=0, got %+v", kOut2)
+	}
+
+	// 2. import_findings rejects unsupported formats before touching container runtime.
+	mr.mu.Lock()
+	callsBefore := len(mr.calls)
+	mr.mu.Unlock()
+
+	for _, badFmt := range []string{"", "xml", "json", "nmap;id"} {
+		badRes := callTool(t, d, "import_findings", map[string]any{
+			"container_name": "aits-acme",
+			"format":         badFmt,
+			"content":        "Host: 10.10.20.14 ()\tPorts: 22/open/tcp//ssh///",
+		})
+		if !badRes.IsError || !strings.Contains(badRes.Content[0].Text, "unsupported format") {
+			t.Fatalf("expected format rejection for %q, got: %+v", badFmt, badRes)
+		}
+	}
+
+	// Oversized content (> 2 MiB) is rejected before container runtime.
+	bigRes := callTool(t, d, "import_findings", map[string]any{
+		"container_name": "aits-acme",
+		"format":         "nmap",
+		"content":        strings.Repeat("A", maxImportFindingsBytes+1),
+	})
+	if !bigRes.IsError || !strings.Contains(bigRes.Content[0].Text, "exceeds max size") {
+		t.Fatalf("expected max size rejection, got: %+v", bigRes)
+	}
+
+	mr.mu.Lock()
+	callsAfterInvalid := len(mr.calls)
+	mr.mu.Unlock()
+	if callsAfterInvalid != callsBefore {
+		t.Fatalf("expected zero container calls on invalid format/size, got %d", callsAfterInvalid-callsBefore)
+	}
+
+	// Non-AITS container rejected.
+	nonAits := callTool(t, d, "import_findings", map[string]any{
+		"container_name": "postgres",
+		"format":         "nmap",
+		"content":        "Nmap scan report for 10.10.20.14",
+	})
+	if !nonAits.IsError || !strings.Contains(nonAits.Content[0].Text, "not managed by AITS") {
+		t.Fatalf("expected non-AITS rejection, got: %+v", nonAits)
+	}
+
+	// Valid imports for nmap, gnmap, and nxc pass stdin directly to `aits-hist import --<fmt> -`.
+	for _, tc := range []struct {
+		fmtName string
+		payload string
+	}{
+		{"nmap", "Nmap scan report for 10.10.20.14\n22/tcp open ssh"},
+		{"gnmap", "Host: 10.10.20.15 ()\tPorts: 80/open/tcp//http///"},
+		{"nxc", "SMB 10.10.20.10 445 DC01 [+] corp.local\\svc_sql:Pass123!"},
+	} {
+		impRes := callTool(t, d, "import_findings", map[string]any{
+			"container_name": "aits-acme",
+			"format":         tc.fmtName,
+			"content":        tc.payload,
+		})
+		if impRes.IsError {
+			t.Fatalf("import_findings(%s) failed: %+v", tc.fmtName, impRes)
+		}
+		var out map[string]any
+		if err := json.Unmarshal([]byte(impRes.Content[0].Text), &out); err != nil {
+			t.Fatalf("unmarshal import_findings(%s): %v", tc.fmtName, err)
+		}
+		if out["format"] != tc.fmtName || out["history_path"] != "/workspace/.aits-history.json" {
+			t.Fatalf("unexpected import_findings(%s) output: %+v", tc.fmtName, out)
+		}
+	}
+
+	mr.mu.Lock()
+	defer mr.mu.Unlock()
+	if len(mr.stdinLog) < 3 {
+		t.Fatalf("expected stdin passed for all 3 imports, got %d", len(mr.stdinLog))
+	}
+	var sawNmap, sawGnmap, sawNxc bool
+	for _, c := range mr.calls {
+		joined := strings.Join(c, " ")
+		if strings.Contains(joined, "exec -i -w /workspace") && strings.Contains(joined, "aits-acme aits-hist import --nmap -") {
+			sawNmap = true
+		}
+		if strings.Contains(joined, "exec -i -w /workspace") && strings.Contains(joined, "aits-acme aits-hist import --gnmap -") {
+			sawGnmap = true
+		}
+		if strings.Contains(joined, "exec -i -w /workspace") && strings.Contains(joined, "aits-acme aits-hist import --nxc -") {
+			sawNxc = true
+		}
+	}
+	if !sawNmap || !sawGnmap || !sawNxc {
+		t.Fatalf("expected direct aits-hist import calls for nmap/gnmap/nxc, got calls: %+v", mr.calls)
+	}
+}
+
+func TestServerImportFindingsOpsecPreFlight(t *testing.T) {
+	var evalReqs []guard.EvalRequest
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/evaluate", func(w http.ResponseWriter, r *http.Request) {
+		var req guard.EvalRequest
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		evalReqs = append(evalReqs, req)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(guard.EvalResponse{Verdict: guard.VerdictAllow, DecisionID: "dec-imp-1"})
+	})
+	mux.HandleFunc("/v1/scrub", func(w http.ResponseWriter, r *http.Request) {
+		var req struct {
+			Text string `json:"text"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(guard.ScrubResponse{Blocked: false, Scrubbed: req.Text})
+	})
+	mux.HandleFunc("/v1/screen", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(guard.ScreenResponse{Verdict: guard.VerdictAllow, Allow: true})
+	})
+
+	sock := startMockOracleServer(t, mux)
+	client, err := guard.NewOpsecClient(sock, 2*time.Second)
+	if err != nil {
+		t.Fatalf("NewOpsecClient: %v", err)
+	}
+	srv, _ := newOpsecTestServer(t, client)
+	defer srv.Close()
+
+	res := callTool(t, srv.Dispatcher(), "import_findings", map[string]any{
+		"container_name": "aits-acme",
+		"format":         "nmap",
+		"content":        "Nmap scan report for 10.10.20.14\n22/tcp open ssh",
+		"agent_id":       "agent-import",
+	})
+	if res.IsError {
+		t.Fatalf("import_findings with Oracle failed: %+v", res)
+	}
+	if len(evalReqs) != 1 || evalReqs[0].Tool != "import_findings" || evalReqs[0].Command != "aits-hist import --nmap -" {
+		t.Fatalf("expected preFlightOpsec for import_findings, got: %+v", evalReqs)
 	}
 }

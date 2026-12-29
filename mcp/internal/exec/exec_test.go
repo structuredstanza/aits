@@ -594,3 +594,59 @@ func TestJobManagerEvictsOldestCompletedJobs(t *testing.T) {
 		t.Fatalf("expected newest completed job %s to be retained: %v", ids[len(ids)-1], err)
 	}
 }
+
+func TestJobManagerKillAll(t *testing.T) {
+	var mu sync.Mutex
+	var procs []*mockProcess
+	fr := &fakeRunner{
+		startFn: func(ctx context.Context, stdout, stderr io.Writer, name string, args ...string) (Process, error) {
+			p := &mockProcess{stdout: stdout, stderr: stderr, done: make(chan struct{})}
+			mu.Lock()
+			procs = append(procs, p)
+			mu.Unlock()
+			return p, nil
+		},
+	}
+	rt := NewRuntime("docker", fr)
+	pool := NewPool(8, 10*time.Second, 30*time.Second)
+	jm := NewJobManager(rt, pool, 1024)
+	defer jm.Close()
+
+	id1, err := jm.StartJob(context.Background(), ExecRequest{Container: "aits-acme", Command: "sleep 30"})
+	if err != nil {
+		t.Fatalf("StartJob 1: %v", err)
+	}
+	id2, err := jm.StartJob(context.Background(), ExecRequest{Container: "aits-acme", Command: "sleep 30"})
+	if err != nil {
+		t.Fatalf("StartJob 2: %v", err)
+	}
+	id3, err := jm.StartJob(context.Background(), ExecRequest{Container: "aits-acme", Command: "sleep 30"})
+	if err != nil {
+		t.Fatalf("StartJob 3: %v", err)
+	}
+
+	// Kill id3 first so KillAll only counts the remaining 2 running jobs.
+	if err := jm.KillJob(id3); err != nil {
+		t.Fatalf("KillJob(id3): %v", err)
+	}
+
+	if got := jm.KillAll(); got != 2 {
+		t.Fatalf("expected KillAll() to kill 2 running jobs, got %d", got)
+	}
+	if got := jm.KillAll(); got != 0 {
+		t.Fatalf("expected second KillAll() to return 0, got %d", got)
+	}
+
+	deadline := time.Now().Add(1 * time.Second)
+	for time.Now().Before(deadline) {
+		p1, _ := jm.PollJob(id1, 0, 0)
+		p2, _ := jm.PollJob(id2, 0, 0)
+		if p1.State == JobKilled && p2.State == JobKilled {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	p1, _ := jm.PollJob(id1, 0, 0)
+	p2, _ := jm.PollJob(id2, 0, 0)
+	t.Fatalf("expected jobs killed after KillAll, got id1=%s id2=%s", p1.State, p2.State)
+}

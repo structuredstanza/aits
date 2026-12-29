@@ -578,3 +578,52 @@ func (r *Runtime) Exec(ctx context.Context, req ExecRequest) (*ExecResult, error
 	}
 	return res, nil
 }
+
+// ExecWithStdin runs argv directly (without shell interpolation) inside container with stdin attached.
+func (r *Runtime) ExecWithStdin(ctx context.Context, container, workingDir string, stdin io.Reader, timeout time.Duration, env []string, argv ...string) (*ExecResult, error) {
+	execCtx := ctx
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		execCtx, cancel = context.WithTimeout(ctx, timeout+hostTimeoutGrace)
+		defer cancel()
+	}
+
+	args := []string{"exec", "-i"}
+	if workingDir != "" {
+		args = append(args, "-w", workingDir)
+	}
+	for _, e := range env {
+		if e != "" {
+			args = append(args, "-e", e)
+		}
+	}
+	args = append(args, container)
+	args = append(args, argv...)
+
+	start := time.Now()
+	stdout, stderr, exitCode, err := r.Runner.RunWithStdin(execCtx, stdin, r.Binary, args...)
+	dur := time.Since(start).Milliseconds()
+
+	res := &ExecResult{
+		Stdout:     string(stdout),
+		Stderr:     string(stderr),
+		ExitCode:   exitCode,
+		DurationMs: dur,
+	}
+
+	if err != nil {
+		if errors.Is(execCtx.Err(), context.DeadlineExceeded) {
+			res.TimedOut = true
+			return res, fmt.Errorf("command timed out after %s", timeout)
+		}
+		if errors.Is(execCtx.Err(), context.Canceled) {
+			return res, context.Canceled
+		}
+		var exitErr *osexec.ExitError
+		if errors.As(err, &exitErr) || exitCode > 0 {
+			return res, nil
+		}
+		return res, err
+	}
+	return res, nil
+}

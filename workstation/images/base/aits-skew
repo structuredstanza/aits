@@ -1,0 +1,152 @@
+#!/usr/bin/env bash
+# AITS Kerberos / Target Clock-Skew Helper (`aits-skew`)
+# Computes clock offset against a target HTTP Date header or explicit --offset,
+# prints the faketime command, or runs a command under faketime.
+
+set -euo pipefail
+
+usage() {
+  cat <<'EOF'
+Usage: aits-skew [options] [-- <command...>]
+
+Options:
+  --target <url|host[:port]>   Query HTTP Date header from target (http/https)
+  --offset <seconds>           Explicit clock offset in seconds (e.g. +25200 or -3600)
+  --exec                       Execute command after -- with faketime (auto-enabled if command given)
+  -h, --help                   Show this help
+
+Examples:
+  aits-skew --target http://dc01.acme.local
+  aits-skew --offset +25200 -- impacket-getTGT acme.local/user:pass
+EOF
+}
+
+TARGET=""
+OFFSET=""
+DO_EXEC=0
+CMD_ARGS=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --target)
+      TARGET="${2:-}"
+      [[ -n "$TARGET" ]] || { echo "error: --target requires a value" >&2; exit 2; }
+      shift 2
+      ;;
+    --target=*)
+      TARGET="${1#--target=}"
+      shift
+      ;;
+    --offset)
+      OFFSET="${2:-}"
+      [[ -n "$OFFSET" ]] || { echo "error: --offset requires a value" >&2; exit 2; }
+      shift 2
+      ;;
+    --offset=*)
+      OFFSET="${1#--offset=}"
+      shift
+      ;;
+    --exec)
+      DO_EXEC=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      CMD_ARGS=("$@")
+      DO_EXEC=1
+      break
+      ;;
+    -*)
+      echo "error: unknown option $1" >&2
+      usage >&2
+      exit 2
+      ;;
+    *)
+      if [[ -z "$TARGET" ]]; then
+        TARGET="$1"
+        shift
+      else
+        CMD_ARGS=("$@")
+        DO_EXEC=1
+        break
+      fi
+      ;;
+  esac
+done
+
+normalize_offset() {
+  local raw="$1" sign="+" digits
+  raw="${raw%s}"
+  if [[ ! "$raw" =~ ^[+-]?[0-9]+$ ]]; then
+    echo "error: invalid offset '$1' (expected integer seconds)" >&2
+    exit 2
+  fi
+  if [[ "$raw" == -* ]]; then
+    sign="-"
+    digits="${raw#-}"
+  else
+    digits="${raw#+}"
+  fi
+  local val=$(( 10#${digits} ))
+  if (( val == 0 )); then
+    printf '+0'
+  elif [[ "$sign" == "-" ]]; then
+    printf -- '-%d' "$val"
+  else
+    printf '+%d' "$val"
+  fi
+}
+
+query_target_offset() {
+  local tgt="$1" url="" hdr="" date_val="" remote_epoch=0 local_epoch=0
+  if [[ "$tgt" == http://* || "$tgt" == https://* ]]; then
+    url="$tgt"
+  else
+    url="http://${tgt}"
+  fi
+
+  command -v curl >/dev/null 2>&1 || { echo "error: curl is required for --target" >&2; exit 1; }
+  hdr="$(curl -sIk --max-time 3 "$url" 2>/dev/null || true)"
+  if [[ -z "$hdr" && "$tgt" != http://* && "$tgt" != https://* ]]; then
+    hdr="$(curl -sIk --max-time 3 "https://${tgt}" 2>/dev/null || true)"
+  fi
+  date_val="$(printf '%s\n' "$hdr" | awk 'BEGIN{IGNORECASE=1} /^date:/ {sub(/^[^:]+:[[:space:]]*/, ""); gsub(/\r/, ""); print; exit}')"
+  if [[ -z "$date_val" ]]; then
+    echo "error: no HTTP Date header received from $tgt" >&2
+    exit 1
+  fi
+  remote_epoch="$(date -u -d "$date_val" +%s 2>/dev/null)" || { echo "error: failed to parse Date header '$date_val'" >&2; exit 1; }
+  local_epoch="$(date -u +%s)"
+  local diff=$(( remote_epoch - local_epoch ))
+  if (( diff >= 0 )); then
+    printf '+%d' "$diff"
+  else
+    printf '%d' "$diff"
+  fi
+}
+
+if [[ -n "$OFFSET" ]]; then
+  OFFSET="$(normalize_offset "$OFFSET")"
+elif [[ -n "$TARGET" ]]; then
+  OFFSET="$(query_target_offset "$TARGET")"
+else
+  usage >&2
+  exit 2
+fi
+
+FT_SPEC="${OFFSET}s"
+
+if (( DO_EXEC )) && [[ ${#CMD_ARGS[@]} -gt 0 ]]; then
+  command -v faketime >/dev/null 2>&1 || {
+    echo "error: faketime is not installed; run: FAKETIME='${FT_SPEC}' ${CMD_ARGS[*]}" >&2
+    exit 1
+  }
+  exec faketime "$FT_SPEC" "${CMD_ARGS[@]}"
+fi
+
+printf 'offset_seconds=%s\n' "$OFFSET"
+printf 'faketime %q <command>\n' "$FT_SPEC"

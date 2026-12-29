@@ -85,6 +85,16 @@ func (a *App) Run(ctx context.Context, args []string) int {
 		err = a.cmdUI(ctx, rest)
 	case "info":
 		err = a.cmdInfo(ctx, st, rest)
+	case "halt":
+		err = a.cmdHalt(ctx, st, rest)
+	case "resume":
+		err = a.cmdResume(ctx, st, rest)
+	case "closeout":
+		err = a.cmdCloseout(ctx, st, rest)
+	case "report":
+		err = a.cmdReport(st, rest)
+	case "sync":
+		err = a.cmdSync(st, rest)
 	case "image", "images":
 		err = a.cmdImage(ctx, st, rest)
 	case "profile", "profiles":
@@ -1534,6 +1544,13 @@ func (a *App) printRootHelp(st Styler) {
   %s       Show detailed container or --profile metadata
 
 %s
+  %s       Pause all running containers & lock OPSEC Oracle
+  %s     Unpause paused containers & unlock OPSEC Oracle
+  %s   Bundle/encrypt evidence archive (optional --wipe)
+  %s     Generate SOC deconfliction CSV & MD/HTML report
+  %s       Encrypted Git-backed team sync (init, push, pull)
+
+%s
   %s      Manage container images (ls, pull, build, create, recipes, rm)
   %s    Manage declarative YAML profiles (ls, show, validate, init)
   %s     Manage global configuration (show, init, path)
@@ -1563,6 +1580,12 @@ func (a *App) printRootHelp(st Styler) {
 		st.Cyan("ls"),
 		st.Cyan("ui"),
 		st.Cyan("info"),
+		st.Bold("Operator Workflows:"),
+		st.Cyan("halt"),
+		st.Cyan("resume"),
+		st.Cyan("closeout"),
+		st.Cyan("report"),
+		st.Cyan("sync"),
 		st.Bold("Management:"),
 		st.Cyan("image"),
 		st.Cyan("profile"),

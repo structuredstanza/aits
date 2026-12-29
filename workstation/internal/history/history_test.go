@@ -452,3 +452,121 @@ func TestFishExportAndQuoting(t *testing.T) {
 		t.Errorf("unexpected FormatUnsetFish: %q, err=%v", uout, err)
 	}
 }
+
+func TestPivotCRUDProxychainsAndShellExport(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), ".aits-history.json")
+
+	// Backward compatibility: load an older store JSON without pivots/next_pivot_id.
+	legacyJSON := `{"version":1,"next_cred_id":1,"next_host_id":1,"creds":[],"hosts":[]}`
+	if err := os.WriteFile(storePath, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatalf("write legacy store: %v", err)
+	}
+	store := NewStore(storePath)
+
+	if _, err := store.AddPivot(Pivot{Name: "bad", Kind: "wireguard"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("expected ErrInvalid for unsupported pivot kind, got %v", err)
+	}
+
+	p1, err := store.AddPivot(Pivot{
+		Name:       "corp-socks",
+		Kind:       "socks5",
+		ListenAddr: "127.0.0.1:1080",
+		TargetCIDR: "10.10.20.0/24",
+		Krb5CCName: "/workspace/admin.ccache",
+		Notes:      "chisel pivot",
+	})
+	if err != nil {
+		t.Fatalf("AddPivot p1: %v", err)
+	}
+	if p1.ID != "p1" {
+		t.Fatalf("expected p1, got %q", p1.ID)
+	}
+
+	p2, err := store.AddPivot(Pivot{
+		Name:       "ligolo-dmz",
+		Kind:       "ligolo",
+		Interface:  "ligolo0",
+		TargetCIDR: "172.16.10.0/24",
+	})
+	if err != nil {
+		t.Fatalf("AddPivot p2: %v", err)
+	}
+
+	found, err := store.FindPivot("CORP-SOCKS")
+	if err != nil || found.ID != p1.ID {
+		t.Fatalf("FindPivot by name: %+v, err=%v", found, err)
+	}
+	listed, err := store.ListPivots("ligolo0")
+	if err != nil || len(listed) != 1 || listed[0].ID != p2.ID {
+		t.Fatalf("ListPivots filter: %+v, err=%v", listed, err)
+	}
+
+	// Shell export with proxychains + KRB5CCNAME.
+	sh := ExportPivotShell(p1, "/workspace/proxychains.conf")
+	for _, want := range []string{
+		"export AITS_PIVOT='corp-socks'",
+		"export AITS_PIVOT_KIND='socks5'",
+		"export AITS_SOCKS_ADDR='127.0.0.1:1080'",
+		"export AITS_PIVOT_TARGET='10.10.20.0/24'",
+		"export PROXYCHAINS_CONF_FILE='/workspace/proxychains.conf'",
+		"export KRB5CCNAME='/workspace/admin.ccache'",
+	} {
+		if !strings.Contains(sh, want) {
+			t.Fatalf("ExportPivotShell missing %q:\n%s", want, sh)
+		}
+	}
+
+	// Non-proxy ligolo pivot without proxychainsPath or Krb5CCName omits those two exports.
+	shLigolo := ExportPivotShell(p2, "")
+	if strings.Contains(shLigolo, "PROXYCHAINS_CONF_FILE") || strings.Contains(shLigolo, "KRB5CCNAME") {
+		t.Fatalf("unexpected PROXYCHAINS_CONF_FILE/KRB5CCNAME in ligolo export:\n%s", shLigolo)
+	}
+
+	// proxychains4.conf generation skips ligolo/ssh and formats proxy host+port.
+	conf := ExportProxychainsConf([]Pivot{
+		p1,
+		p2,
+		{Name: "burp", Kind: "http", ListenAddr: ":8080"},
+		{Name: "old", Kind: "socks4", ListenAddr: "127.0.0.1:9050"},
+	})
+	for _, want := range []string{
+		"strict_chain",
+		"proxy_dns",
+		"tcp_read_time_out 15000",
+		"tcp_connect_time_out 8000",
+		"[ProxyList]",
+		"socks5 127.0.0.1 1080",
+		"http 127.0.0.1 8080",
+		"socks4 127.0.0.1 9050",
+	} {
+		if !strings.Contains(conf, want) {
+			t.Fatalf("ExportProxychainsConf missing %q:\n%s", want, conf)
+		}
+	}
+	if strings.Contains(conf, "ligolo") {
+		t.Fatalf("proxychains conf should not contain ligolo:\n%s", conf)
+	}
+
+	// UnsetShell includes all pivot + Kerberos variables.
+	uAll, err := UnsetShell("")
+	if err != nil {
+		t.Fatalf("UnsetShell: %v", err)
+	}
+	for _, v := range PivotEnvVars {
+		if !strings.Contains(uAll, v) {
+			t.Fatalf("UnsetShell(\"\") missing %s: %q", v, uAll)
+		}
+	}
+	uPivots, err := UnsetShell("pivots")
+	if err != nil || !strings.Contains(uPivots, "KRB5CCNAME") || strings.Contains(uPivots, "AITS_CRED_ID") {
+		t.Fatalf("UnsetShell(\"pivots\") unexpected: %q, err=%v", uPivots, err)
+	}
+
+	// RemovePivot by name.
+	if err := store.RemovePivot("corp-socks"); err != nil {
+		t.Fatalf("RemovePivot: %v", err)
+	}
+	if _, err := store.FindPivot("p1"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after RemovePivot, got %v", err)
+	}
+}

@@ -270,6 +270,19 @@ func TestCLI_FormatStatusTTY(t *testing.T) {
 	if !strings.HasPrefix(degOut, "DEGRADED ") || !strings.Contains(degOut, "roe_error") || !strings.Contains(degOut, "roe.yml not found") {
 		t.Fatalf("expected DEGRADED badge and roe_error line, got:\n%s", degOut)
 	}
+
+	// Halted -> top badge flips to HALTED (red in color mode) and halt_reason renders.
+	stHalt := st
+	stHalt.Halted = true
+	stHalt.HaltReason = "exfil anomaly detected"
+	haltPlain := formatStatusTTY(stHalt, 80, tui.PlainTheme())
+	if !strings.HasPrefix(haltPlain, "HALTED ") || !strings.Contains(haltPlain, "halt_reason") || !strings.Contains(haltPlain, "exfil anomaly detected") {
+		t.Fatalf("expected HALTED badge and halt_reason line, got:\n%s", haltPlain)
+	}
+	haltColor := formatStatusTTY(stHalt, 80, tui.NewTheme(true, true))
+	if !strings.Contains(haltColor, tui.NewTheme(true, true).Badge("HALTED", "err")) {
+		t.Fatalf("expected red HALTED badge in color mode, got:\n%s", haltColor)
+	}
 }
 
 func TestCLI_FormatValidateRoEAndKBSearchTTY(t *testing.T) {
@@ -1335,5 +1348,84 @@ func TestCLI_EvaluateAndKBWithToolManifest(t *testing.T) {
 	var hostResp eval.Response
 	if err := json.Unmarshal([]byte(hostOut), &hostResp); err != nil || hostResp.NoiseScore != 68 || hostResp.CoverageStatus != "matched" {
 		t.Fatalf("unexpected AITS_HOME host manifest evaluate response: err=%v resp=%+v", err, hostResp)
+	}
+}
+
+func TestCLI_HaltResumeAndTUIHaltedBadge(t *testing.T) {
+	dir := t.TempDir()
+	loudYAML := strings.Replace(roe.Template("cli-halt"), "posture: stealth", "posture: loud", 1)
+	r, err := roe.Parse([]byte(loudYAML))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := eval.NewEvaluator(r, nil, nil)
+	ev.VPN = alwaysUpVPNCLI{}
+	ev.Now = func() time.Time { return time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC) }
+
+	sock := filepath.Join(dir, "opsec.sock")
+	srv := server.NewServer(sock, Version, ev, nil, nil)
+	if err := srv.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx) }()
+
+	client := server.NewClient(sock, time.Second)
+	for i := 0; i < 20; i++ {
+		if _, err := client.Status(ctx); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 1. aits-oracle halt --socket ... --reason "..."
+	code, haltOut := captureStdout(t, func() int {
+		return run([]string{"halt", "--socket", sock, "--reason", "operator panic stop", "--json"})
+	})
+	if code != 0 {
+		t.Fatalf("halt exited %d: %s", code, haltOut)
+	}
+	var stHalt server.StatusResponse
+	if err := json.Unmarshal([]byte(haltOut), &stHalt); err != nil || !stHalt.Halted || stHalt.HaltReason != "operator panic stop" {
+		t.Fatalf("unexpected halt output: err=%v out=%s", err, haltOut)
+	}
+
+	// Evaluation via daemon must DENY with panic_halt while halted.
+	evalCode, evalOut := captureStdout(t, func() int {
+		return run([]string{"evaluate", "--socket", sock, "--json", "--command", "nmap -sS -T2 10.10.20.14"})
+	})
+	if evalCode != 1 {
+		t.Fatalf("evaluate while halted exited %d, want 1", evalCode)
+	}
+	var evResp eval.Response
+	if err := json.Unmarshal([]byte(evalOut), &evResp); err != nil || evResp.Verdict != eval.VerdictDeny || evResp.Stage != "panic_halt" {
+		t.Fatalf("expected panic_halt DENY JSON, got err=%v out=%s", err, evalOut)
+	}
+
+	// TUI top header strip renders red HALTED badge when halted.
+	tuiLines := renderOracleTUILines(&stHalt, nil, nil, sock, 0, 100, 10, tui.NewTheme(true, true))
+	if !strings.Contains(tuiLines[0], tui.NewTheme(true, true).Badge("HALTED", "err")) {
+		t.Fatalf("expected red HALTED badge in TUI top header, got %q", tuiLines[0])
+	}
+
+	// 2. aits-oracle resume --socket ...
+	code, resOut := captureStdout(t, func() int {
+		return run([]string{"resume", "--socket", sock, "--json"})
+	})
+	if code != 0 {
+		t.Fatalf("resume exited %d: %s", code, resOut)
+	}
+	var stRes server.StatusResponse
+	if err := json.Unmarshal([]byte(resOut), &stRes); err != nil || stRes.Halted || stRes.HaltReason != "" {
+		t.Fatalf("unexpected resume output: err=%v out=%s", err, resOut)
+	}
+
+	// Evaluation succeeds again after resume.
+	evalCode2, _ := captureStdout(t, func() int {
+		return run([]string{"evaluate", "--socket", sock, "--json", "--command", "nmap -sS -T2 10.10.20.14"})
+	})
+	if evalCode2 != 0 {
+		t.Fatalf("evaluate after resume exited %d, want 0", evalCode2)
 	}
 }

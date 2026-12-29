@@ -105,22 +105,26 @@ func (s *Store) loadUnlocked() (*StoreData, error) {
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return &StoreData{
-				Version:    storeVersion,
-				NextCredID: 1,
-				NextHostID: 1,
-				Creds:      []Credential{},
-				Hosts:      []Host{},
+				Version:     storeVersion,
+				NextCredID:  1,
+				NextHostID:  1,
+				NextPivotID: 1,
+				Creds:       []Credential{},
+				Hosts:       []Host{},
+				Pivots:      []Pivot{},
 			}, nil
 		}
 		return nil, fmt.Errorf("read store: %w", err)
 	}
 	if len(strings.TrimSpace(string(raw))) == 0 {
 		return &StoreData{
-			Version:    storeVersion,
-			NextCredID: 1,
-			NextHostID: 1,
-			Creds:      []Credential{},
-			Hosts:      []Host{},
+			Version:     storeVersion,
+			NextCredID:  1,
+			NextHostID:  1,
+			NextPivotID: 1,
+			Creds:       []Credential{},
+			Hosts:       []Host{},
+			Pivots:      []Pivot{},
 		}, nil
 	}
 
@@ -137,11 +141,17 @@ func (s *Store) loadUnlocked() (*StoreData, error) {
 	if data.Hosts == nil {
 		data.Hosts = []Host{}
 	}
+	if data.Pivots == nil {
+		data.Pivots = []Pivot{}
+	}
 	if data.NextCredID < 1 {
 		data.NextCredID = nextIDFromCreds(data.Creds)
 	}
 	if data.NextHostID < 1 {
 		data.NextHostID = nextIDFromHosts(data.Hosts)
+	}
+	if data.NextPivotID < 1 {
+		data.NextPivotID = nextIDFromPivots(data.Pivots)
 	}
 	return &data, nil
 }
@@ -203,6 +213,16 @@ func nextIDFromHosts(hosts []Host) int {
 	maxID := 0
 	for _, h := range hosts {
 		if n := parseNumericSuffix(h.ID, "h"); n > maxID {
+			maxID = n
+		}
+	}
+	return maxID + 1
+}
+
+func nextIDFromPivots(pivots []Pivot) int {
+	maxID := 0
+	for _, p := range pivots {
+		if n := parseNumericSuffix(p.ID, "p"); n > maxID {
 			maxID = n
 		}
 	}
@@ -417,6 +437,11 @@ func matchesHost(h Host, q string) bool {
 			return true
 		}
 	}
+	for _, t := range h.Tags {
+		if strings.Contains(strings.ToLower(t), q) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -486,4 +511,121 @@ func (s *Store) DeleteHost(id string) error {
 		}
 		return fmt.Errorf("%w: host %q", ErrNotFound, id)
 	})
+}
+
+// AddPivot validates and persists a new pivot.
+func (s *Store) AddPivot(p Pivot) (Pivot, error) {
+	if err := p.Validate(); err != nil {
+		return Pivot{}, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	p.Kind = strings.ToLower(strings.TrimSpace(p.Kind))
+	p.Name = strings.TrimSpace(p.Name)
+	var created Pivot
+	err := s.withLock(true, func() error {
+		data, err := s.loadUnlocked()
+		if err != nil {
+			return err
+		}
+		if strings.TrimSpace(p.ID) == "" {
+			p.ID = fmt.Sprintf("p%d", data.NextPivotID)
+			data.NextPivotID++
+		} else {
+			for _, existing := range data.Pivots {
+				if existing.ID == p.ID {
+					return fmt.Errorf("%w: duplicate pivot ID %q", ErrInvalid, p.ID)
+				}
+			}
+			if n := parseNumericSuffix(p.ID, "p"); n >= data.NextPivotID {
+				data.NextPivotID = n + 1
+			}
+		}
+		if p.CreatedAt.IsZero() {
+			p.CreatedAt = time.Now().UTC()
+		}
+		data.Pivots = append(data.Pivots, p)
+		if err := s.saveUnlocked(data); err != nil {
+			return err
+		}
+		created = p
+		return nil
+	})
+	return created, err
+}
+
+// ListPivots returns all pivots matching the optional case-insensitive filter.
+func (s *Store) ListPivots(filter string) ([]Pivot, error) {
+	var out []Pivot
+	err := s.withLock(false, func() error {
+		data, err := s.loadUnlocked()
+		if err != nil {
+			return err
+		}
+		q := strings.ToLower(strings.TrimSpace(filter))
+		out = make([]Pivot, 0, len(data.Pivots))
+		for _, p := range data.Pivots {
+			if q == "" || matchesPivot(p, q) {
+				out = append(out, p)
+			}
+		}
+		return nil
+	})
+	return out, err
+}
+
+func matchesPivot(p Pivot, q string) bool {
+	fields := []string{p.ID, p.Name, p.Kind, p.ListenAddr, p.TargetCIDR, p.Interface, p.Krb5CCName, p.Notes}
+	for _, f := range fields {
+		if strings.Contains(strings.ToLower(f), q) {
+			return true
+		}
+	}
+	return false
+}
+
+// FindPivot retrieves a pivot by ID or case-insensitive name.
+func (s *Store) FindPivot(idOrName string) (Pivot, error) {
+	var found Pivot
+	err := s.withLock(false, func() error {
+		data, err := s.loadUnlocked()
+		if err != nil {
+			return err
+		}
+		if idx := findPivotIndex(data.Pivots, idOrName); idx >= 0 {
+			found = data.Pivots[idx]
+			return nil
+		}
+		return fmt.Errorf("%w: pivot %q", ErrNotFound, idOrName)
+	})
+	return found, err
+}
+
+// RemovePivot removes a pivot by ID or case-insensitive name.
+func (s *Store) RemovePivot(idOrName string) error {
+	return s.withLock(true, func() error {
+		data, err := s.loadUnlocked()
+		if err != nil {
+			return err
+		}
+		idx := findPivotIndex(data.Pivots, idOrName)
+		if idx < 0 {
+			return fmt.Errorf("%w: pivot %q", ErrNotFound, idOrName)
+		}
+		data.Pivots = append(data.Pivots[:idx], data.Pivots[idx+1:]...)
+		return s.saveUnlocked(data)
+	})
+}
+
+func findPivotIndex(pivots []Pivot, idOrName string) int {
+	q := strings.TrimSpace(idOrName)
+	for i, p := range pivots {
+		if p.ID == q {
+			return i
+		}
+	}
+	for i, p := range pivots {
+		if strings.EqualFold(p.Name, q) {
+			return i
+		}
+	}
+	return -1
 }
