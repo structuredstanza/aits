@@ -5,7 +5,7 @@
 rules:
   - name: kerberos-ticket-capture
     description: Snapshot active Kerberos credential cache ($KRB5CCNAME) and ticket listing on Kerberos tooling execution
-    command_regex: "(getTGT|getST|certipy|kinit|impacket|nxc|netexec)"
+    command_regex: "(^\\s*|[;&|\\n]\\s*)(?:(?:sudo|proxychains4?)\\s+)*(?:[\\w/.-]*/)?(getTGT|getST|certipy|kinit|impacket[-a-zA-Z0-9_]*|nxc|netexec)\\b"
     binaries:
       - getTGT.py
       - getST.py
@@ -23,7 +23,7 @@ rules:
 
   - name: vpn-network-change
     description: Snapshot /etc/hosts and interface routing state after VPN or network route changes
-    command_regex: "(openvpn|wg-quick|\\bwg\\b|ip\\s+route)"
+    command_regex: "(^\\s*|[;&|\\n]\\s*)(?:(?:sudo|proxychains4?)\\s+)*(?:[\\w/.-]*/)?(openvpn|wg-quick|wg|ip\\s+route)\\b"
     binaries:
       - openvpn
       - wg
@@ -37,7 +37,7 @@ rules:
 
   - name: credential-access
     description: Capture redacted operator environment snapshot on credential extraction or AITS credential manager activity
-    command_regex: "(secretsdump|lsassy|bloodyAD|aits-hist|\\baih\\b)"
+    command_regex: "(^\\s*|[;&|\\n]\\s*)(?:(?:sudo|proxychains4?)\\s+)*(?:[\\w/.-]*/)?(secretsdump(?:\\.py)?|impacket-secretsdump|lsassy|bloodyAD|aits-hist|aih)\\b"
     binaries:
       - secretsdump.py
       - impacket-secretsdump

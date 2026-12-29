@@ -161,14 +161,22 @@ write_manifest() {
     return 0
   fi
   local manifest="${RESOURCES_DIR}/MANIFEST.txt"
+  local -a hash_cmd=()
+  if command -v sha256sum >/dev/null 2>&1; then
+    hash_cmd=(sha256sum)
+  elif command -v shasum >/dev/null 2>&1; then
+    hash_cmd=(shasum -a 256)
+  fi
   {
     printf '# AITS Offline Resources Manifest\n'
     printf '# Updated: %s\n\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-    if command -v sha256sum >/dev/null 2>&1; then
-      find "${RESOURCES_DIR}" -maxdepth 3 -type f \
+    if [[ ${#hash_cmd[@]} -gt 0 ]]; then
+      while IFS= read -r f; do
+        "${hash_cmd[@]}" "${f}"
+      done < <(find "${RESOURCES_DIR}" -maxdepth 3 -type f \
         ! -path '*/.git/*' \
         ! -name 'MANIFEST.txt' \
-        -print0 | sort -z | xargs -0 -r sha256sum
+        | LC_ALL=C sort)
     fi
   } > "${manifest}"
   log "Wrote manifest to ${manifest}"

@@ -7,6 +7,7 @@ import (
 	"os/signal"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -113,18 +114,35 @@ func WatchResize() (<-chan struct{}, func()) {
 }
 
 func waitReadable(fd uintptr, timeoutMs int64) bool {
-	if fd >= 1024 {
+	var probe syscall.FdSet
+	bitsPerWord := uintptr(unsafe.Sizeof(probe.Bits[0]) * 8)
+	if fd >= uintptr(len(probe.Bits))*bitsPerWord {
 		return true
 	}
-	var readFds syscall.FdSet
-	idx := fd / 64
-	bit := uint(fd % 64)
-	readFds.Bits[idx] |= 1 << bit
+	idx := fd / bitsPerWord
+	bit := uint(fd % bitsPerWord)
 
-	tv := syscall.Timeval{
-		Sec:  timeoutMs / 1000,
-		Usec: (timeoutMs % 1000) * 1000,
+	if timeoutMs < 0 {
+		timeoutMs = 0
 	}
-	n, err := syscall.Select(int(fd)+1, &readFds, nil, nil, &tv)
-	return err == nil && n > 0
+	deadline := time.Now().Add(time.Duration(timeoutMs) * time.Millisecond)
+
+	for {
+		var readFds syscall.FdSet
+		readFds.Bits[idx] |= 1 << bit
+
+		rem := time.Until(deadline)
+		if rem < 0 {
+			rem = 0
+		}
+		tv := syscall.NsecToTimeval(rem.Nanoseconds())
+		n, err := syscall.Select(int(fd)+1, &readFds, nil, nil, &tv)
+		if err == syscall.EINTR {
+			if time.Until(deadline) <= 0 {
+				return false
+			}
+			continue
+		}
+		return err == nil && n > 0
+	}
 }

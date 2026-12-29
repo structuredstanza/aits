@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -109,6 +110,9 @@ dispatch:
 	}
 
 	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
 		if errors.Is(err, ErrSelectionCanceled) {
 			return 130
 		}
@@ -131,7 +135,7 @@ Commands:
   import      [--nmap FILE|-] [--gnmap FILE|-] [--nxc FILE|-] [--json]
   ls          [creds|hosts|pivots] [--filter QUERY] [--json] [--reveal]
   rm          <creds|hosts|pivots> <id|name>
-  update      <creds|hosts> <id> [flags]
+  update      <creds|hosts|pivots> <id|name> [flags]
   set         <creds|hosts|pivots> [<id|name>] [--fish]  Emit shell exports (interactive TTY selector if omitted)
   unset       [creds|hosts|pivots] [--fish]              Emit shell unset statements
   export      <creds|hosts|pivots> [--etc-hosts | --csv | --json | --proxychains] [--out PATH]
@@ -246,11 +250,11 @@ func cmdAdd(store *history.Store, args []string, stdout, stderr io.Writer) error
 
 func cmdUpdate(store *history.Store, args []string, stdout, stderr io.Writer) error {
 	if len(args) < 2 {
-		return errors.New("usage: aits-hist update <creds|hosts> <id> [flags]")
+		return errors.New("usage: aits-hist update <creds|hosts|pivots> <id|name> [flags]")
 	}
 	kind, ok := normalizeKind(args[0])
 	if !ok {
-		return fmt.Errorf("unknown resource %q (expected creds or hosts)", args[0])
+		return fmt.Errorf("unknown resource %q (expected creds, hosts, or pivots)", args[0])
 	}
 	id := args[1]
 
@@ -308,8 +312,35 @@ func cmdUpdate(store *history.Store, args []string, stdout, stderr io.Writer) er
 		}
 		fmt.Fprintf(stdout, "Updated host %s (%s)\n", updated.ID, updated.IP)
 		return nil
+
+	case "pivots":
+		existing, err := store.FindPivot(id)
+		if err != nil {
+			return err
+		}
+		fs := flag.NewFlagSet("update pivots", flag.ContinueOnError)
+		fs.SetOutput(stderr)
+		fs.StringVar(&existing.Name, "name", existing.Name, "pivot name")
+		fs.StringVar(&existing.Kind, "kind", existing.Kind, "pivot kind: socks5|socks4|http|ligolo|ssh")
+		fs.StringVar(&existing.Kind, "type", existing.Kind, "pivot kind: socks5|socks4|http|ligolo|ssh")
+		fs.StringVar(&existing.ListenAddr, "listen", existing.ListenAddr, "listen address (host:port)")
+		fs.StringVar(&existing.TargetCIDR, "target", existing.TargetCIDR, "target CIDR")
+		fs.StringVar(&existing.Interface, "iface", existing.Interface, "tunnel interface")
+		fs.StringVar(&existing.Krb5CCName, "krb5", existing.Krb5CCName, "Kerberos ccache path")
+		fs.StringVar(&existing.Notes, "notes", existing.Notes, "notes")
+		if err := fs.Parse(args[2:]); err != nil {
+			return err
+		}
+		updated, err := store.UpdatePivot(existing)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(stdout, "Updated pivot %s (%s / %s)\n", updated.ID, updated.Name, updated.Kind)
+		return nil
+
+	default:
+		return fmt.Errorf("unknown resource %q (expected creds, hosts, or pivots)", args[0])
 	}
-	return nil
 }
 
 func cmdList(store *history.Store, args []string, stdout, stderr io.Writer, getenv func(string) string) error {
@@ -763,9 +794,13 @@ func cmdSet(store *history.Store, args []string, stdout, stderr io.Writer, selec
 				if err := os.MkdirAll(filepath.Dir(proxychainsPath), 0o700); err != nil {
 					return fmt.Errorf("create proxychains dir: %w", err)
 				}
-				if err := os.WriteFile(proxychainsPath, []byte(conf), 0o600); err != nil {
+				if err := writeFileAtomic(proxychainsPath, []byte(conf), 0o600); err != nil {
 					return fmt.Errorf("write proxychains config: %w", err)
 				}
+			} else if _, _, err := net.SplitHostPort(strings.TrimSpace(pivot.ListenAddr)); err != nil {
+				fmt.Fprintf(stderr, "warning: pivot %q listen address %q is invalid host:port (%v); proxychains.conf not written\n", pivot.Name, pivot.ListenAddr, err)
+			} else {
+				fmt.Fprintf(stderr, "warning: pivot %q listen address %q has invalid port; proxychains.conf not written\n", pivot.Name, pivot.ListenAddr)
 			}
 		}
 
@@ -798,6 +833,36 @@ func resolveProxychainsPath(store *history.Store, getenv func(string) string) st
 		return "/workspace/proxychains.conf"
 	}
 	return filepath.Join(filepath.Dir(store.Path()), "proxychains.conf")
+}
+
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(perm); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func cmdUnset(args []string, stdout, stderr io.Writer, getenv func(string) string) error {

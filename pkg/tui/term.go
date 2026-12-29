@@ -74,6 +74,7 @@ const (
 	KeyCtrlP
 	KeyCtrlR
 	KeyCtrlU
+	KeyUnknown
 )
 
 // Key represents a single decoded key press from terminal input.
@@ -125,6 +126,8 @@ func (k Key) String() string {
 		return "CtrlR"
 	case KeyCtrlU:
 		return "CtrlU"
+	case KeyUnknown:
+		return "Unknown"
 	default:
 		return "Unknown"
 	}
@@ -159,6 +162,9 @@ func ReadKey(r io.Reader) (Key, error) {
 		return readEscapeKey(r)
 	}
 
+	if b[0] < 0x20 || b[0] == 0x7f {
+		return Key{Kind: KeyUnknown}, nil
+	}
 	if b[0] < 0x80 {
 		return Key{Kind: KeyRune, Rune: rune(b[0])}, nil
 	}

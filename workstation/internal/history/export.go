@@ -311,7 +311,7 @@ func ExportCredsCSV(creds []Credential) (string, error) {
 func ExportHostsCSV(hosts []Host) (string, error) {
 	var buf bytes.Buffer
 	w := csv.NewWriter(&buf)
-	if err := w.Write([]string{"id", "ip", "hostname", "role", "os", "notes", "created_at"}); err != nil {
+	if err := w.Write([]string{"id", "ip", "hostname", "role", "os", "tags", "notes", "created_at"}); err != nil {
 		return "", err
 	}
 	for _, h := range hosts {
@@ -321,6 +321,7 @@ func ExportHostsCSV(hosts []Host) (string, error) {
 			h.Hostname,
 			h.Role,
 			h.OS,
+			strings.Join(h.Tags, ","),
 			h.Notes,
 			formatTime(h.CreatedAt),
 		}

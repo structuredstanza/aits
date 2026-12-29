@@ -91,6 +91,8 @@ function getWebviewHtml(opts) {
           <span>AITS BENCH</span>
         </div>
         <select id="project-select" class="project-select" aria-label="Active Project"></select>
+        <button id="btn-new-project" type="button" class="btn-compact">+ Project</button>
+        <button id="btn-edit-scope" type="button" class="btn-compact">Scope</button>
         <nav id="view-switcher" class="view-switcher" aria-label="Workspace Views">
           <button id="tab-view-rooms" type="button" class="view-tab active" data-view="rooms">Rooms</button>
           <button id="tab-view-target-map" type="button" class="view-tab" data-view="target-map">Target Map</button>
@@ -108,7 +110,7 @@ function getWebviewHtml(opts) {
       <div class="status-strip-group">
         <span id="status-containers" class="status-pill">CONTAINERS: 0</span>
         <span id="status-targets" class="status-pill">TARGETS: 0</span>
-        <span id="status-customizations" class="status-pill">RULES:0 SKILLS:0 HOOKS:0</span>
+        <span id="status-customizations" class="status-pill">RULES:0 SKILLS:0</span>
       </div>
       <div class="status-strip-group oracle-meter" aria-label="Room OPSEC Meter">
         <span id="oracle-posture" class="status-pill">ORACLE: STANDALONE</span>
@@ -283,6 +285,52 @@ function getWebviewHtml(opts) {
             <button id="btn-save-apikey" type="submit" class="btn-accent btn-compact">Save &amp; Probe Models</button>
             <button id="btn-clear-apikey" type="button" class="btn-danger btn-compact">Clear Key</button>
             <button id="btn-cancel-apikey" type="button" class="btn-compact">Close</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div id="project-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Create Project">
+    <div class="modal-card">
+      <div class="panel-header">
+        <span>NEW ENGAGEMENT PROJECT</span>
+        <button id="btn-close-project" type="button" class="btn-icon" aria-label="Close New Project dialog">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p class="modal-hint">Create a separate engagement project with isolated rooms, target map, kill-chain, and scope rules.</p>
+        <form id="project-form" class="kc-form">
+          <label class="modal-label" for="project-name-input">Project Name</label>
+          <input id="project-name-input" type="text" required placeholder="e.g. Acme Internal AD Assessment">
+          <label class="modal-label" for="project-inscope-input">In-Scope Targets (comma or newline separated)</label>
+          <textarea id="project-inscope-input" placeholder="10.10.20.0/24&#10;*.acme.local"></textarea>
+          <label class="modal-label" for="project-outscope-input">Out-of-Scope Targets (comma or newline separated)</label>
+          <textarea id="project-outscope-input" placeholder="10.10.20.1&#10;prod-db.acme.local"></textarea>
+          <div class="modal-actions">
+            <button id="btn-save-project" type="submit" class="btn-accent btn-compact">Create Project</button>
+            <button id="btn-cancel-project" type="button" class="btn-compact">Cancel</button>
+          </div>
+        </form>
+      </div>
+    </div>
+  </div>
+
+  <div id="scope-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Engagement Scope">
+    <div class="modal-card">
+      <div class="panel-header">
+        <span>ENGAGEMENT SCOPE</span>
+        <button id="btn-close-scope" type="button" class="btn-icon" aria-label="Close Scope dialog">&times;</button>
+      </div>
+      <div class="modal-body">
+        <p id="scope-modal-project" class="modal-hint">Declare authorized in-scope and explicitly excluded out-of-scope targets.</p>
+        <form id="scope-form" class="kc-form">
+          <label class="modal-label" for="scope-in-input">In-Scope Targets (comma or newline separated)</label>
+          <textarea id="scope-in-input" placeholder="10.10.20.0/24&#10;*.acme.local"></textarea>
+          <label class="modal-label" for="scope-out-input">Out-of-Scope Targets (DO NOT TARGET)</label>
+          <textarea id="scope-out-input" placeholder="10.10.20.1&#10;prod-db.acme.local"></textarea>
+          <div class="modal-actions">
+            <button id="btn-save-scope" type="submit" class="btn-accent btn-compact">Save Scope</button>
+            <button id="btn-cancel-scope" type="button" class="btn-compact">Cancel</button>
           </div>
         </form>
       </div>

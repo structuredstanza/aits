@@ -62,4 +62,5 @@ jobs:
           make package-bench
           ./bin/aits version
           ./bin/aits-oracle version
-          test -s dist/aits-bench-0.1.0.vsix
+          VSIX_VER="$(python3 -c 'import json; print(json.load(open("studio/package.json"))["version"])')"
+          test -s "dist/aits-bench-${VSIX_VER}.vsix"

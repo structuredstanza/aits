@@ -28,6 +28,8 @@ func NewInlineRegion(out io.Writer, theme Theme, isTTY bool) *InlineRegion {
 	}
 }
 
+var inlineLineSanitizer = strings.NewReplacer("\r\n", " ", "\n", " ", "\r", " ")
+
 // Render draws lines in-place, clamping every line to cols visible columns.
 func (r *InlineRegion) Render(lines []string, cols int) {
 	if r.Out == nil {
@@ -41,6 +43,9 @@ func (r *InlineRegion) Render(lines []string, cols int) {
 
 	var frameBuf strings.Builder
 	for _, line := range lines {
+		if strings.ContainsAny(line, "\r\n") {
+			line = inlineLineSanitizer.Replace(line)
+		}
 		if cols > 0 {
 			line = Truncate(line, cols)
 		}

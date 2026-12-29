@@ -171,6 +171,10 @@ textarea:focus-visible {
   min-width: 0;
 }
 
+.topbar-left {
+  flex-wrap: wrap;
+}
+
 .brand-mark {
   display: flex;
   align-items: center;
@@ -604,6 +608,12 @@ textarea:focus-visible {
   border-color: var(--cloud-border);
 }
 
+.opsec-badge.badge-danger {
+  color: var(--danger-fg);
+  background: var(--danger-bg);
+  border-color: var(--danger-border);
+}
+
 .opsec-badge.taint-badge {
   color: var(--cloud-fg);
   background: var(--cloud-bg);
@@ -915,6 +925,15 @@ textarea:focus-visible {
   cursor: pointer;
 }
 
+.svg-node:focus-visible {
+  outline: none;
+}
+
+.svg-node:focus-visible .svg-node-box {
+  stroke: var(--accent);
+  stroke-width: 2.5;
+}
+
 .svg-node-box {
   fill: #101010;
   stroke: #4a4a4a;
@@ -1153,9 +1172,32 @@ textarea:focus-visible {
 }
 
 .kc-form input,
-.kc-form select {
+.kc-form select,
+.kc-form textarea {
   padding: 5px 8px;
   width: 100%;
+}
+
+.kc-form textarea {
+  min-height: 68px;
+  resize: vertical;
+  font-family: var(--font-mono);
+}
+
+.modal-label {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: var(--accent);
+}
+
+.sr-only-copy {
+  position: fixed;
+  left: -9999px;
+  top: 0;
+  opacity: 0;
+  pointer-events: none;
 }
 
 /* Atlas Search */
@@ -1180,9 +1222,11 @@ textarea:focus-visible {
   cursor: pointer;
 }
 
-.atlas-result:hover {
+.atlas-result:hover,
+.atlas-result:focus-visible {
   border-color: var(--accent);
   background: var(--bg-surface-hover);
+  outline: none;
 }
 
 .atlas-result-head {

@@ -17,6 +17,32 @@ const { buildTargetEnvironment, revealCredentialSecret } = require('./targetMap'
 const MAX_LLM_HISTORY_MESSAGES = 80;
 
 /**
+ * Returns true when a URL targets a loopback address (127.0.0.0/8, localhost, ::1).
+ * @param {string} rawUrl
+ * @returns {boolean}
+ */
+function isLoopbackUrl(rawUrl) {
+  if (!rawUrl || typeof rawUrl !== 'string') return true;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    const host = String(parsed.hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+    return host === 'localhost' || host === '::1' || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+  } catch (_) {
+    return false;
+  }
+}
+
+/**
+ * Normalizes comma/newline-separated scope values into a deduplicated string array.
+ * @param {string | string[] | undefined} raw
+ * @returns {string[]}
+ */
+function normalizeScopeList(raw) {
+  const list = Array.isArray(raw) ? raw : String(raw || '').split(/[\n,]+/);
+  return Array.from(new Set(list.map((s) => String(s || '').trim()).filter(Boolean)));
+}
+
+/**
  * Formats an MCP exec result combining stdout, stderr (if non-empty), and non-zero exit code.
  * @param {any} result
  * @returns {string}
@@ -241,6 +267,13 @@ class BenchCore {
     this._onSetApiKey = typeof opts.onSetApiKey === 'function' ? opts.onSetApiKey : null;
     this._localHaltOverride = false;
     this._localHaltReason = '';
+    this._redactCloud = opts.redactCloud !== undefined ? Boolean(opts.redactCloud) : true;
+    this._ollamaUrl = opts.ollamaUrl || PROVIDERS.ollama.baseUrl;
+    this._lmStudioUrl = opts.lmStudioUrl || PROVIDERS.lmstudio.baseUrl;
+    /** @type {Set<string>} */
+    this._busySessions = new Set();
+    /** @type {any} */
+    this._pendingAtlasResults = null;
 
     const storageDir = opts.storageDir || path.join(opts.aitsHome || path.join(os.homedir(), '.aits'), 'bench');
     this.store = opts.store || new BenchStore(storageDir);
@@ -609,10 +642,26 @@ class BenchCore {
       ? cust.hooks.length
       : (cust.hooks && typeof cust.hooks === 'object' ? Object.keys(cust.hooks).length : 0);
 
+    const redactCloud = this.llmRouter && typeof this.llmRouter.redactCloud === 'boolean'
+      ? this.llmRouter.redactCloud
+      : this._redactCloud;
+    const ollamaUrl = this.llmRouter && typeof this.llmRouter.ollamaUrl === 'string' && this.llmRouter.ollamaUrl
+      ? this.llmRouter.ollamaUrl
+      : this._ollamaUrl;
+    const lmStudioUrl = this.llmRouter && typeof this.llmRouter.lmStudioUrl === 'string' && this.llmRouter.lmStudioUrl
+      ? this.llmRouter.lmStudioUrl
+      : this._lmStudioUrl;
+
     return {
       projects: this.getHydratedProjects(),
       activeProjectId: this.activeProjectId,
       activeRoomId: this.activeRoomId,
+      busySessions: Array.from(this._busySessions),
+      redactCloud,
+      localProviderLoopback: {
+        ollama: isLoopbackUrl(ollamaUrl),
+        lmstudio: isLoopbackUrl(lmStudioUrl)
+      },
       containers: this.containers,
       providers: PROVIDERS,
       probedModels: this.probedModels,
@@ -746,27 +795,74 @@ class BenchCore {
           this.notice = `READY · ${this.containers.length} CONTAINER(S) · ${(this.targetMap.hosts || []).length} TARGET(S)`;
         }
         this.postState(sink);
+        if (this._pendingAtlasResults) {
+          const pending = this._pendingAtlasResults;
+          this._pendingAtlasResults = null;
+          this._emit(pending, sink);
+        }
         return;
       }
 
       case 'createProject': {
+        const rawScope = msg.scope && typeof msg.scope === 'object' ? msg.scope : {};
         const proj = this.store.createProject({
           name: msg.name || 'New Engagement',
           containers: Array.isArray(msg.containers) ? msg.containers : [],
-          scope: msg.scope || { inScope: [], outOfScope: [] }
+          scope: {
+            inScope: normalizeScopeList(rawScope.inScope),
+            outOfScope: normalizeScopeList(rawScope.outOfScope)
+          }
         });
         this.activeProjectId = proj.id;
         this.createRoomWithDefaultSession(proj.id, 'Main Room');
         this.rebuildTargetMap();
+        this.notice = `CREATED PROJECT: ${proj.name}`;
+        this._notifyTreeChange();
+        this.postState(sink);
+        return;
+      }
+
+      case 'updateProjectScope': {
+        const targetProj = msg.projectId
+          ? this.getHydratedProjects().find((p) => p.id === msg.projectId)
+          : this.getActiveProject();
+        if (!targetProj) {
+          this.notice = 'SCOPE UPDATE FAILED: PROJECT NOT FOUND';
+          this.postState(sink);
+          return;
+        }
+        const rawScope = msg.scope && typeof msg.scope === 'object' ? msg.scope : {};
+        const nextScope = {
+          inScope: normalizeScopeList(rawScope.inScope),
+          outOfScope: normalizeScopeList(rawScope.outOfScope)
+        };
+        if (typeof this.store.updateProjectScope === 'function') {
+          this.store.updateProjectScope(targetProj.id, nextScope);
+        } else {
+          const stored = typeof this.store.getProject === 'function'
+            ? this.store.getProject(targetProj.id)
+            : (this.store.listProjects() || []).find((p) => p.id === targetProj.id);
+          if (!stored) return;
+          stored.scope = nextScope;
+          stored.updatedAt = new Date().toISOString();
+          this.store.save();
+        }
+        this.rebuildTargetMap();
+        this.notice = `SCOPE UPDATED · ${nextScope.inScope.length} IN / ${nextScope.outOfScope.length} OUT`;
         this._notifyTreeChange();
         this.postState(sink);
         return;
       }
 
       case 'selectProject': {
-        this.activeProjectId = msg.projectId;
-        const proj = this.getActiveProject();
-        this.activeRoomId = proj && proj.rooms && proj.rooms[0] ? proj.rooms[0].id : null;
+        const proj = this.getHydratedProjects().find((p) => p.id === msg.projectId);
+        if (!proj) {
+          this.notice = `UNKNOWN PROJECT: ${msg.projectId || ''}`;
+          this.postState(sink);
+          return;
+        }
+        this.activeProjectId = proj.id;
+        this.activeRoomId = proj.rooms && proj.rooms[0] ? proj.rooms[0].id : null;
         this.rebuildTargetMap();
         this._notifyTreeChange();
         this.postState(sink);
@@ -787,7 +883,16 @@ class BenchCore {
       }
 
       case 'selectRoom': {
-        this.activeRoomId = msg.roomId;
+        const proj = this.getActiveProject();
+        const room = proj && Array.isArray(proj.rooms)
+          ? proj.rooms.find((r) => r.id === msg.roomId)
+          : null;
+        if (!room) {
+          this.notice = `UNKNOWN ROOM: ${msg.roomId || ''}`;
+          this.postState(sink);
+          return;
+        }
+        this.activeRoomId = room.id;
         this.postState(sink);
         return;
       }
@@ -803,6 +908,9 @@ class BenchCore {
         }
         for (const sid of Array.from(this.sessionTaints.keys())) {
           if (!this.findSessionById(sid)) this.sessionTaints.delete(sid);
+        }
+        for (const sid of Array.from(this._busySessions)) {
+          if (!this.findSessionById(sid)) this._busySessions.delete(sid);
         }
         let remaining = res.remainingRooms;
         if (!remaining || remaining.length === 0) {
@@ -844,6 +952,7 @@ class BenchCore {
           if (appr.sessionId === msg.sessionId) this.pendingApprovals.delete(id);
         }
         this.sessionTaints.delete(msg.sessionId);
+        this._busySessions.delete(msg.sessionId);
         this.notice = 'SESSION CLOSED';
         this._notifyTreeChange();
         this.postState(sink);
@@ -1146,6 +1255,8 @@ class BenchCore {
       .slice(-MAX_LLM_HISTORY_MESSAGES);
 
     let response;
+    this._busySessions.add(sessionId);
+    this.postState(sink);
     try {
       response = await this.llmRouter.chat({
         provider: session.provider || this.defaultProvider,
@@ -1154,6 +1265,7 @@ class BenchCore {
         systemPrompt
       });
     } catch (err) {
+      this._busySessions.delete(sessionId);
       const errMsg = err && err.message ? err.message : String(err);
       this._safeAppendMessage(sessionId, {
         role: 'guardrail',
@@ -1163,6 +1275,10 @@ class BenchCore {
       this.notice = `LLM ERROR: ${errMsg}`;
       this.postState(sink);
       return;
+    } finally {
+      if (this._busySessions.delete(sessionId)) {
+        this.postState(sink);
+      }
     }
 
     if (!this.findSessionById(sessionId)) {

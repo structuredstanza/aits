@@ -193,11 +193,13 @@ function readMarkdownDir(dirPath) {
   if (!fs.existsSync(dirPath) || !fs.statSync(dirPath).isDirectory()) {
     return [];
   }
-  const entries = fs.readdirSync(dirPath).filter((f) => f.endsWith('.md')).sort();
-  return entries.map((file) => {
-    const fullPath = path.join(dirPath, file);
+  const entries = fs.readdirSync(dirPath, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith('.md'))
+    .sort((a, b) => a.name.localeCompare(b.name));
+  return entries.map((entry) => {
+    const fullPath = path.join(dirPath, entry.name);
     return {
-      name: path.basename(file, '.md'),
+      name: path.basename(entry.name, '.md'),
       path: fullPath,
       content: fs.readFileSync(fullPath, 'utf8').trim()
     };

@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 )
@@ -30,12 +31,26 @@ type AuditLogger struct {
 	closer io.Closer
 }
 
+// ExpandHomePath expands a leading "~/" (or "~") using os.UserHomeDir().
+func ExpandHomePath(p string) string {
+	if p == "~" || strings.HasPrefix(p, "~/") {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			if p == "~" {
+				return home
+			}
+			return filepath.Join(home, p[2:])
+		}
+	}
+	return p
+}
+
 // NewAuditLogger opens or creates a JSONL audit log file at path.
 // If path is empty, returns a no-op AuditLogger.
 func NewAuditLogger(path string) (*AuditLogger, error) {
 	if path == "" {
 		return &AuditLogger{}, nil
 	}
+	path = ExpandHomePath(path)
 	if dir := filepath.Dir(path); dir != "" && dir != "." {
 		if err := os.MkdirAll(dir, 0o750); err != nil {
 			return nil, err

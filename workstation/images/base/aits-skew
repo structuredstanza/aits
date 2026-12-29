@@ -145,8 +145,8 @@ if (( DO_EXEC )) && [[ ${#CMD_ARGS[@]} -gt 0 ]]; then
     echo "error: faketime is not installed; run: FAKETIME='${FT_SPEC}' ${CMD_ARGS[*]}" >&2
     exit 1
   }
-  exec faketime "$FT_SPEC" "${CMD_ARGS[@]}"
+  exec faketime -f "$FT_SPEC" "${CMD_ARGS[@]}"
 fi
 
 printf 'offset_seconds=%s\n' "$OFFSET"
-printf 'faketime %q <command>\n' "$FT_SPEC"
+printf 'faketime -f %q <command>\n' "$FT_SPEC"

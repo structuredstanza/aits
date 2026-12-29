@@ -2,9 +2,26 @@
 'use strict';
 
 const fs = require('node:fs');
+const os = require('node:os');
 const path = require('node:path');
 
 const DEFAULT_ATLAS_DIR = path.join(__dirname, '..', 'atlas');
+
+/**
+ * Expands a leading `~` or `~/` to the current user's home directory.
+ * @param {string} dirPath
+ * @returns {string}
+ */
+function expandTilde(dirPath) {
+  const trimmed = String(dirPath || '').trim();
+  if (trimmed === '~') {
+    return os.homedir();
+  }
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.join(os.homedir(), trimmed.slice(2));
+  }
+  return trimmed;
+}
 
 const STOP_WORDS = new Set([
   'a', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'for', 'from', 'has', 'have',
@@ -54,9 +71,9 @@ class AtlasIndex {
    */
   constructor(dirs) {
     if (typeof dirs === 'string' && dirs.trim()) {
-      this.dirs = [dirs.trim()];
+      this.dirs = [expandTilde(dirs)];
     } else if (Array.isArray(dirs) && dirs.length > 0) {
-      this.dirs = dirs.filter((d) => typeof d === 'string' && d.trim());
+      this.dirs = dirs.filter((d) => typeof d === 'string' && d.trim()).map(expandTilde);
     } else {
       this.dirs = [DEFAULT_ATLAS_DIR];
     }
@@ -82,15 +99,35 @@ class AtlasIndex {
 
     let totalTokens = 0;
 
-    for (const dir of this.dirs) {
-      if (!fs.existsSync(dir)) {
+    for (const rawDir of this.dirs) {
+      const dir = expandTilde(rawDir);
+      let exists = false;
+      try {
+        exists = Boolean(dir) && fs.existsSync(dir);
+      } catch (_) {
+        exists = false;
+      }
+      if (!exists) {
         continue;
       }
       const files = collectMarkdownFiles(dir);
       for (const filePath of files) {
-        const raw = fs.readFileSync(filePath, 'utf8');
-        const docId = path.basename(filePath, '.md');
-        const title = extractDocumentTitle(raw, docId);
+        let raw;
+        try {
+          raw = fs.readFileSync(filePath, 'utf8');
+        } catch (_) {
+          continue;
+        }
+        const relPath = path.relative(dir, filePath).replace(/\.md$/i, '').split(path.sep).join('/');
+        let docId = relPath || path.basename(filePath, '.md');
+        if (this._documents.has(docId)) {
+          let suffix = 2;
+          while (this._documents.has(`${docId}~${suffix}`)) {
+            suffix += 1;
+          }
+          docId = `${docId}~${suffix}`;
+        }
+        const title = extractDocumentTitle(raw, path.basename(filePath, '.md'));
         const rawChunks = chunkMarkdown(raw, title);
         /** @type {string[]} */
         const chunkIds = [];
@@ -245,7 +282,12 @@ class AtlasIndex {
 function collectMarkdownFiles(dir) {
   /** @type {string[]} */
   const out = [];
-  const entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  let entries;
+  try {
+    entries = fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
+  } catch (_) {
+    return out;
+  }
   for (const entry of entries) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
@@ -263,12 +305,30 @@ function collectMarkdownFiles(dir) {
  * @returns {string}
  */
 function extractDocumentTitle(md, fallback) {
-  const match = md.match(/^#\s+(.+)$/m);
-  return match ? match[1].trim() : fallback;
+  const lines = md.split(/\r?\n/);
+  let fence = null;
+  for (const line of lines) {
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      const info = fenceMatch[2] || '';
+      if (!fence) {
+        fence = { ch: marker[0], len: marker.length };
+      } else if (marker[0] === fence.ch && marker.length >= fence.len && info.trim() === '') {
+        fence = null;
+      }
+      continue;
+    }
+    if (!fence) {
+      const match = line.match(/^#\s+(.+)$/);
+      if (match) return match[1].trim();
+    }
+  }
+  return fallback;
 }
 
 /**
- * Splits a markdown file into heading-based sections (`##` / `###`).
+ * Splits a markdown file into heading-based sections (`##` / `###`), ignoring headings inside fenced code blocks.
  * @param {string} md
  * @param {string} docTitle
  * @returns {Array<{ section: string, content: string }>}
@@ -280,6 +340,8 @@ function chunkMarkdown(md, docTitle) {
   let currentSection = docTitle;
   /** @type {string[]} */
   let currentLines = [];
+  /** @type {{ ch: string, len: number } | null} */
+  let fence = null;
 
   const flush = () => {
     const body = currentLines.join('\n').trim();
@@ -290,7 +352,19 @@ function chunkMarkdown(md, docTitle) {
   };
 
   for (const line of lines) {
-    const headingMatch = line.match(/^#{2,3}\s+(.+)$/);
+    const fenceMatch = line.match(/^\s*(`{3,}|~{3,})(.*)$/);
+    if (fenceMatch) {
+      const marker = fenceMatch[1];
+      const info = fenceMatch[2] || '';
+      if (!fence) {
+        fence = { ch: marker[0], len: marker.length };
+      } else if (marker[0] === fence.ch && marker.length >= fence.len && info.trim() === '') {
+        fence = null;
+      }
+      currentLines.push(line);
+      continue;
+    }
+    const headingMatch = !fence ? line.match(/^#{2,3}\s+(.+)$/) : null;
     if (headingMatch) {
       flush();
       currentSection = headingMatch[1].trim();
@@ -360,5 +434,6 @@ function buildSnippet(content, qTokens) {
 
 module.exports = {
   AtlasIndex,
-  DEFAULT_ATLAS_DIR
+  DEFAULT_ATLAS_DIR,
+  expandTilde
 };

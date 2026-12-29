@@ -699,3 +699,71 @@ func TestServerImportFindingsOpsecPreFlight(t *testing.T) {
 		t.Fatalf("expected preFlightOpsec for import_findings, got: %+v", evalReqs)
 	}
 }
+
+func TestServerArgumentAndPromptValidation(t *testing.T) {
+	srv, _, _ := newMockServer(t, true)
+	defer srv.Close()
+	d := srv.Dispatcher()
+
+	// Empty arguments across tools return clear field errors instead of "unexpected end of JSON input".
+	for _, tc := range []struct {
+		tool string
+		want string
+	}{
+		{"get_container_info", "container_name is required"},
+		{"exec_command", "command must not be empty"},
+		{"workspace_read", "path must not be empty"},
+		{"workspace_write", "path must not be empty"},
+	} {
+		resp := d.HandleRaw(context.Background(), []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"`+tc.tool+`"}}`))
+		if resp == nil || resp.Error != nil {
+			t.Fatalf("%s: unexpected RPC error: %+v", tc.tool, resp)
+		}
+		b, _ := json.Marshal(resp.Result)
+		var res protocol.ToolCallResult
+		_ = json.Unmarshal(b, &res)
+		if !res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, tc.want) {
+			t.Fatalf("%s: expected error containing %q, got %+v", tc.tool, tc.want, res)
+		}
+		if strings.Contains(res.Content[0].Text, "unexpected end of JSON input") {
+			t.Fatalf("%s: leaked JSON unmarshal error: %+v", tc.tool, res)
+		}
+	}
+
+	// workspace_read / workspace_write reject empty path BEFORE authorizeContainer (even with unauthorized container).
+	for _, toolName := range []string{"workspace_read", "workspace_write"} {
+		res := callTool(t, d, toolName, map[string]any{
+			"container_name": "not-allowed-container",
+			"path":           "   ",
+			"content":        "hi",
+		})
+		if !res.IsError || len(res.Content) == 0 || !strings.Contains(res.Content[0].Text, "path must not be empty") {
+			t.Fatalf("%s empty path: expected 'path must not be empty' before container auth, got %+v", toolName, res)
+		}
+	}
+
+	// exec_command rejects invalid parser; list_jobs rejects invalid state.
+	badParser := callTool(t, d, "exec_command", map[string]any{
+		"container_name": "aits-acme",
+		"command":        "echo hi",
+		"parser":         "bogus_fmt",
+	})
+	if !badParser.IsError || !strings.Contains(badParser.Content[0].Text, "invalid parser") {
+		t.Fatalf("expected invalid parser error, got %+v", badParser)
+	}
+
+	badState := callTool(t, d, "list_jobs", map[string]any{"state": "bogus_state"})
+	if !badState.IsError || !strings.Contains(badState.Content[0].Text, "invalid state") {
+		t.Fatalf("expected invalid state error, got %+v", badState)
+	}
+
+	// workflow:* prompt handler validates container and required variables.
+	pMissingContainer := d.HandleRaw(context.Background(), []byte(`{"jsonrpc":"2.0","id":2,"method":"prompts/get","params":{"name":"workflow:quick_recon","arguments":{"target":"10.10.10.5"}}}`))
+	if pMissingContainer == nil || pMissingContainer.Error == nil || !strings.Contains(pMissingContainer.Error.Message, "container") {
+		t.Fatalf("expected missing container prompt error, got %+v", pMissingContainer)
+	}
+	pMissingTarget := d.HandleRaw(context.Background(), []byte(`{"jsonrpc":"2.0","id":3,"method":"prompts/get","params":{"name":"workflow:quick_recon","arguments":{"container":"aits-acme"}}}`))
+	if pMissingTarget == nil || pMissingTarget.Error == nil || !strings.Contains(pMissingTarget.Error.Message, "target") {
+		t.Fatalf("expected missing required variable prompt error, got %+v", pMissingTarget)
+	}
+}

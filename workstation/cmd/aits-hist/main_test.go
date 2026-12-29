@@ -435,3 +435,68 @@ func TestCLI_ImportAndPivotWorkflow(t *testing.T) {
 		t.Fatalf("rm pivots failed: code=%d out=%q err=%q", code, out, errOut)
 	}
 }
+
+func TestCLI_HelpExitZeroUpdatePivotAndInvalidListenWarn(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, ".aits-history.json")
+	pcPath := filepath.Join(dir, "proxychains.conf")
+	env := map[string]string{
+		"AITS_HISTORY_FILE":     storePath,
+		"AITS_PROXYCHAINS_CONF": pcPath,
+	}
+	getenv := func(k string) string { return env[k] }
+
+	// --help on subcommands must exit 0 with no "error: flag: help requested".
+	for _, args := range [][]string{{"ls", "--help"}, {"add", "creds", "--help"}} {
+		var out, errOut bytes.Buffer
+		code := runWithStdin(args, strings.NewReader(""), &out, &errOut, getenv, selectFromTTY)
+		if code != 0 {
+			t.Fatalf("%v exited %d (stderr=%q)", args, code, errOut.String())
+		}
+		if strings.Contains(errOut.String(), "flag: help requested") {
+			t.Fatalf("%v leaked flag: help requested error: %q", args, errOut.String())
+		}
+	}
+
+	// Add pivot with invalid listen address -> set pivots warns and does not write proxychains.conf.
+	var out, errOut bytes.Buffer
+	code := runWithStdin([]string{"add", "pivots", "--name", "bad-socks", "--kind", "socks5", "--listen", "1080"}, strings.NewReader(""), &out, &errOut, getenv, selectFromTTY)
+	if code != 0 {
+		t.Fatalf("add pivot failed: code=%d err=%q", code, errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	if helpCode := runWithStdin([]string{"update", "pivots", "p1", "--help"}, strings.NewReader(""), &out, &errOut, getenv, selectFromTTY); helpCode != 0 || strings.Contains(errOut.String(), "flag: help requested") {
+		t.Fatalf("update pivots --help failed: code=%d err=%q", helpCode, errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	code = runWithStdin([]string{"set", "pivots", "bad-socks"}, strings.NewReader(""), &out, &errOut, getenv, selectFromTTY)
+	if code != 0 {
+		t.Fatalf("set pivots failed: code=%d err=%q", code, errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "warning:") || !strings.Contains(errOut.String(), "1080") {
+		t.Errorf("expected stderr warning for invalid ListenAddr, got %q", errOut.String())
+	}
+	if _, err := os.Stat(pcPath); !os.IsNotExist(err) {
+		t.Errorf("proxychains.conf should not be written for invalid ListenAddr")
+	}
+
+	// update pivots fixes listen address and type/notes.
+	out.Reset()
+	errOut.Reset()
+	code = runWithStdin([]string{"update", "pivots", "p1", "--name", "good-socks", "--type", "http", "--listen", "127.0.0.1:8080", "--target", "10.10.0.0/16", "--notes", "fixed"}, strings.NewReader(""), &out, &errOut, getenv, selectFromTTY)
+	if code != 0 || !strings.Contains(out.String(), "Updated pivot p1 (good-socks / http)") {
+		t.Fatalf("update pivots failed: code=%d out=%q err=%q", code, out.String(), errOut.String())
+	}
+	out.Reset()
+	errOut.Reset()
+	code = runWithStdin([]string{"set", "pivots", "good-socks"}, strings.NewReader(""), &out, &errOut, getenv, selectFromTTY)
+	if code != 0 {
+		t.Fatalf("set updated pivot failed: code=%d err=%q", code, errOut.String())
+	}
+	pcRaw, err := os.ReadFile(pcPath)
+	if err != nil || !strings.Contains(string(pcRaw), "http 127.0.0.1 8080") {
+		t.Fatalf("expected atomic proxychains.conf write, got %q (err=%v)", string(pcRaw), err)
+	}
+}

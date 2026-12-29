@@ -283,3 +283,40 @@ func TestHTTPTransportCSRFHostContentTypeAndMaxBody(t *testing.T) {
 		t.Fatalf("expected 413 for oversized body, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestMalformedRequestsWithoutIDReturnInvalidRequest(t *testing.T) {
+	d := newTestDispatcher()
+	for _, payload := range []string{
+		`{}`,
+		`{"jsonrpc":"1.0","method":"ping"}`,
+		`{"jsonrpc":"2.0"}`,
+	} {
+		resp := d.HandleRaw(context.Background(), []byte(payload))
+		if resp == nil || resp.Error == nil || resp.Error.Code != CodeInvalidRequest {
+			t.Fatalf("payload %s: expected -32600 Invalid Request, got %+v", payload, resp)
+		}
+		if string(resp.ID) != "null" {
+			t.Fatalf("payload %s: expected id null, got %s", payload, string(resp.ID))
+		}
+	}
+}
+
+func TestHTTPAllowNonLocalhostOrigin(t *testing.T) {
+	d := newTestDispatcher()
+	h := NewHTTPHandler(HTTPConfig{
+		Listen:            "0.0.0.0:8787",
+		AuthToken:         "tok",
+		AllowNonLocalhost: true,
+	}, d)
+
+	pingBody := `{"jsonrpc":"2.0","id":1,"method":"ping"}`
+	req := httptest.NewRequest(http.MethodPost, "http://10.0.0.5:8787/mcp", strings.NewReader(pingBody))
+	req.Header.Set("Origin", "https://studio.remote.example")
+	req.Header.Set("Authorization", "Bearer tok")
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 when AllowNonLocalhost=true with valid Origin, got %d: %s", rec.Code, rec.Body.String())
+	}
+}

@@ -173,3 +173,21 @@ func TestInitListFind(t *testing.T) {
 		t.Fatalf("Find(direct path) = %+v, %v", found3, err)
 	}
 }
+
+func TestList_SkipsInvalidProfiles(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := Init(dir, "local", "good-box", false); err != nil {
+		t.Fatalf("Init good-box: %v", err)
+	}
+	badPath := filepath.Join(dir, "local", "broken.yml")
+	if err := os.WriteFile(badPath, []byte("unknown_field: nope\n"), 0o600); err != nil {
+		t.Fatalf("write bad profile: %v", err)
+	}
+	list, err := List(dir)
+	if err != nil {
+		t.Fatalf("List should skip invalid profile instead of failing, got: %v", err)
+	}
+	if len(list) != 1 || list[0].Name != "good-box" {
+		t.Fatalf("expected only good-box, got %+v", list)
+	}
+}

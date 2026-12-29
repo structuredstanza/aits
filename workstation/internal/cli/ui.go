@@ -211,10 +211,41 @@ func runUIWithDeps(
 	ticker := time.NewTicker(refreshInterval)
 	defer ticker.Stop()
 
+	inspected := make(map[string]bool)
+	populateInspect := func() {
+		if !st.showInfo {
+			return
+		}
+		vis := visibleList()
+		if len(vis) == 0 || st.cursor >= len(vis) {
+			return
+		}
+		sel := vis[st.cursor]
+		if sel.Name == "" || (sel.IPAddress != "" && sel.Network != "") || inspected[sel.Name] {
+			return
+		}
+		inspected[sel.Name] = true
+		if info, iErr := mgr.Runtime.Inspect(ctx, sel.Name); iErr == nil && info != nil {
+			for idx := range list {
+				if list[idx].Name == sel.Name {
+					if list[idx].IPAddress == "" {
+						list[idx].IPAddress = info.IPAddress
+					}
+					if list[idx].Network == "" {
+						list[idx].Network = info.Network
+					}
+					break
+				}
+			}
+		}
+	}
+
 	refresh := func() {
 		if updated, err := mgr.List(ctx, true); err == nil {
 			list = updated
+			inspected = make(map[string]bool)
 			clampCursor(visibleList())
+			populateInspect()
 		}
 		if statusFn != nil {
 			uiStatus = statusFn(ctx, list)
@@ -366,16 +397,28 @@ func runUIWithDeps(
 				case tui.KeyEnter:
 					name := strings.TrimSpace(st.newName)
 					if name == "" {
-						name = container.EphemeralName(st.newAlias, func(cand string) bool {
+						name = persistentBoxName(st.newAlias, func(cand string) bool {
 							info, iErr := mgr.Runtime.Inspect(ctx, container.ContainerName(cand))
 							return iErr == nil && info != nil
 						})
+					}
+					region.Clear()
+					if activeRestore != nil {
+						activeRestore()
+						activeRestore = nil
 					}
 					meta, err := mgr.Start(ctx, container.StartOptions{
 						Name:   name,
 						Image:  st.newAlias,
 						Detach: true,
 					})
+					if makeRaw != nil {
+						newRestore, rawErr := makeRaw()
+						if rawErr != nil {
+							return rawErr
+						}
+						activeRestore = newRestore
+					}
 					if err != nil {
 						st.statusMsg = fmt.Sprintf("new %s: %v", name, err)
 					} else {
@@ -418,6 +461,7 @@ func runUIWithDeps(
 						st.cursor--
 					}
 					st.statusMsg = ""
+					populateInspect()
 					render()
 
 				case k.Kind == tui.KeyDown || k.Kind == tui.KeyCtrlN || (k.Kind == tui.KeyRune && k.Rune == 'j'):
@@ -425,6 +469,7 @@ func runUIWithDeps(
 						st.cursor++
 					}
 					st.statusMsg = ""
+					populateInspect()
 					render()
 
 				case k.Kind == tui.KeyPageUp:
@@ -433,6 +478,7 @@ func runUIWithDeps(
 						st.cursor = 0
 					}
 					st.statusMsg = ""
+					populateInspect()
 					render()
 
 				case k.Kind == tui.KeyPageDown:
@@ -443,11 +489,13 @@ func runUIWithDeps(
 						}
 					}
 					st.statusMsg = ""
+					populateInspect()
 					render()
 
 				case k.Kind == tui.KeyHome:
 					st.cursor = 0
 					st.statusMsg = ""
+					populateInspect()
 					render()
 
 				case k.Kind == tui.KeyEnd:
@@ -455,6 +503,7 @@ func runUIWithDeps(
 						st.cursor = len(vis) - 1
 					}
 					st.statusMsg = ""
+					populateInspect()
 					render()
 
 				case k.Kind == tui.KeyRune && k.Rune == '/':
@@ -464,6 +513,7 @@ func runUIWithDeps(
 
 				case k.Kind == tui.KeyRune && k.Rune == 'i':
 					st.showInfo = !st.showInfo
+					populateInspect()
 					render()
 
 				case k.Kind == tui.KeyRune && k.Rune == 'r':
@@ -502,6 +552,12 @@ func runUIWithDeps(
 							} else {
 								st.statusMsg = fmt.Sprintf("stopped %s", engName)
 							}
+						} else if strings.EqualFold(sel.State, "paused") {
+							if err := mgr.Runtime.Unpause(ctx, sel.Name); err != nil {
+								st.statusMsg = fmt.Sprintf("unpause %s: %v", engName, err)
+							} else {
+								st.statusMsg = fmt.Sprintf("unpaused %s", engName)
+							}
 						} else {
 							if err := mgr.Runtime.Start(ctx, sel.Name); err != nil {
 								st.statusMsg = fmt.Sprintf("start %s: %v", engName, err)
@@ -521,7 +577,14 @@ func runUIWithDeps(
 						if ctrName == "" {
 							ctrName = container.ContainerName(engName)
 						}
-						if !strings.EqualFold(sel.State, "running") {
+						if strings.EqualFold(sel.State, "paused") {
+							if unpauseErr := mgr.Runtime.Unpause(ctx, ctrName); unpauseErr != nil {
+								st.statusMsg = fmt.Sprintf("unpause %s: %v", engName, unpauseErr)
+								refresh()
+								render()
+								break
+							}
+						} else if !strings.EqualFold(sel.State, "running") {
 							if startErr := mgr.Runtime.Start(ctx, ctrName); startErr != nil {
 								st.statusMsg = fmt.Sprintf("start %s: %v", engName, startErr)
 								refresh()
@@ -540,9 +603,11 @@ func runUIWithDeps(
 						}
 						execErr := mgr.Exec(ctx, engName, container.InteractiveShellCommand(shell, true))
 						if makeRaw != nil {
-							if newRestore, err := makeRaw(); err == nil {
-								activeRestore = newRestore
+							newRestore, rawErr := makeRaw()
+							if rawErr != nil {
+								return rawErr
 							}
+							activeRestore = newRestore
 						}
 						if execErr != nil {
 							st.statusMsg = fmt.Sprintf("exec %s: %v", engName, execErr)
@@ -591,6 +656,17 @@ func filterContainers(list []runtime.ContainerInfo, query string) []runtime.Cont
 		}
 	}
 	return out
+}
+
+func persistentBoxName(alias string, exists func(string) bool) string {
+	base := container.ImageBaseName(alias)
+	for i := 1; i <= 99; i++ {
+		cand := fmt.Sprintf("%s-%d", base, i)
+		if exists == nil || !exists(cand) {
+			return cand
+		}
+	}
+	return fmt.Sprintf("%s-%d", base, time.Now().Unix()%10000)
 }
 
 func engagementName(c runtime.ContainerInfo) string {
@@ -699,6 +775,13 @@ func buildUILinesWithState(
 			end = len(list)
 		}
 		vis := list[st.offset:end]
+		hasIP := false
+		for _, c := range vis {
+			if c.IPAddress != "" {
+				hasIP = true
+				break
+			}
+		}
 		tableRows := make([][]string, len(vis))
 		for i, c := range vis {
 			engName := engagementName(c)
@@ -707,19 +790,22 @@ func buildUILinesWithState(
 			if profStr == "" {
 				profStr = "-"
 			}
-			ipStr := c.IPAddress
-			if ipStr == "" {
-				ipStr = "-"
-			}
-			tableRows[i] = []string{
+			row := []string{
 				th.Primary(engName),
 				styleState(th, c.State),
 				th.Muted(shortImageName(c.Image)),
 				th.Muted(profStr),
 				th.Muted(featStr),
-				th.Muted(ipStr),
-				th.Muted(c.Status),
 			}
+			if hasIP {
+				ipStr := c.IPAddress
+				if ipStr == "" {
+					ipStr = "-"
+				}
+				row = append(row, th.Muted(ipStr))
+			}
+			row = append(row, th.Muted(c.Status))
+			tableRows[i] = row
 		}
 
 		tblCols := []tui.Column{
@@ -728,9 +814,11 @@ func buildUILinesWithState(
 			{Header: "IMAGE", Priority: tui.P1, MinWidth: 12},
 			{Header: "PROFILE", Priority: tui.P2, MinWidth: 8},
 			{Header: "FEATURES", Priority: tui.P1, MinWidth: 8},
-			{Header: "IP", Priority: tui.P2, MinWidth: 7},
-			{Header: "STATUS", Priority: tui.P1, MinWidth: 8},
 		}
+		if hasIP {
+			tblCols = append(tblCols, tui.Column{Header: "IP", Priority: tui.P2, MinWidth: 7})
+		}
+		tblCols = append(tblCols, tui.Column{Header: "STATUS", Priority: tui.P1, MinWidth: 8})
 
 		innerW := cols - 2
 		if innerW < 10 {
@@ -779,7 +867,7 @@ func buildUILinesWithState(
 			detail = th.Accent(detail)
 		}
 	case uiModeNewName:
-		detail = fmt.Sprintf("new %s name (empty = %s-temp): %s_  [Enter:create  Esc:cancel]", st.newAlias, st.newAlias, st.newName)
+		detail = fmt.Sprintf("new %s name (empty = %s-1): %s_  [Enter:create  Esc:cancel]", st.newAlias, st.newAlias, st.newName)
 		if th.Color() {
 			detail = th.Accent(detail)
 		}

@@ -14,6 +14,9 @@
     projects: [],
     activeProjectId: null,
     activeRoomId: null,
+    busySessions: [],
+    redactCloud: true,
+    localProviderLoopback: { ollama: true, lmstudio: true },
     containers: [],
     providers: {},
     probedModels: {},
@@ -38,13 +41,21 @@
   let selectedTargetId = null;
   /** @type {Map<string, string>} */
   const revealedSecrets = new Map();
-  /** @type {Set<string>} */
-  const busySessions = new Set();
+  /** @type {Map<string, number>} */
+  const optimisticBusy = new Map();
   /** @type {(() => void) | null} */
   let pendingConfirmAction = null;
+  /** @type {any} */
+  let oraclePollTimer = null;
+  let oraclePollInFlight = false;
+  let oracleErrorStreak = 0;
+  const ORACLE_POLL_BASE_MS = 3000;
+  const ORACLE_POLL_MAX_MS = 15000;
 
   const els = {
     projectSelect: /** @type {HTMLSelectElement} */ (document.getElementById('project-select')),
+    btnNewProject: /** @type {HTMLButtonElement | null} */ (document.getElementById('btn-new-project')),
+    btnEditScope: /** @type {HTMLButtonElement | null} */ (document.getElementById('btn-edit-scope')),
     viewTabs: Array.from(document.querySelectorAll('.view-tab')),
     viewRooms: /** @type {HTMLElement} */ (document.getElementById('view-rooms')),
     viewTargetMap: /** @type {HTMLElement} */ (document.getElementById('view-target-map')),
@@ -108,6 +119,22 @@
     btnCloseApikey: /** @type {HTMLButtonElement} */ (document.getElementById('btn-close-apikey')),
     btnClearApikey: /** @type {HTMLButtonElement} */ (document.getElementById('btn-clear-apikey')),
     btnCancelApikey: /** @type {HTMLButtonElement} */ (document.getElementById('btn-cancel-apikey')),
+    // Project modal
+    projectModal: /** @type {HTMLElement | null} */ (document.getElementById('project-modal')),
+    projectForm: /** @type {HTMLFormElement | null} */ (document.getElementById('project-form')),
+    projectNameInput: /** @type {HTMLInputElement | null} */ (document.getElementById('project-name-input')),
+    projectInScopeInput: /** @type {HTMLTextAreaElement | null} */ (document.getElementById('project-inscope-input')),
+    projectOutScopeInput: /** @type {HTMLTextAreaElement | null} */ (document.getElementById('project-outscope-input')),
+    btnCloseProject: /** @type {HTMLButtonElement | null} */ (document.getElementById('btn-close-project')),
+    btnCancelProject: /** @type {HTMLButtonElement | null} */ (document.getElementById('btn-cancel-project')),
+    // Scope modal
+    scopeModal: /** @type {HTMLElement | null} */ (document.getElementById('scope-modal')),
+    scopeModalProject: /** @type {HTMLElement | null} */ (document.getElementById('scope-modal-project')),
+    scopeForm: /** @type {HTMLFormElement | null} */ (document.getElementById('scope-form')),
+    scopeInInput: /** @type {HTMLTextAreaElement | null} */ (document.getElementById('scope-in-input')),
+    scopeOutInput: /** @type {HTMLTextAreaElement | null} */ (document.getElementById('scope-out-input')),
+    btnCloseScope: /** @type {HTMLButtonElement | null} */ (document.getElementById('btn-close-scope')),
+    btnCancelScope: /** @type {HTMLButtonElement | null} */ (document.getElementById('btn-cancel-scope')),
     // Confirm modal
     confirmModal: /** @type {HTMLElement | null} */ (document.getElementById('confirm-modal')),
     confirmModalTitle: /** @type {HTMLElement | null} */ (document.getElementById('confirm-modal-title')),
@@ -180,9 +207,60 @@
     els.viewKillChain.classList.toggle('hidden', activeView !== 'killchain');
     els.viewAtlas.classList.toggle('hidden', activeView !== 'atlas');
 
-    if (activeView === 'target-map') {
+    if (activeView === 'rooms') {
+      renderSessionGrid();
+    } else if (activeView === 'target-map') {
+      renderTargetMap();
       vscode.postMessage({ type: 'refreshTargetMap' });
+    } else if (activeView === 'killchain') {
+      renderKillChain();
+    } else if (activeView === 'atlas') {
+      renderAtlas();
     }
+  }
+
+  /**
+   * @param {string} raw
+   * @returns {string[]}
+   */
+  function parseScopeEntries(raw) {
+    return Array.from(new Set(String(raw || '').split(/[\n,]+/).map((s) => s.trim()).filter(Boolean)));
+  }
+
+  function openProjectModal() {
+    if (!els.projectModal) return;
+    if (els.projectNameInput) els.projectNameInput.value = '';
+    if (els.projectInScopeInput) els.projectInScopeInput.value = '';
+    if (els.projectOutScopeInput) els.projectOutScopeInput.value = '';
+    els.projectModal.classList.remove('hidden');
+    if (els.projectNameInput) els.projectNameInput.focus();
+  }
+
+  function closeProjectModal() {
+    if (els.projectModal) els.projectModal.classList.add('hidden');
+  }
+
+  function openScopeModal() {
+    if (!els.scopeModal) return;
+    const project = getActiveProject();
+    const scope = (project && project.scope) || { inScope: [], outOfScope: [] };
+    if (els.scopeModalProject) {
+      els.scopeModalProject.textContent = project
+        ? `Scope for "${project.name || project.id}" (comma or newline separated).`
+        : 'Declare authorized in-scope and explicitly excluded out-of-scope targets.';
+    }
+    if (els.scopeInInput) {
+      els.scopeInInput.value = Array.isArray(scope.inScope) ? scope.inScope.join('\n') : '';
+    }
+    if (els.scopeOutInput) {
+      els.scopeOutInput.value = Array.isArray(scope.outOfScope) ? scope.outOfScope.join('\n') : '';
+    }
+    els.scopeModal.classList.remove('hidden');
+    if (els.scopeInInput) els.scopeInInput.focus();
+  }
+
+  function closeScopeModal() {
+    if (els.scopeModal) els.scopeModal.classList.add('hidden');
   }
 
   function openApiKeyModal(preselectProvider) {
@@ -297,7 +375,15 @@
       els.statusTargets.textContent = `TARGETS: ${hostCount}`;
     }
     const c = appState.customizations || { rules: 0, skills: 0, hasBrief: false, hooks: 0 };
-    els.statusCustomizations.textContent = `RULES:${c.rules || 0} SKILLS:${c.skills || 0} HOOKS:${c.hooks || 0}`;
+    const hooksPart = c.hooks > 0 ? ` HOOKS:${c.hooks}` : '';
+    els.statusCustomizations.textContent = `RULES:${c.rules || 0} SKILLS:${c.skills || 0}${hooksPart}`;
+
+    if (els.btnEditScope) {
+      const scope = (project && project.scope) || { inScope: [], outOfScope: [] };
+      const inLen = Array.isArray(scope.inScope) ? scope.inScope.length : 0;
+      const outLen = Array.isArray(scope.outOfScope) ? scope.outOfScope.length : 0;
+      els.btnEditScope.title = `Edit engagement scope (${inLen} in-scope, ${outLen} out-of-scope)`;
+    }
 
     renderOracleStatus();
   }
@@ -463,18 +549,35 @@
       /** @type {any} */
       let copyTimer = null;
       copyBtn.addEventListener('click', () => {
-        const done = () => {
-          copyBtn.textContent = 'Copied';
+        const showStatus = (label) => {
+          copyBtn.textContent = label;
           if (copyTimer) clearTimeout(copyTimer);
           copyTimer = setTimeout(() => {
             copyBtn.textContent = 'Copy';
             copyTimer = null;
           }, 1200);
         };
+        const fallbackCopy = () => {
+          try {
+            const ta = document.createElement('textarea');
+            ta.value = code;
+            ta.setAttribute('readonly', 'readonly');
+            ta.className = 'sr-only-copy';
+            document.body.appendChild(ta);
+            ta.select();
+            const ok = typeof document.execCommand === 'function' && document.execCommand('copy') === true;
+            document.body.removeChild(ta);
+            showStatus(ok ? 'Copied' : 'Copy failed');
+          } catch (_) {
+            showStatus('Copy failed');
+          }
+        };
         if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-          navigator.clipboard.writeText(code).then(done).catch(() => {});
+          navigator.clipboard.writeText(code)
+            .then(() => showStatus('Copied'))
+            .catch(() => fallbackCopy());
         } else {
-          done();
+          fallbackCopy();
         }
       });
       actions.appendChild(copyBtn);
@@ -590,11 +693,19 @@
 
       const badgeGroup = createEl('div', 'session-controls');
       const local = isLocalProvider(session.provider);
-      const opsecBadge = createEl(
-        'span',
-        'opsec-badge ' + (local ? 'badge-local' : 'badge-cloud'),
-        local ? 'LOCAL · AIR-GAP' : 'CLOUD · REDACTED'
-      );
+      let opsecLabel;
+      let opsecClass;
+      if (local) {
+        const loopbackMap = appState.localProviderLoopback || {};
+        const isLoopback = loopbackMap[session.provider] !== false;
+        opsecLabel = isLoopback ? 'LOCAL · AIR-GAP' : 'REMOTE · SELF-HOSTED';
+        opsecClass = isLoopback ? 'badge-local' : 'badge-cloud';
+      } else {
+        const isRedacted = appState.redactCloud !== false;
+        opsecLabel = isRedacted ? 'CLOUD · REDACTED' : 'CLOUD · UNREDACTED';
+        opsecClass = isRedacted ? 'badge-cloud' : 'badge-danger';
+      }
+      const opsecBadge = createEl('span', `opsec-badge ${opsecClass}`, opsecLabel);
       badgeGroup.appendChild(opsecBadge);
 
       const taintInfo = appState.sessionTaints && appState.sessionTaints[session.id];
@@ -831,7 +942,8 @@
           feed.appendChild(card);
         }
       }
-      if (busySessions.has(session.id)) {
+      const serverBusy = Array.isArray(appState.busySessions) && appState.busySessions.includes(session.id);
+      if (serverBusy || optimisticBusy.has(session.id)) {
         feed.appendChild(createEl('div', 'session-busy', 'PROCESSING...'));
       }
       pane.appendChild(feed);
@@ -895,12 +1007,13 @@
         input.value = '';
         // Optimistic user message render so standalone HTTP mode shows prompt immediately
         if (!Array.isArray(session.messages)) session.messages = [];
+        const prevLen = session.messages.length;
         session.messages.push({
           role: 'user',
           content: prompt,
           timestamp: new Date().toISOString()
         });
-        busySessions.add(session.id);
+        optimisticBusy.set(session.id, prevLen + 1);
         renderSessionGrid();
         vscode.postMessage({ type: 'sendPrompt', sessionId: session.id, prompt });
       });
@@ -1094,12 +1207,22 @@
         for (const item of sub.hostBoxes) {
           const h = item.host;
           const isSelected = h.id === selectedTargetId;
-          const g = createSvgEl('g', {
-            class: `svg-node status-${h.status || 'discovered'}${isSelected ? ' selected' : ''}`
-          });
-          g.addEventListener('click', () => {
+          const selectHost = () => {
             selectedTargetId = h.id;
             renderTargetMap();
+          };
+          const g = createSvgEl('g', {
+            class: `svg-node status-${h.status || 'discovered'}${isSelected ? ' selected' : ''}`,
+            tabindex: '0',
+            role: 'button',
+            'aria-label': `Inspect target ${h.hostname || h.ip || h.id}`
+          });
+          g.addEventListener('click', selectHost);
+          g.addEventListener('keydown', (ev) => {
+            if (ev.key === 'Enter' || ev.key === ' ') {
+              ev.preventDefault();
+              selectHost();
+            }
           });
 
           g.appendChild(createSvgEl('rect', {
@@ -1304,14 +1427,24 @@
       els.atlasResults.appendChild(createEl('div', 'empty-state', 'Search offline Atlas playbooks (e.g. kerberoasting, suid, chisel, sqli).'));
     } else {
       for (const hit of results) {
+        const openHit = () => {
+          vscode.postMessage({ type: 'getAtlasDocument', id: hit.docId || hit.id });
+        };
         const card = createEl('div', 'atlas-result');
+        card.setAttribute('tabindex', '0');
+        card.setAttribute('role', 'button');
+        card.setAttribute('aria-label', `Open playbook ${hit.title || hit.heading || hit.id}`);
         const head = createEl('div', 'atlas-result-head');
         head.appendChild(createEl('span', '', hit.title || hit.heading || hit.id));
         head.appendChild(createEl('span', '', hit.score !== undefined ? Number(hit.score).toFixed(2) : ''));
         card.appendChild(head);
         card.appendChild(createEl('div', 'atlas-result-snippet', hit.snippet || hit.content || ''));
-        card.addEventListener('click', () => {
-          vscode.postMessage({ type: 'getAtlasDocument', id: hit.docId || hit.id });
+        card.addEventListener('click', openHit);
+        card.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter' || ev.key === ' ') {
+            ev.preventDefault();
+            openHit();
+          }
         });
         els.atlasResults.appendChild(card);
       }
@@ -1331,10 +1464,15 @@
   function renderAll() {
     renderTopBar();
     renderOracleApprovals();
-    renderSessionGrid();
-    renderTargetMap();
-    renderKillChain();
-    renderAtlas();
+    if (activeView === 'rooms') {
+      renderSessionGrid();
+    } else if (activeView === 'target-map') {
+      renderTargetMap();
+    } else if (activeView === 'killchain') {
+      renderKillChain();
+    } else if (activeView === 'atlas') {
+      renderAtlas();
+    }
     if (!els.apikeyModal.classList.contains('hidden')) {
       renderApiKeyModal();
     }
@@ -1345,6 +1483,13 @@
     revealedSecrets.clear();
     vscode.postMessage({ type: 'selectProject', projectId: els.projectSelect.value });
   });
+
+  if (els.btnNewProject) {
+    els.btnNewProject.addEventListener('click', openProjectModal);
+  }
+  if (els.btnEditScope) {
+    els.btnEditScope.addEventListener('click', openScopeModal);
+  }
 
   for (const tab of els.viewTabs) {
     tab.addEventListener('click', () => {
@@ -1480,6 +1625,54 @@
     els.apikeyInput.value = '';
   });
 
+  // Project & Scope Modal bindings
+  if (els.btnCloseProject) els.btnCloseProject.addEventListener('click', closeProjectModal);
+  if (els.btnCancelProject) els.btnCancelProject.addEventListener('click', closeProjectModal);
+  if (els.projectModal) {
+    els.projectModal.addEventListener('click', (ev) => {
+      if (ev.target === els.projectModal) closeProjectModal();
+    });
+  }
+  if (els.projectForm) {
+    els.projectForm.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const name = els.projectNameInput ? els.projectNameInput.value.trim() : '';
+      if (!name) return;
+      const inScope = parseScopeEntries(els.projectInScopeInput ? els.projectInScopeInput.value : '');
+      const outOfScope = parseScopeEntries(els.projectOutScopeInput ? els.projectOutScopeInput.value : '');
+      revealedSecrets.clear();
+      vscode.postMessage({
+        type: 'createProject',
+        name,
+        scope: { inScope, outOfScope }
+      });
+      closeProjectModal();
+    });
+  }
+
+  if (els.btnCloseScope) els.btnCloseScope.addEventListener('click', closeScopeModal);
+  if (els.btnCancelScope) els.btnCancelScope.addEventListener('click', closeScopeModal);
+  if (els.scopeModal) {
+    els.scopeModal.addEventListener('click', (ev) => {
+      if (ev.target === els.scopeModal) closeScopeModal();
+    });
+  }
+  if (els.scopeForm) {
+    els.scopeForm.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const project = getActiveProject();
+      if (!project) return;
+      const inScope = parseScopeEntries(els.scopeInInput ? els.scopeInInput.value : '');
+      const outOfScope = parseScopeEntries(els.scopeOutInput ? els.scopeOutInput.value : '');
+      vscode.postMessage({
+        type: 'updateProjectScope',
+        projectId: project.id,
+        scope: { inScope, outOfScope }
+      });
+      closeScopeModal();
+    });
+  }
+
   // Confirm Modal bindings
   if (els.btnCloseConfirm) els.btnCloseConfirm.addEventListener('click', closeConfirmModal);
   if (els.btnConfirmCancel) els.btnConfirmCancel.addEventListener('click', closeConfirmModal);
@@ -1499,9 +1692,72 @@
     if (ev.key === 'Escape') {
       if (els.confirmModal && !els.confirmModal.classList.contains('hidden')) {
         closeConfirmModal();
+      } else if (els.projectModal && !els.projectModal.classList.contains('hidden')) {
+        closeProjectModal();
+      } else if (els.scopeModal && !els.scopeModal.classList.contains('hidden')) {
+        closeScopeModal();
       } else if (!els.apikeyModal.classList.contains('hidden')) {
         closeApiKeyModal();
       }
+    }
+  });
+
+  /** @param {any} nextState */
+  function reconcileOptimisticBusy(nextState) {
+    if (optimisticBusy.size === 0) return;
+    const serverBusySet = new Set(Array.isArray(nextState.busySessions) ? nextState.busySessions : []);
+    /** @type {Map<string, any>} */
+    const sessionById = new Map();
+    for (const proj of (Array.isArray(nextState.projects) ? nextState.projects : [])) {
+      for (const room of (Array.isArray(proj.rooms) ? proj.rooms : [])) {
+        for (const sess of (Array.isArray(room.sessions) ? room.sessions : [])) {
+          sessionById.set(sess.id, sess);
+        }
+      }
+    }
+    for (const [sid, minLen] of optimisticBusy.entries()) {
+      const sess = sessionById.get(sid);
+      if (!sess || serverBusySet.has(sid)) {
+        optimisticBusy.delete(sid);
+        continue;
+      }
+      const msgs = Array.isArray(sess.messages) ? sess.messages : [];
+      if (msgs.length > minLen || (msgs.length === minLen && msgs[minLen - 1] && msgs[minLen - 1].role !== 'user')) {
+        optimisticBusy.delete(sid);
+      }
+    }
+  }
+
+  /** @param {number} [delayMs] */
+  function scheduleOraclePoll(delayMs) {
+    if (oraclePollTimer) {
+      clearTimeout(oraclePollTimer);
+      oraclePollTimer = null;
+    }
+    if (document.visibilityState !== 'visible' || !(appState.oracle && appState.oracle.configured)) {
+      return;
+    }
+    const waitMs = typeof delayMs === 'number'
+      ? delayMs
+      : Math.min(ORACLE_POLL_MAX_MS, ORACLE_POLL_BASE_MS * Math.pow(2, oracleErrorStreak));
+    oraclePollTimer = setTimeout(() => {
+      oraclePollTimer = null;
+      if (document.visibilityState !== 'visible' || !(appState.oracle && appState.oracle.configured) || oraclePollInFlight) {
+        return;
+      }
+      oraclePollInFlight = true;
+      vscode.postMessage({ type: 'refreshOracle' });
+    }, waitMs);
+  }
+
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      if (!oraclePollInFlight && !oraclePollTimer && appState.oracle && appState.oracle.configured) {
+        scheduleOraclePoll(ORACLE_POLL_BASE_MS);
+      }
+    } else if (oraclePollTimer) {
+      clearTimeout(oraclePollTimer);
+      oraclePollTimer = null;
     }
   });
 
@@ -1511,15 +1767,32 @@
 
     switch (msg.type) {
       case 'stateUpdate':
-        busySessions.clear();
         appState = Object.assign({}, appState, msg.state || {});
+        reconcileOptimisticBusy(appState);
         renderAll();
+        if (appState.oracle && appState.oracle.configured) {
+          if (!oraclePollInFlight && !oraclePollTimer) {
+            scheduleOraclePoll(ORACLE_POLL_BASE_MS);
+          }
+        } else if (oraclePollTimer) {
+          clearTimeout(oraclePollTimer);
+          oraclePollTimer = null;
+          oraclePollInFlight = false;
+          oracleErrorStreak = 0;
+        }
         break;
       case 'oracleUpdate':
         if (msg.oracle) appState.oracle = msg.oracle;
         if (Array.isArray(msg.oracleApprovals)) appState.oracleApprovals = msg.oracleApprovals;
         renderOracleStatus();
         renderOracleApprovals();
+        oraclePollInFlight = false;
+        if (appState.oracle && String(appState.oracle.coverageStatus || '').toUpperCase() === 'OFFLINE') {
+          oracleErrorStreak = Math.min(oracleErrorStreak + 1, 3);
+        } else {
+          oracleErrorStreak = 0;
+        }
+        scheduleOraclePoll();
         break;
       case 'modelsProbed':
         if (msg.provider) {
@@ -1530,34 +1803,43 @@
               error: msg.error || ''
             }
           });
-          renderSessionGrid();
+          if (activeView === 'rooms') {
+            renderSessionGrid();
+          }
         }
         break;
       case 'credRevealed':
         if (msg.credId) {
           revealedSecrets.set(String(msg.credId), String(msg.secret || ''));
-          renderTargetMap();
+          if (activeView === 'target-map') {
+            renderTargetMap();
+          }
         }
         break;
       case 'openApiKeyModal':
         openApiKeyModal(msg.provider);
         break;
       case 'atlasResults':
-        setActiveView('atlas');
         appState.atlasResults = Array.isArray(msg.results) ? msg.results : [];
         if (msg.query) els.atlasQuery.value = msg.query;
-        renderAtlas();
+        setActiveView('atlas');
         break;
       case 'atlasDocument':
-        setActiveView('atlas');
         appState.atlasDocument = msg.document || null;
-        renderAtlas();
+        setActiveView('atlas');
         break;
       case 'error':
-        busySessions.clear();
+        optimisticBusy.clear();
+        if (oraclePollInFlight) {
+          oraclePollInFlight = false;
+          oracleErrorStreak = Math.min(oracleErrorStreak + 1, 3);
+          scheduleOraclePoll();
+        }
         appState.notice = `ERROR: ${msg.error || 'Request failed'}`;
         renderOracleStatus();
-        renderSessionGrid();
+        if (activeView === 'rooms') {
+          renderSessionGrid();
+        }
         break;
       case 'notice':
         appState.notice = msg.text || '';
@@ -1567,13 +1849,6 @@
         break;
     }
   });
-
-  // Lightweight 3s background poll for Oracle telemetry & pending approvals when visible
-  setInterval(() => {
-    if (document.visibilityState === 'visible' && appState.oracle && appState.oracle.configured) {
-      vscode.postMessage({ type: 'refreshOracle' });
-    }
-  }, 3000);
 
   vscode.postMessage({ type: 'ready' });
 })();

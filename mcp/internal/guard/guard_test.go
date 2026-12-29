@@ -3,6 +3,8 @@ package guard
 import (
 	"bytes"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -157,5 +159,28 @@ func TestAuditLogger(t *testing.T) {
 	}
 	if !got.Blocked || got.Tool != "exec_command" || got.Timestamp == "" {
 		t.Fatalf("unexpected audit event: %+v", got)
+	}
+}
+
+func TestAuditLoggerExpandsTildeHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	al, err := NewAuditLogger("~/.aits/mcp-audit.jsonl")
+	if err != nil {
+		t.Fatalf("NewAuditLogger: %v", err)
+	}
+	al.Log(AuditEvent{Tool: "ping"})
+	if err := al.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	target := filepath.Join(home, ".aits", "mcp-audit.jsonl")
+	data, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("expected audit log at %s: %v", target, err)
+	}
+	if !strings.Contains(string(data), `"tool":"ping"`) {
+		t.Fatalf("unexpected audit log contents: %s", string(data))
 	}
 }

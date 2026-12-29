@@ -175,3 +175,37 @@ func TestFetchUIStatus_RuntimeAlertsAndPendingApprovals(t *testing.T) {
 		}
 	}
 }
+
+func TestFetchUIStatus_NDJSONAndQuotedRoEHash(t *testing.T) {
+	tmp := t.TempDir()
+	sentinelDir := filepath.Join(tmp, "sentinel")
+	logDir := filepath.Join(sentinelDir, "web-box")
+	if err := os.MkdirAll(logDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(logDir, "logs.ndjson"), []byte(`{"event_id":"e1"}`+"\n"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	roePath := filepath.Join(tmp, "roe.yml")
+	if err := os.WriteFile(roePath, []byte("engagement_name: \"ACME #1\" # trailing comment\nposture: \"stealth\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("AITS_ROE_FILE", roePath)
+	t.Setenv("AITS_OPSEC_SOCKET", filepath.Join(tmp, "missing.sock"))
+	t.Setenv("AITS_OPSEC_AUDIT_LOG", filepath.Join(tmp, "missing-audit.jsonl"))
+
+	cfg := &config.Config{
+		Paths: config.PathsConfig{
+			BaseDir:  tmp,
+			Sentinel: sentinelDir,
+		},
+	}
+	st := FetchUIStatus(context.Background(), cfg, nil)
+	if !st.Trace.Active || st.Trace.TraceLogFiles != 1 {
+		t.Errorf("expected Trace.Active=true and TraceLogFiles=1 for logs.ndjson, got %+v", st.Trace)
+	}
+	if st.Oracle.Engagement != "ACME #1" || st.Oracle.Posture != "stealth" {
+		t.Errorf("expected quoted # preserved in engagement_name, got %+v", st.Oracle)
+	}
+}

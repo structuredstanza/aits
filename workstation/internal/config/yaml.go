@@ -53,7 +53,7 @@ func tokenizeYAML(input string) ([]yamlLine, error) {
 				break
 			}
 		}
-		cleaned := stripYAMLComment(raw[indent:])
+		cleaned := StripYAMLComment(raw[indent:])
 		cleaned = strings.TrimRight(cleaned, " \t")
 		if cleaned == "" {
 			continue
@@ -67,8 +67,8 @@ func tokenizeYAML(input string) ([]yamlLine, error) {
 	return out, nil
 }
 
-// stripYAMLComment removes trailing # comments outside single/double quotes.
-func stripYAMLComment(s string) string {
+// StripYAMLComment removes trailing # comments outside single/double quotes.
+func StripYAMLComment(s string) string {
 	inSingle := false
 	inDouble := false
 	escaped := false
@@ -416,6 +416,7 @@ func QuoteYAMLString(s string) string {
 	lower := strings.ToLower(s)
 	needsQuote := lower == "true" || lower == "false" || lower == "null" || lower == "~" ||
 		strings.HasPrefix(s, " ") || strings.HasSuffix(s, " ") ||
+		strings.HasPrefix(s, "- ") || s == "-" ||
 		strings.ContainsAny(s, ":#{}[]&*!|>'\"%@`\n\r\t")
 	if !needsQuote {
 		if _, err := strconv.ParseInt(s, 10, 64); err == nil {

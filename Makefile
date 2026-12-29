@@ -105,9 +105,11 @@ uninstall: ## Remove AITS symlinks from $(INSTALL_DIR)
 	done
 
 install-codium: ## Install AITS Bench extension into VSCodium (~/.vscode-oss/extensions)
-	@mkdir -p "$(HOME)/.vscode-oss/extensions"
-	ln -sfn "$(STUDIO_DIR)" "$(HOME)/.vscode-oss/extensions/aits.aits-bench-0.1.0"
-	@echo "Installed AITS Bench extension into $(HOME)/.vscode-oss/extensions/aits.aits-bench-0.1.0"
+	@set -euo pipefail; \
+	ver="$$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' "$(STUDIO_DIR)/package.json")"; \
+	mkdir -p "$(HOME)/.vscode-oss/extensions"; \
+	ln -sfn "$(STUDIO_DIR)" "$(HOME)/.vscode-oss/extensions/aits.aits-bench-$$ver"; \
+	echo "Installed AITS Bench extension into $(HOME)/.vscode-oss/extensions/aits.aits-bench-$$ver"
 
 package-bench: ## Package AITS Bench (studio/) into dist/aits-bench-<version>.vsix
 	python3 "$(CURDIR)/scripts/package-bench.py"
@@ -169,13 +171,20 @@ lint-scripts: ## Validate shell scripts syntax with bash -n (and zsh -n if insta
 		"$(WORKSTATION_DIR)/images/scripts/smoke-test.sh" \
 		"$(SENTINEL_DIR)/hooks/sentinel.bash" \
 		"$(OPSEC_DIR)/scripts/sync-kb-sources.sh" \
+		"$(OPSEC_DIR)/sidecar/run-sidecar.sh" \
 		"$(CURDIR)/scripts/e2e-smoke.sh" \
 		"$(CURDIR)/scripts/aits-daemons.sh" \
 		"$(CURDIR)/scripts/build-release.sh" \
-		"$(CURDIR)/install.sh"; do \
+		"$(CURDIR)/install.sh" \
+		"$(CURDIR)/site/install.sh"; do \
 		echo "Checking bash syntax: $$f"; \
 		bash -n "$$f"; \
 	done; \
+	echo "Checking installer parity: install.sh vs site/install.sh"; \
+	cmp -s "$(CURDIR)/install.sh" "$(CURDIR)/site/install.sh" || { \
+		echo "error: install.sh and site/install.sh differ" >&2; \
+		exit 1; \
+	}; \
 	if command -v zsh >/dev/null 2>&1; then \
 		for zf in \
 			"$(WORKSTATION_DIR)/images/base/zshrc" \

@@ -306,3 +306,20 @@ func TestRenderContainerfileAndExportHostManifest(t *testing.T) {
 		t.Errorf("unexpected gobuster entry: %+v", byName["gobuster"])
 	}
 }
+
+func TestList_SkipsInvalidRecipes(t *testing.T) {
+	dir := RecipesDir(t.TempDir())
+	if _, err := Save(dir, &Recipe{Name: "valid-web", From: "web"}, false); err != nil {
+		t.Fatalf("Save valid: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "bad.yml"), []byte("unknown_key: 1\n"), 0o600); err != nil {
+		t.Fatalf("write bad recipe: %v", err)
+	}
+	list, err := List(dir)
+	if err != nil {
+		t.Fatalf("List should skip invalid recipe instead of failing, got: %v", err)
+	}
+	if len(list) != 1 || list[0].Name != "valid-web" {
+		t.Fatalf("expected only valid-web, got %+v", list)
+	}
+}

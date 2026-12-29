@@ -286,14 +286,14 @@ func (s *tuiState) reloadIfChanged() bool {
 	if s.hasStat && info.Size() == s.lastSize && info.ModTime().Equal(s.lastModTime) {
 		return false
 	}
-	s.reload(false)
+	s.reload(true)
 	return true
 }
 
 func (s *tuiState) maxVisibleRows(termRows int) int {
 	overhead := 5 // title + top rule + column header + bottom rule + footer
 	if s.showDetail {
-		overhead += 6
+		overhead += 7
 	}
 	if s.filtering {
 		overhead++
@@ -505,11 +505,16 @@ func (s *tuiState) renderLines(cols, rows int, theme tui.Theme) []string {
 	if !compact || s.filter != "" {
 		parts = append(parts, fmt.Sprintf("filter:%q", sanitizeSingleLine(s.filter)))
 	}
+	if s.container != "" {
+		parts = append(parts, theme.Accent("container:"+sanitizeSingleLine(s.container)))
+	}
 	if s.agentID != "" {
 		parts = append(parts, theme.Accent("agent:"+sanitizeSingleLine(s.agentID)))
 	}
 	if s.nonZeroOnly {
 		parts = append(parts, theme.Warn("[exit!=0]"))
+	} else if s.exitCode != nil {
+		parts = append(parts, theme.Warn(fmt.Sprintf("[exit=%d]", *s.exitCode)))
 	}
 	if s.artifactsOnly {
 		parts = append(parts, theme.Accent("[artifacts]"))

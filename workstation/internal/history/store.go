@@ -624,6 +624,40 @@ func (s *Store) FindPivot(idOrName string) (Pivot, error) {
 	return found, err
 }
 
+// UpdatePivot replaces an existing pivot matching p.ID.
+func (s *Store) UpdatePivot(p Pivot) (Pivot, error) {
+	if strings.TrimSpace(p.ID) == "" {
+		return Pivot{}, fmt.Errorf("%w: pivot ID is required", ErrInvalid)
+	}
+	if err := p.Validate(); err != nil {
+		return Pivot{}, fmt.Errorf("%w: %v", ErrInvalid, err)
+	}
+	p.Kind = strings.ToLower(strings.TrimSpace(p.Kind))
+	p.Name = strings.TrimSpace(p.Name)
+	var updated Pivot
+	err := s.withLock(true, func() error {
+		data, err := s.loadUnlocked()
+		if err != nil {
+			return err
+		}
+		for i, existing := range data.Pivots {
+			if existing.ID == p.ID {
+				if p.CreatedAt.IsZero() {
+					p.CreatedAt = existing.CreatedAt
+				}
+				data.Pivots[i] = p
+				if err := s.saveUnlocked(data); err != nil {
+					return err
+				}
+				updated = p
+				return nil
+			}
+		}
+		return fmt.Errorf("%w: pivot %q", ErrNotFound, p.ID)
+	})
+	return updated, err
+}
+
 // RemovePivot removes a pivot by ID or case-insensitive name.
 func (s *Store) RemovePivot(idOrName string) error {
 	return s.withLock(true, func() error {

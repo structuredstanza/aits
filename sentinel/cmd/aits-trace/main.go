@@ -169,6 +169,16 @@ func runRecord(args []string, _ io.Writer) int {
 	}
 
 	refEnv := event.ExtractReferencedEnvVars(*rawCmd, *redact, patterns)
+	if resCmd != "" && resCmd != *rawCmd {
+		for k, v := range event.ExtractReferencedEnvVars(resCmd, *redact, patterns) {
+			if refEnv == nil {
+				refEnv = make(map[string]string)
+			}
+			if _, exists := refEnv[k]; !exists {
+				refEnv[k] = v
+			}
+		}
+	}
 
 	// Evaluate Trigger-Action rules safely under hard-capped timeout.
 	// Failures never abort logging or disrupt the interactive shell.
@@ -388,10 +398,16 @@ func runTriggers(args []string, stdout, stderr io.Writer) int {
 			if len(r.RunCommands) > 0 {
 				actions = append(actions, fmt.Sprintf("run_command(%d)", len(r.RunCommands)))
 			}
-			fmt.Fprintf(stdout, "%-28s timeout=%dms  binaries=[%s]  actions=[%s]\n",
+			var exitParts []string
+			for _, ec := range r.ExitCodes {
+				exitParts = append(exitParts, strconv.Itoa(ec))
+			}
+			fmt.Fprintf(stdout, "%-28s timeout=%dms  binaries=[%s]  command_regex=%q  exit_codes=[%s]  actions=[%s]\n",
 				r.Name,
 				r.EffectiveTimeoutMS(),
 				strings.Join(r.Binaries, ","),
+				r.CommandRegex,
+				strings.Join(exitParts, ","),
 				strings.Join(actions, ","),
 			)
 		}

@@ -1222,3 +1222,62 @@ require_vpn: false
 		}
 	}
 }
+
+func TestLintFiles_LongLineBlockScalarsAndContinuations(t *testing.T) {
+	dir := t.TempDir()
+	shPath := filepath.Join(dir, "long.sh")
+	ymlPath := filepath.Join(dir, "blocks.yml")
+
+	// > 64 KiB single line (tests 1 MiB bufio.Scanner buffer).
+	longEcho := "echo " + strings.Repeat("a", 80*1024) + "\nimpacket-psexec acme.local/admin@10.10.20.14\n"
+	if err := os.WriteFile(shPath, []byte(longEcho), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	yml := `name: blocks
+steps:
+  - name: s1
+    run: |+
+      rm \
+        -rf /
+  - name: s2
+    run: >+
+      nxc smb \
+        10.10.20.14 --shares
+  - name: s3
+    run: |2
+      impacket-secretsdump acme.local/admin@10.10.20.14
+  - name: s4
+    run: >2
+      impacket-wmiexec \
+        acme.local/admin@10.10.20.14
+`
+	if err := os.WriteFile(ymlPath, []byte(yml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	report, err := LintFiles([]string{shPath, ymlPath}, nil, nil)
+	if err != nil {
+		t.Fatalf("LintFiles failed: %v", err)
+	}
+
+	var sawSH, sawRM, sawNXC, sawSecrets, sawWMI bool
+	for _, f := range report.Findings {
+		switch {
+		case f.File == shPath && f.Line == 2:
+			sawSH = true
+		case f.File == ymlPath && f.Line == 5 && strings.HasPrefix(f.RuleID, "AITS-SAFETY-") && f.Command == "rm -rf /":
+			sawRM = true
+		case f.File == ymlPath && f.Line == 9 && strings.Contains(f.Command, "nxc smb 10.10.20.14 --shares"):
+			sawNXC = true
+		case f.File == ymlPath && f.Line == 13 && strings.Contains(f.Command, "impacket-secretsdump"):
+			sawSecrets = true
+		case f.File == ymlPath && f.Line == 16 && strings.Contains(f.Command, "impacket-wmiexec acme.local/admin@10.10.20.14"):
+			sawWMI = true
+		}
+	}
+	if !sawSH || !sawRM || !sawNXC || !sawSecrets || !sawWMI {
+		t.Fatalf("missing expected findings: sh=%v rm=%v nxc=%v secrets=%v wmi=%v; findings=%+v",
+			sawSH, sawRM, sawNXC, sawSecrets, sawWMI, report.Findings)
+	}
+}

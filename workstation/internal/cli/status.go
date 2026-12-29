@@ -241,11 +241,7 @@ func readLocalRoEMeta(baseDir string) (posture, engagement string) {
 		}
 		sc := bufio.NewScanner(strings.NewReader(string(data)))
 		for sc.Scan() {
-			line := sc.Text()
-			if idx := strings.Index(line, "#"); idx >= 0 {
-				line = line[:idx]
-			}
-			line = strings.TrimSpace(line)
+			line := strings.TrimSpace(config.StripYAMLComment(sc.Text()))
 			if strings.HasPrefix(line, "posture:") {
 				posture = strings.Trim(strings.TrimSpace(strings.TrimPrefix(line, "posture:")), `"'`)
 			} else if strings.HasPrefix(line, "engagement_name:") {
@@ -336,8 +332,11 @@ func fetchTraceStatus(sentinelDir string, list []runtime.ContainerInfo) TraceSta
 		}
 	}
 	if sentinelDir != "" {
-		matches, err := filepath.Glob(filepath.Join(sentinelDir, "*", "logs.json"))
-		if err == nil {
+		for _, pat := range []string{"logs.json", "logs.ndjson"} {
+			matches, err := filepath.Glob(filepath.Join(sentinelDir, "*", pat))
+			if err != nil {
+				continue
+			}
 			for _, m := range matches {
 				if fi, err := os.Stat(m); err == nil && fi.Size() > 0 {
 					tr.TraceLogFiles++

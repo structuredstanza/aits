@@ -118,4 +118,5 @@ if [[ "${SKIP_SIGMA}" == "false" ]]; then
 fi
 
 echo "KB sources synced to ${DEST_DIR}."
-echo "Load directly via: aits-oracle serve --kb-dir \"${DEST_DIR}\""
+echo "Compile offline bundle via: aits-oracle kb compile --src \"${DEST_DIR}\" --out \"${OPSEC_DIR}/kb/compiled-kb.json\""
+echo "Then load via: aits-oracle serve --kb-bundle \"${OPSEC_DIR}/kb/compiled-kb.json\""

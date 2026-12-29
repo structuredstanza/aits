@@ -873,15 +873,21 @@ func (s *Server) registerTools() {
 	}, s.toolGetTaintStatus)
 }
 
+func decodeArgs(raw json.RawMessage, dst any) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		trimmed = []byte("{}")
+	}
+	return json.Unmarshal(trimmed, dst)
+}
+
 func (s *Server) toolListContainers(ctx context.Context, raw json.RawMessage) (protocol.ToolCallResult, error) {
 	start := time.Now()
 	args := struct {
 		All *bool `json:"all"`
 	}{}
-	if len(raw) > 0 && string(raw) != "null" {
-		if err := json.Unmarshal(raw, &args); err != nil {
-			return protocol.ToolCallResult{}, err
-		}
+	if err := decodeArgs(raw, &args); err != nil {
+		return protocol.ToolCallResult{}, err
 	}
 	all := true
 	if args.All != nil {
@@ -907,7 +913,7 @@ func (s *Server) toolGetContainerInfo(ctx context.Context, raw json.RawMessage) 
 	var args struct {
 		ContainerName string `json:"container_name"`
 	}
-	if err := json.Unmarshal(raw, &args); err != nil {
+	if err := decodeArgs(raw, &args); err != nil {
 		return protocol.ToolCallResult{}, err
 	}
 	detail, err := s.authorizeContainer(ctx, "get_container_info", args.ContainerName)
@@ -925,7 +931,7 @@ func (s *Server) toolStartContainer(ctx context.Context, raw json.RawMessage) (p
 		AgentID       string `json:"agent_id"`
 		ApprovalID    string `json:"approval_id"`
 	}
-	if err := json.Unmarshal(raw, &args); err != nil {
+	if err := decodeArgs(raw, &args); err != nil {
 		return protocol.ToolCallResult{}, err
 	}
 	detail, err := s.authorizeContainer(ctx, "start_container", args.ContainerName)
@@ -950,7 +956,7 @@ func (s *Server) toolStopContainer(ctx context.Context, raw json.RawMessage) (pr
 		AgentID       string `json:"agent_id"`
 		ApprovalID    string `json:"approval_id"`
 	}
-	if err := json.Unmarshal(raw, &args); err != nil {
+	if err := decodeArgs(raw, &args); err != nil {
 		return protocol.ToolCallResult{}, err
 	}
 	detail, err := s.authorizeContainer(ctx, "stop_container", args.ContainerName)
@@ -990,8 +996,17 @@ func (s *Server) toolExecCommand(ctx context.Context, raw json.RawMessage) (prot
 		AgentID        string `json:"agent_id"`
 		ApprovalID     string `json:"approval_id"`
 	}
-	if err := json.Unmarshal(raw, &args); err != nil {
+	if err := decodeArgs(raw, &args); err != nil {
 		return protocol.ToolCallResult{}, err
+	}
+	parseFmt := strings.ToLower(strings.TrimSpace(args.Parser))
+	switch parseFmt {
+	case "", "auto", "nmap", "ffuf", "nuclei", "netexec", "nxc", "crackmapexec", "raw":
+	default:
+		return protocol.ToolCallResult{}, fmt.Errorf("invalid parser %q (expected auto, nmap, ffuf, nuclei, netexec, or raw)", args.Parser)
+	}
+	if parseFmt == "" {
+		parseFmt = "auto"
 	}
 	if err := s.policy.ValidateCommand(args.Command); err != nil {
 		s.audit.Log(guard.AuditEvent{
@@ -1061,10 +1076,6 @@ func (s *Server) toolExecCommand(ctx context.Context, raw json.RawMessage) (prot
 	if maxBytes <= 0 || maxBytes > s.maxOutputBytes {
 		maxBytes = s.maxOutputBytes
 	}
-	parseFmt := args.Parser
-	if parseFmt == "" {
-		parseFmt = "auto"
-	}
 
 	summary := parser.Summarize(parseFmt, res.Stdout, maxBytes)
 	var logPath string
@@ -1131,7 +1142,7 @@ func (s *Server) toolStartJob(ctx context.Context, raw json.RawMessage) (protoco
 		AgentID       string `json:"agent_id"`
 		ApprovalID    string `json:"approval_id"`
 	}
-	if err := json.Unmarshal(raw, &args); err != nil {
+	if err := decodeArgs(raw, &args); err != nil {
 		return protocol.ToolCallResult{}, err
 	}
 	if err := s.policy.ValidateCommand(args.Command); err != nil {
@@ -1188,7 +1199,7 @@ func (s *Server) toolPollJobOutput(ctx context.Context, raw json.RawMessage) (pr
 		StderrOffset int64  `json:"stderr_offset"`
 		AgentID      string `json:"agent_id"`
 	}
-	if err := json.Unmarshal(raw, &args); err != nil {
+	if err := decodeArgs(raw, &args); err != nil {
 		return protocol.ToolCallResult{}, err
 	}
 	res, err := s.jobs.PollJob(args.JobID, args.Offset, args.StderrOffset)
@@ -1204,7 +1215,7 @@ func (s *Server) toolKillJob(_ context.Context, raw json.RawMessage) (protocol.T
 	var args struct {
 		JobID string `json:"job_id"`
 	}
-	if err := json.Unmarshal(raw, &args); err != nil {
+	if err := decodeArgs(raw, &args); err != nil {
 		return protocol.ToolCallResult{}, err
 	}
 	if err := s.jobs.KillJob(args.JobID); err != nil {
@@ -1233,7 +1244,7 @@ func (s *Server) toolImportFindings(ctx context.Context, raw json.RawMessage) (p
 		AgentID       string `json:"agent_id"`
 		ApprovalID    string `json:"approval_id"`
 	}
-	if err := json.Unmarshal(raw, &args); err != nil {
+	if err := decodeArgs(raw, &args); err != nil {
 		return protocol.ToolCallResult{}, err
 	}
 	format := strings.ToLower(strings.TrimSpace(args.Format))
@@ -1329,12 +1340,15 @@ func (s *Server) toolListJobs(_ context.Context, raw json.RawMessage) (protocol.
 	var args struct {
 		State string `json:"state"`
 	}
-	if len(raw) > 0 && string(raw) != "null" {
-		if err := json.Unmarshal(raw, &args); err != nil {
-			return protocol.ToolCallResult{}, err
-		}
+	if err := decodeArgs(raw, &args); err != nil {
+		return protocol.ToolCallResult{}, err
 	}
 	filterState := strings.ToLower(strings.TrimSpace(args.State))
+	switch exec.JobState(filterState) {
+	case "", exec.JobRunning, exec.JobCompleted, exec.JobFailed, exec.JobKilled, exec.JobTimedOut:
+	default:
+		return protocol.ToolCallResult{}, fmt.Errorf("invalid state %q (expected running, completed, failed, killed, or timed_out)", args.State)
+	}
 	all := s.jobs.ListJobs()
 	items := make([]exec.JobSummary, 0, len(all))
 	for _, j := range all {
@@ -1353,7 +1367,12 @@ func (s *Server) toolWorkspaceRead(ctx context.Context, raw json.RawMessage) (pr
 		MaxBytes      int    `json:"max_bytes"`
 		AgentID       string `json:"agent_id"`
 	}
-	if err := json.Unmarshal(raw, &args); err != nil {
+	if err := decodeArgs(raw, &args); err != nil {
+		return protocol.ToolCallResult{}, err
+	}
+	if strings.TrimSpace(args.Path) == "" {
+		err := fmt.Errorf("path must not be empty")
+		s.audit.Log(guard.AuditEvent{Tool: "workspace_read", Container: args.ContainerName, Blocked: true, BlockedReason: err.Error()})
 		return protocol.ToolCallResult{}, err
 	}
 	if _, err := guard.ValidateWorkspacePath(args.Path); err != nil {
@@ -1401,7 +1420,12 @@ func (s *Server) toolWorkspaceWrite(ctx context.Context, raw json.RawMessage) (p
 		AgentID       string `json:"agent_id"`
 		ApprovalID    string `json:"approval_id"`
 	}
-	if err := json.Unmarshal(raw, &args); err != nil {
+	if err := decodeArgs(raw, &args); err != nil {
+		return protocol.ToolCallResult{}, err
+	}
+	if strings.TrimSpace(args.Path) == "" {
+		err := fmt.Errorf("path must not be empty")
+		s.audit.Log(guard.AuditEvent{Tool: "workspace_write", Container: args.ContainerName, Blocked: true, BlockedReason: err.Error()})
 		return protocol.ToolCallResult{}, err
 	}
 	if _, err := guard.ValidateWorkspacePath(args.Path); err != nil {
@@ -1446,7 +1470,7 @@ func (s *Server) toolWorkspaceList(ctx context.Context, raw json.RawMessage) (pr
 		Path          string `json:"path"`
 		AgentID       string `json:"agent_id"`
 	}
-	if err := json.Unmarshal(raw, &args); err != nil {
+	if err := decodeArgs(raw, &args); err != nil {
 		return protocol.ToolCallResult{}, err
 	}
 	if _, err := guard.ValidateWorkspacePath(args.Path); err != nil {
@@ -1527,7 +1551,7 @@ func (s *Server) toolRunWorkflow(ctx context.Context, raw json.RawMessage) (prot
 		AgentID       string            `json:"agent_id"`
 		ApprovalID    string            `json:"approval_id"`
 	}
-	if err := json.Unmarshal(raw, &args); err != nil {
+	if err := decodeArgs(raw, &args); err != nil {
 		return protocol.ToolCallResult{}, err
 	}
 	wf, ok := s.workflows[args.WorkflowName]
@@ -1721,10 +1745,8 @@ func (s *Server) toolGetTaintStatus(ctx context.Context, raw json.RawMessage) (p
 	var args struct {
 		AgentID string `json:"agent_id"`
 	}
-	if len(raw) > 0 && string(raw) != "null" {
-		if err := json.Unmarshal(raw, &args); err != nil {
-			return protocol.ToolCallResult{}, err
-		}
+	if err := decodeArgs(raw, &args); err != nil {
+		return protocol.ToolCallResult{}, err
 	}
 	agentID := guard.NormalizeAgentID(args.AgentID)
 	taintIDs := s.taint.TaintIDs(agentID)
@@ -1850,6 +1872,14 @@ func (s *Server) registerPrompts() {
 			Description: wfCopy.Description,
 			Arguments:   pArgs,
 		}, func(_ context.Context, args map[string]string) (*protocol.PromptGetResult, error) {
+			if strings.TrimSpace(args["container"]) == "" {
+				return nil, fmt.Errorf("workflow:%s requires container argument", wfCopy.Name)
+			}
+			for _, v := range wfCopy.Variables {
+				if v.Required && strings.TrimSpace(args[v.Name]) == "" && strings.TrimSpace(v.Default) == "" {
+					return nil, fmt.Errorf("workflow:%s requires %s argument", wfCopy.Name, v.Name)
+				}
+			}
 			varsCopy := make(map[string]string, len(args))
 			for k, v := range args {
 				if k != "container" {

@@ -104,7 +104,7 @@ func NewHTTPHandler(cfg HTTPConfig, d *Dispatcher) http.Handler {
 	mcpHandler := func(w http.ResponseWriter, r *http.Request) {
 		if origin := r.Header.Get("Origin"); origin != "" {
 			u, err := url.Parse(origin)
-			if err != nil || u.Hostname() == "" || !isLocalhost(u.Hostname()) {
+			if err != nil || u.Hostname() == "" || (!cfg.AllowNonLocalhost && !isLocalhost(u.Hostname())) {
 				http.Error(w, `{"error":"forbidden origin"}`, http.StatusForbidden)
 				return
 			}

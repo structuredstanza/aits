@@ -603,7 +603,7 @@ func TestTUIReloadIfChangedSkipsUnchangedAndReverify(t *testing.T) {
 		t.Fatal("expected reloadIfChanged=false when file unchanged")
 	}
 
-	// Appending a second event triggers reload without re-running VerifyChain.
+	// Appending a second event triggers reload AND re-runs VerifyChain so chain:PASS is never stale.
 	_ = run([]string{"record", "--raw", "whoami", "--log-file", logPath, "--hash-chain"}, &out, &errBuf)
 	if !st.reloadIfChanged() {
 		t.Fatal("expected reloadIfChanged=true after new event appended")
@@ -611,8 +611,8 @@ func TestTUIReloadIfChangedSkipsUnchangedAndReverify(t *testing.T) {
 	if len(st.events) != 2 {
 		t.Fatalf("expected 2 events after reloadIfChanged, got %d", len(st.events))
 	}
-	if st.verifyRes.TotalEvents != 1 {
-		t.Fatalf("expected VerifyChain not to re-run on tick reload, got TotalEvents=%d", st.verifyRes.TotalEvents)
+	if st.verifyRes == nil || st.verifyRes.TotalEvents != 2 || !st.verifyRes.Valid {
+		t.Fatalf("expected VerifyChain to re-run on tick reload (TotalEvents=2, Valid=true), got %+v", st.verifyRes)
 	}
 
 	// Manual 'v' re-runs VerifyChain.
@@ -1022,5 +1022,96 @@ func TestRecordCommandRedactionAndSanitizeSingleLineH41C11(t *testing.T) {
 	}
 	if !strings.Contains(events[0].RawCommand, "-p [REDACTED]") {
 		t.Fatalf("C11: expected [REDACTED] in raw_command, got %q", events[0].RawCommand)
+	}
+}
+
+func TestWaves3And4SentinelErgonomicsAndHooks(t *testing.T) {
+	tmp := t.TempDir()
+	logPath := filepath.Join(tmp, "logs.json")
+	t.Setenv("AITS_PUBLIC_HOST", "10.10.20.5")
+
+	// Resolved command env var extraction (alias expansion).
+	var out, errBuf bytes.Buffer
+	code := run([]string{
+		"record",
+		"--raw", "scanbox",
+		"--resolved", "nmap $AITS_PUBLIC_HOST",
+		"--container", "redbox-01",
+		"--exit-code", "42",
+		"--log-file", logPath,
+		"--hash-chain",
+	}, &out, &errBuf)
+	if code != 0 {
+		t.Fatalf("record failed: %d", code)
+	}
+	events, err := event.Query(logPath, event.Filter{})
+	if err != nil || len(events) != 1 {
+		t.Fatalf("Query failed: err=%v events=%+v", err, events)
+	}
+	if events[0].ReferencedEnvVars["AITS_PUBLIC_HOST"] != "10.10.20.5" {
+		t.Fatalf("expected AITS_PUBLIC_HOST from resolved command, got %+v", events[0].ReferencedEnvVars)
+	}
+
+	// TUI header shows active --container and --exit-code badges; maxVisibleRows reserves 7 lines for detail.
+	ec := 42
+	st := &tuiState{logFile: logPath, container: "redbox-01", exitCode: &ec, showDetail: true}
+	st.reload(true)
+	if st.maxVisibleRows(20) != 8 { // 20 - (5 + 7) = 8
+		t.Fatalf("expected maxVisibleRows(20)=8 with showDetail=true, got %d", st.maxVisibleRows(20))
+	}
+	rendered := strings.Join(st.renderLines(120, 20, tui.PlainTheme()), "\n")
+	if !strings.Contains(rendered, "container:redbox-01") || !strings.Contains(rendered, "[exit=42]") {
+		t.Fatalf("expected container and exit-code badges in TUI header, got:\n%s", rendered)
+	}
+
+	// triggers ls displays command_regex and exit_codes.
+	trigPath := filepath.Join(tmp, "trig.yml")
+	trigYAML := "rules:\n  - name: r1\n    command_regex: \"^nxc\"\n    exit_codes: [0, 2]\n    env_dump: true\n"
+	if err := os.WriteFile(trigPath, []byte(trigYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := run([]string{"triggers", "ls", "--file", trigPath}, &out, &errBuf); code != 0 {
+		t.Fatalf("triggers ls failed: %d err=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `command_regex="^nxc"`) || !strings.Contains(out.String(), "exit_codes=[0,2]") {
+		t.Fatalf("expected command_regex and exit_codes in triggers ls output, got %q", out.String())
+	}
+
+	// sentinel.bash: AITS_CONTAINER fallback when AITS_CONTAINER_NAME unset, and AITS_SENTINEL_TRIGGERS=none/off disables default triggers.
+	hookPath, err := filepath.Abs(filepath.Join("..", "..", "hooks", "sentinel.bash"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fakeBin := filepath.Join(tmp, "fake-trace.sh")
+	captureFile := filepath.Join(tmp, "captured-args.txt")
+	fakeScript := "#!/usr/bin/env bash\nprintf '%s\\n' \"$@\" > \"" + captureFile + "\"\n"
+	if err := os.WriteFile(fakeBin, []byte(fakeScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", "-ic", `
+unset AITS_CONTAINER_NAME
+export AITS_CONTAINER="ctr-fallback-99"
+export AITS_SENTINEL_TRIGGERS="none"
+export AITS_SENTINEL_BIN="$2"
+source "$1"
+_AITS_SENTINEL_ACTIVE=1
+_AITS_SENTINEL_RAW="id"
+_AITS_SENTINEL_RESOLVED="id"
+_aits_sentinel_prompt_command
+`, "_", hookPath, fakeBin)
+	if outBytes, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("bash hook test failed: %v\n%s", err, string(outBytes))
+	}
+	captured, err := os.ReadFile(captureFile)
+	if err != nil {
+		t.Fatalf("read captured args: %v", err)
+	}
+	if !strings.Contains(string(captured), "ctr-fallback-99") {
+		t.Fatalf("expected AITS_CONTAINER fallback ctr-fallback-99 in args, got:\n%s", string(captured))
+	}
+	if strings.Contains(string(captured), "--triggers") {
+		t.Fatalf("expected AITS_SENTINEL_TRIGGERS=none to disable --triggers, got:\n%s", string(captured))
 	}
 }

@@ -93,6 +93,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       socat \
       tcpdump \
       proxychains4 \
+      faketime \
       asciinema \
       bsdutils \
       python3 \

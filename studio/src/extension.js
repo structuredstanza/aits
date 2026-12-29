@@ -243,6 +243,7 @@ class BenchController extends BenchCore {
     this._lastAtlasDir = typeof extraAtlasDir === 'string' ? extraAtlasDir.trim() : '';
     /** @type {any} */
     this.panel = null;
+    this._webviewReady = false;
 
     this.containersTree = new ContainersTreeProvider(() => this.containers);
     this.projectsTree = new ProjectsTreeProvider(() => this.getHydratedProjects());
@@ -317,6 +318,9 @@ class BenchController extends BenchCore {
       this.llmRouter.lmStudioUrl = config.get('lmStudioUrl', 'http://127.0.0.1:1234');
       this.llmRouter.redactCloud = Boolean(config.get('redactCloudOutput', true));
     }
+    this._ollamaUrl = config.get('ollamaUrl', 'http://127.0.0.1:11434');
+    this._lmStudioUrl = config.get('lmStudioUrl', 'http://127.0.0.1:1234');
+    this._redactCloud = Boolean(config.get('redactCloudOutput', true));
     await this.syncOracleStatus();
     this.postState();
   }
@@ -357,7 +361,7 @@ class BenchController extends BenchCore {
     panel.webview.html = html;
 
     panel.webview.onDidReceiveMessage((msg) => {
-      this.handleWebviewMessage(msg).catch((err) => {
+      return this.handleWebviewMessage(msg).catch((err) => {
         this.notice = `ERROR: ${err && err.message ? err.message : String(err)}`;
         this.postState();
       });
@@ -365,8 +369,10 @@ class BenchController extends BenchCore {
 
     panel.onDidDispose(() => {
       this.panel = null;
+      this._webviewReady = false;
     });
 
+    this._webviewReady = false;
     this.panel = panel;
     return panel;
   }
@@ -438,13 +444,22 @@ class BenchController extends BenchCore {
 
     if (!query) return [];
     const results = this.atlasIndex.search(query, 8);
+    const payload = { type: 'atlasResults', query, results };
+    const wasReady = Boolean(this.panel && this._webviewReady);
     this.openCockpit();
-    this._emit({ type: 'atlasResults', query, results });
+    if (wasReady && this._webviewReady) {
+      this._emit(payload);
+    } else {
+      this._pendingAtlasResults = payload;
+    }
     return results;
   }
 
   /** @param {any} msg */
   async handleWebviewMessage(msg) {
+    if (msg && msg.type === 'ready') {
+      this._webviewReady = true;
+    }
     return this.handleMessage(msg);
   }
 

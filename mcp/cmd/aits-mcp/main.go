@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -20,6 +21,9 @@ import (
 	"github.com/aits/mcp/internal/server"
 	"github.com/aits/mcp/internal/workflow"
 )
+
+// Version is the build version of aits-mcp (overridable via -ldflags).
+var Version = "0.1.0"
 
 type flexDuration time.Duration
 
@@ -42,6 +46,8 @@ func (d *flexDuration) Set(s string) error {
 }
 
 func main() {
+	server.Version = Version
+
 	// Strictly log to stderr so stdio JSON-RPC stdout is never corrupted.
 	logger := log.New(os.Stderr, "[aits-mcp] ", log.LstdFlags)
 
@@ -69,7 +75,7 @@ func main() {
 	flag.Parse()
 
 	if *showVersion {
-		fmt.Fprintf(os.Stdout, "aits-mcp %s\n", server.Version)
+		fmt.Fprintf(os.Stdout, "aits-mcp %s\n", Version)
 		return
 	}
 
@@ -182,7 +188,7 @@ func splitCSV(s string) []string {
 func loadWorkflows(explicitDir string, logger *log.Logger) []workflow.Workflow {
 	candidates := []string{}
 	if explicitDir != "" {
-		candidates = append(candidates, explicitDir)
+		candidates = append(candidates, guard.ExpandHomePath(explicitDir))
 	} else {
 		candidates = append(candidates, "./workflows", "./mcp/workflows")
 		if exe, err := os.Executable(); err == nil {
@@ -222,10 +228,25 @@ func resolveOpsecSocket(explicit string, noOpsec bool, homeDir string) (sock str
 		return "", false
 	}
 	cand := filepath.Join(homeDir, ".aits", "opsec.sock")
-	conn, err := net.DialTimeout("unix", cand, 200*time.Millisecond)
-	if err != nil {
-		return "", false
+	for attempt := 0; attempt < 2; attempt++ {
+		conn, err := net.DialTimeout("unix", cand, time.Second)
+		if err == nil {
+			_ = conn.Close()
+			return cand, true
+		}
+		if attempt == 0 && isTransientDialErr(err) {
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		break
 	}
-	_ = conn.Close()
-	return cand, true
+	return "", false
+}
+
+func isTransientDialErr(err error) bool {
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	return errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EINTR)
 }

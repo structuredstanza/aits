@@ -19,7 +19,7 @@
   // Quick-install tabs in Hero
   var installCommands = {
     curl: "curl -fsSL https://exploit.computer/install.sh | bash",
-    build: "git clone https://github.com/structuredstanza/aits.git && cd aits && make build && make install",
+    build: "git clone https://github.com/structuredstanza/aits.git && cd aits && ./install.sh --from-local .",
     launch: "aits-up && aits up client-acme ad --vpn ~/vpns/acme.ovpn"
   };
 
@@ -45,26 +45,34 @@
 
   // Copy buttons (with mobile/non-HTTPS fallback)
   function copyText(text) {
-    if (navigator.clipboard && navigator.clipboard.writeText) {
-      return navigator.clipboard.writeText(text);
+    function fallbackCopy() {
+      return new Promise(function (resolve, reject) {
+        var ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+          var ok = document.execCommand("copy");
+          document.body.removeChild(ta);
+          if (ok) {
+            resolve();
+          } else {
+            reject(new Error("execCommand copy returned false"));
+          }
+        } catch (err) {
+          document.body.removeChild(ta);
+          reject(err);
+        }
+      });
     }
-    return new Promise(function (resolve, reject) {
-      var ta = document.createElement("textarea");
-      ta.value = text;
-      ta.setAttribute("readonly", "");
-      ta.style.position = "fixed";
-      ta.style.opacity = "0";
-      document.body.appendChild(ta);
-      ta.select();
-      try {
-        document.execCommand("copy");
-        document.body.removeChild(ta);
-        resolve();
-      } catch (err) {
-        document.body.removeChild(ta);
-        reject(err);
-      }
-    });
+
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text).catch(fallbackCopy);
+    }
+    return fallbackCopy();
   }
 
   document.querySelectorAll("[data-copy-target]").forEach(function (btn) {
@@ -72,22 +80,28 @@
     btn.setAttribute("data-copy-label", origLabel);
     var resetTimer = null;
 
+    function showCopyStatus(label, announceMsg) {
+      if (resetTimer) {
+        window.clearTimeout(resetTimer);
+      }
+      btn.textContent = label;
+      announce(announceMsg);
+      resetTimer = window.setTimeout(function () {
+        btn.textContent = btn.getAttribute("data-copy-label") || origLabel;
+        resetTimer = null;
+      }, 1500);
+    }
+
     btn.addEventListener("click", function () {
       var targetId = btn.getAttribute("data-copy-target");
       var target = document.getElementById(targetId);
       if (!target) return;
       var text = target.textContent || "";
       copyText(text).then(function () {
-        if (resetTimer) {
-          window.clearTimeout(resetTimer);
-        }
-        btn.textContent = "Copied";
-        announce("Copied to clipboard");
-        resetTimer = window.setTimeout(function () {
-          btn.textContent = btn.getAttribute("data-copy-label") || origLabel;
-          resetTimer = null;
-        }, 1500);
-      }).catch(function () {});
+        showCopyStatus("Copied", "Copied to clipboard");
+      }).catch(function () {
+        showCopyStatus("Copy failed", "Copy failed");
+      });
     });
   });
 

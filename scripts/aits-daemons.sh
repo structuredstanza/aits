@@ -2,8 +2,15 @@
 # Unified AITS host daemon manager: sidecar (optional), oracle, mcp, bench.
 set -euo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+_src="${BASH_SOURCE[0]}"
+while [[ -L "$_src" ]]; do
+  _dir="$(cd -P "$(dirname "$_src")" && pwd)"
+  _src="$(readlink "$_src")"
+  [[ "$_src" != /* ]] && _src="$_dir/$_src"
+done
+SCRIPT_DIR="$(cd -P "$(dirname "$_src")" && pwd)"
+REPO_ROOT="$(cd -P "$SCRIPT_DIR/.." && pwd)"
+unset _src _dir
 
 AITS_HOME="${AITS_HOME:-$HOME/.aits}"
 RUN_DIR="${AITS_HOME}/run"
@@ -15,7 +22,14 @@ OPSEC_CONTAINER_SOCK="${AITS_OPSEC_CONTAINER_SOCKET:-$AITS_HOME/opsec-container.
 MCP_LISTEN="${AITS_MCP_LISTEN:-127.0.0.1:8787}"
 BENCH_HOST="${AITS_BENCH_HOST:-127.0.0.1}"
 BENCH_PORT="${AITS_BENCH_PORT:-8788}"
-WORKSPACE="${AITS_WORKSPACE:-$REPO_ROOT}"
+WORKSPACE="${AITS_WORKSPACE:-$AITS_HOME/workspaces}"
+
+require_curl() {
+  command -v curl >/dev/null 2>&1 || {
+    echo "error: curl is required to probe daemon sockets and endpoints" >&2
+    exit 1
+  }
+}
 
 ensure_run_dir() {
   mkdir -p "$AITS_HOME" "$RUN_DIR"
@@ -40,6 +54,7 @@ read_pid() {
 
 clean_stale_socket() {
   local sock="$1"
+  require_curl
   [[ -S "$sock" ]] || return 0
   if curl --unix-socket "$sock" -fsS -m 0.5 http://localhost/v1/status >/dev/null 2>&1 \
      || curl --unix-socket "$sock" -fsS -m 0.5 http://localhost/v1/health >/dev/null 2>&1; then
@@ -65,6 +80,10 @@ probe_mcp() {
 probe_bench() {
   local host="$BENCH_HOST"
   [[ "$host" == "0.0.0.0" ]] && host="127.0.0.1"
+  [[ "$host" == "::" ]] && host="::1"
+  if [[ "$host" == *:* && "$host" != \[*\] ]]; then
+    host="[${host}]"
+  fi
   curl -fsS -m 0.5 "http://${host}:${BENCH_PORT}/" >/dev/null 2>&1
 }
 
@@ -88,7 +107,6 @@ find_sidecar_python() {
   [[ -n "${AITS_SIDECAR_PYTHON:-}" ]] && candidates+=("$AITS_SIDECAR_PYTHON")
   candidates+=(
     "$AITS_HOME/oracle-sidecar/.venv/bin/python"
-    "$HOME/Projects/aits-research/bench/onnx/.venv/bin/python"
     "python3"
   )
   for py in "${candidates[@]}"; do
@@ -133,6 +151,12 @@ start_sidecar() {
   fi
 }
 
+abort_start() {
+  local pid="$1" pid_file="$2"
+  kill "$pid" 2>/dev/null || true
+  rm -f "$pid_file"
+}
+
 start_oracle() {
   if probe_oracle; then
     return 0
@@ -147,6 +171,9 @@ start_oracle() {
     --audit-log "$AITS_HOME/opsec-audit.ndjson"
     --map "$AITS_HOME/opsec-map.json"
   )
+  if [[ -n "${OPSEC_CONTAINER_SOCK:-}" ]]; then
+    args+=(--container-socket "$OPSEC_CONTAINER_SOCK")
+  fi
   local roe
   if roe="$(find_roe_file)"; then
     args+=(--roe "$roe")
@@ -159,8 +186,13 @@ start_oracle() {
   fi
   nohup "$REPO_ROOT/bin/aits-oracle" "${args[@]}" \
     >"$RUN_DIR/oracle.log" 2>&1 </dev/null &
-  echo $! >"$RUN_DIR/oracle.pid"
-  wait_for probe_oracle 30 || { echo "error: oracle failed to start (see $RUN_DIR/oracle.log)" >&2; return 1; }
+  local pid=$!
+  echo "$pid" >"$RUN_DIR/oracle.pid"
+  if ! wait_for probe_oracle 30; then
+    abort_start "$pid" "$RUN_DIR/oracle.pid"
+    echo "error: oracle failed to start (see $RUN_DIR/oracle.log)" >&2
+    return 1
+  fi
 }
 
 start_mcp() {
@@ -172,12 +204,17 @@ start_mcp() {
     --transport http \
     --listen "$MCP_LISTEN" \
     --opsec-socket "$OPSEC_SOCK" \
-    --runtime podman \
+    --runtime "${AITS_RUNTIME:-auto}" \
     --redact \
     --audit-log "$AITS_HOME/mcp-audit.jsonl" \
     >"$RUN_DIR/mcp.log" 2>&1 </dev/null &
-  echo $! >"$RUN_DIR/mcp.pid"
-  wait_for probe_mcp 20 || { echo "error: mcp failed to start (see $RUN_DIR/mcp.log)" >&2; return 1; }
+  local pid=$!
+  echo "$pid" >"$RUN_DIR/mcp.pid"
+  if ! wait_for probe_mcp 20; then
+    abort_start "$pid" "$RUN_DIR/mcp.pid"
+    echo "error: mcp failed to start (see $RUN_DIR/mcp.log)" >&2
+    return 1
+  fi
 }
 
 start_bench() {
@@ -186,14 +223,20 @@ start_bench() {
   fi
   command -v node >/dev/null 2>&1 || { echo "error: node not found in PATH" >&2; return 1; }
   [[ -f "$REPO_ROOT/studio/bin/aits-bench-web.js" ]] || { echo "error: missing studio/bin/aits-bench-web.js" >&2; return 1; }
+  mkdir -p "$WORKSPACE"
   nohup node "$REPO_ROOT/studio/bin/aits-bench-web.js" \
     --host "$BENCH_HOST" \
     --port "$BENCH_PORT" \
     --workspace "$WORKSPACE" \
     --opsec-socket "$OPSEC_SOCK" \
     >"$RUN_DIR/bench.log" 2>&1 </dev/null &
-  echo $! >"$RUN_DIR/bench.pid"
-  wait_for probe_bench 20 || { echo "error: bench failed to start (see $RUN_DIR/bench.log)" >&2; return 1; }
+  local pid=$!
+  echo "$pid" >"$RUN_DIR/bench.pid"
+  if ! wait_for probe_bench 20; then
+    abort_start "$pid" "$RUN_DIR/bench.pid"
+    echo "error: bench failed to start (see $RUN_DIR/bench.log)" >&2
+    return 1
+  fi
 }
 
 daemon_pattern() {
@@ -207,11 +250,13 @@ daemon_pattern() {
 }
 
 pid_matches_daemon() {
-  local pid="$1" name="$2" pat cmdline
+  local pid="$1" name="$2" pat cmdline=""
   pat="$(daemon_pattern "$name")" || return 1
-  [[ -r "/proc/${pid}/cmdline" ]] || return 1
-  cmdline="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)"
-  [[ "$cmdline" == *"$pat"* ]]
+  cmdline="$(ps -p "$pid" -o command= 2>/dev/null || true)"
+  if [[ -z "$cmdline" && -r "/proc/${pid}/cmdline" ]]; then
+    cmdline="$(tr '\0' ' ' < "/proc/${pid}/cmdline" 2>/dev/null || true)"
+  fi
+  [[ -n "$cmdline" && "$cmdline" == *"$pat"* ]]
 }
 
 stop_daemon() {
@@ -237,6 +282,7 @@ stop_daemon() {
 }
 
 cmd_up() {
+  require_curl
   ensure_run_dir
   start_sidecar
   start_oracle
@@ -247,6 +293,7 @@ cmd_up() {
 
 cmd_down() {
   local name
+  require_curl
   for name in bench mcp oracle sidecar; do
     stop_daemon "$name"
   done
@@ -257,6 +304,7 @@ cmd_down() {
 
 cmd_status() {
   local rc=0 state
+  require_curl
   if probe_sidecar; then state="OK"; else state="OPTIONAL"; fi
   printf '%-8s pid=%-7s %-8s (%s)\n' "sidecar" "$(read_pid "$RUN_DIR/sidecar.pid")" "$state" "$JUDGE_SOCK"
 

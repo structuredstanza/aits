@@ -69,6 +69,11 @@ BIN_SPECS=(
   "opsec|./cmd/aits-oracle|aits-oracle"
 )
 
+built_artifacts=()
+if [[ -z "${TARGETS//[,[:space:]]/}" ]]; then
+  echo "error: --targets cannot be empty" >&2
+  exit 2
+fi
 IFS=',' read -r -a target_list <<< "$TARGETS"
 for raw_target in "${target_list[@]}"; do
   target="${raw_target//[[:space:]]/}"
@@ -94,15 +99,20 @@ for raw_target in "${target_list[@]}"; do
     (
       cd "${REPO_ROOT}/${mod}"
       CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" \
-        go build -trimpath -ldflags="-s -w" -o "${stage_dir}/${bin_name}" "$pkg"
+        go build -trimpath -ldflags="-s -w -X main.Version=${VERSION}" -o "${stage_dir}/${bin_name}" "$pkg"
     )
   done
   chmod +x "${stage_dir}/"*
 
+  mkdir -p "${stage_dir}/mcp/workflows" "${stage_dir}/opsec/kb" "${stage_dir}/opsec/sidecar"
+  cp "${REPO_ROOT}/mcp/workflows/"*.yml "${stage_dir}/mcp/workflows/"
+  cp "${REPO_ROOT}/opsec/kb/example-roe.yml" "${stage_dir}/opsec/kb/example-roe.yml"
+  cp "${REPO_ROOT}/opsec/sidecar/server.py" "${stage_dir}/opsec/sidecar/server.py"
   [[ -f "${REPO_ROOT}/README.md" ]] && cp "${REPO_ROOT}/README.md" "${stage_dir}/README.md"
   [[ -f "${REPO_ROOT}/LICENSE" ]] && cp "${REPO_ROOT}/LICENSE" "${stage_dir}/LICENSE"
 
-  tar -C "$STAGE_ROOT" -czf "${OUT_DIR}/${stage_name}.tar.gz" "$stage_name"
+  COPYFILE_DISABLE=1 tar -C "$STAGE_ROOT" -czf "${OUT_DIR}/${stage_name}.tar.gz" "$stage_name"
+  built_artifacts+=("${stage_name}.tar.gz")
   echo "    Created ${OUT_DIR}/${stage_name}.tar.gz"
 done
 
@@ -114,30 +124,28 @@ if [[ ! -f "$vsix_src" ]]; then
   shopt -s nullglob
   vsix_candidates=("${REPO_ROOT}"/dist/aits-bench-*.vsix)
   shopt -u nullglob
-  if [[ ${#vsix_candidates[@]} -eq 0 ]]; then
+  if [[ -z "${vsix_candidates[*]:-}" ]]; then
     echo "error: no .vsix found in ${REPO_ROOT}/dist" >&2
     exit 1
   fi
   vsix_src="${vsix_candidates[0]}"
 fi
 cp "$vsix_src" "${OUT_DIR}/aits-bench-${VERSION}.vsix"
+built_artifacts+=("aits-bench-${VERSION}.vsix")
 echo "    Copied ${OUT_DIR}/aits-bench-${VERSION}.vsix"
 
 echo "==> Generating and verifying SHA256SUMS"
+if [[ -z "${built_artifacts[*]:-}" ]]; then
+  echo "error: no release artifacts built" >&2
+  exit 1
+fi
 (
   cd "$OUT_DIR"
-  shopt -s nullglob
-  artifacts=(*.tar.gz *.vsix)
-  shopt -u nullglob
-  if [[ ${#artifacts[@]} -eq 0 ]]; then
-    echo "error: no release artifacts found in ${OUT_DIR}" >&2
-    exit 1
-  fi
   if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "${artifacts[@]}" > SHA256SUMS
+    sha256sum "${built_artifacts[@]}" > SHA256SUMS
     sha256sum -c SHA256SUMS
   elif command -v shasum >/dev/null 2>&1; then
-    shasum -a 256 "${artifacts[@]}" > SHA256SUMS
+    shasum -a 256 "${built_artifacts[@]}" > SHA256SUMS
     shasum -a 256 -c SHA256SUMS
   else
     echo "error: neither sha256sum nor shasum found" >&2

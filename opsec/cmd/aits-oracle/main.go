@@ -25,7 +25,7 @@ import (
 	"github.com/aits/tui"
 )
 
-const Version = "0.1.0"
+var Version = "0.1.0"
 
 func main() {
 	os.Exit(run(os.Args[1:]))
@@ -96,6 +96,7 @@ Commands:
   validate-roe  Strictly validate a roe.yml engagement policy file
   init-roe      Generate a starter roe.yml policy file
   kb search     Search the offline OPSEC Knowledge Base (MITRE/Sigma/tools)
+  kb compile    Compile offline KB sources into a single JSON bundle
   status        Query the running aits-oracle UDS daemon status
   telemetry     Query live container runtime behavioral telemetry from the daemon
   session       Manage session state (on | off | status | tier2 on|off)
@@ -220,6 +221,7 @@ func cmdServe(args []string) int {
 	mapPath := fs.String("map", "", "Path to 0600 pseudonymization map (.aits-oracle-map.json)")
 	histPath := fs.String("history", defaultHistoryPath(), "Path to optional aits-hist .aits-history.json")
 	kbDir := fs.String("kb-dir", "", "Optional directory or compiled JSON bundle of OPSEC KB rules")
+	kbBundle := fs.String("kb-bundle", "", "Alias for --kb-dir (compiled JSON bundle path)")
 	toolManifest := fs.String("tool-manifest", "", "Optional build-time tool manifest JSON path")
 	auditLog := fs.String("audit-log", defaultAuditLogPath(), "JSONL/NDJSON audit log path for signed decision receipts")
 	judgeSock := fs.String("judge-socket", judge.DefaultSocketPath(), "Tier-2 UDS judge socket path (0600)")
@@ -237,7 +239,11 @@ func cmdServe(args []string) int {
 		visited[f.Name] = true
 	})
 
-	idx, err := loadKBWithManifest(*kbDir, *toolManifest)
+	kbPath := *kbDir
+	if kbPath == "" {
+		kbPath = *kbBundle
+	}
+	idx, err := loadKBWithManifest(kbPath, *toolManifest)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "error loading KB: %v\n", err)
 		return 1
@@ -337,9 +343,13 @@ func cmdEvaluate(args []string) int {
 	roePath := fs.String("roe", "", "Path to roe.yml for direct local evaluation")
 	sock := fs.String("socket", "", "Unix domain socket path to query a running daemon")
 	kbDir := fs.String("kb-dir", "", "Optional KB directory (direct mode)")
+	kbBundle := fs.String("kb-bundle", "", "Alias for --kb-dir (compiled JSON bundle path)")
 	toolManifest := fs.String("tool-manifest", "", "Optional build-time tool manifest JSON path (direct mode)")
 	auditLog := fs.String("audit-log", "", "Optional JSONL audit log path (direct mode)")
 	resolveDNS := fs.Bool("resolve-dns", false, "Enable pre-flight DNS-to-CIDR scope resolution (direct mode)")
+	approvalID := fs.String("approval-id", "", "Optional operator approval ID for gated actions")
+	agentID := fs.String("agent-id", "", "Optional agent session identifier")
+	taintIDsRaw := fs.String("taint-ids", "", "Optional comma-separated taint IDs")
 	interactive := fs.Bool("interactive", false, "Prompt interactively on ASK verdict for human callers")
 	nonInteractive := fs.Bool("non-interactive", false, "Strictly fail-closed on ASK verdict without prompting")
 	asJSON := fs.Bool("json", false, "Output JSON (also automatic when stdout is not a TTY)")
@@ -365,13 +375,25 @@ func cmdEvaluate(args []string) int {
 		}
 	}
 
+	var taintIDs []string
+	if strings.TrimSpace(*taintIDsRaw) != "" {
+		for _, t := range strings.Split(*taintIDsRaw, ",") {
+			if s := strings.TrimSpace(t); s != "" {
+				taintIDs = append(taintIDs, s)
+			}
+		}
+	}
+
 	req := eval.Request{
 		Caller:      *caller,
+		AgentID:     strings.TrimSpace(*agentID),
 		Container:   *container,
 		Command:     cmdText,
 		Tool:        *tool,
 		TargetHosts: targetHosts,
 		Mode:        *mode,
+		TaintIDs:    taintIDs,
+		ApprovalID:  strings.TrimSpace(*approvalID),
 	}
 
 	var resp eval.Response
@@ -383,7 +405,11 @@ func cmdEvaluate(args []string) int {
 		if rp == "" {
 			rp = defaultRoEPath()
 		}
-		idx, err := loadKBWithManifest(*kbDir, *toolManifest)
+		kbPath := *kbDir
+		if kbPath == "" {
+			kbPath = *kbBundle
+		}
+		idx, err := loadKBWithManifest(kbPath, *toolManifest)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "error loading KB: %v\n", err)
 			return 1
@@ -777,13 +803,45 @@ func cmdInitRoE(args []string) int {
 }
 
 func cmdKB(args []string) int {
-	if len(args) == 0 || args[0] != "search" {
-		fmt.Fprintln(os.Stderr, "usage: aits-oracle kb search [--limit N] [--kb-dir DIR] [--tool-manifest FILE] [--socket SOCK] [--json] <query>")
+	if len(args) == 0 {
+		fmt.Fprintln(os.Stderr, "usage: aits-oracle kb <search|compile> [flags]")
+		return 1
+	}
+	switch args[0] {
+	case "compile":
+		fs := flag.NewFlagSet("kb compile", flag.ContinueOnError)
+		src := fs.String("src", "", "Directory containing offline OPSEC KB sources")
+		out := fs.String("out", "", "Output path for compiled JSON bundle")
+		asJSON := fs.Bool("json", false, "Output JSON")
+		if err := fs.Parse(args[1:]); err != nil {
+			return 1
+		}
+		if strings.TrimSpace(*src) == "" || strings.TrimSpace(*out) == "" {
+			fmt.Fprintln(os.Stderr, "usage: aits-oracle kb compile --src <dir> --out <bundle.json> [--json]")
+			return 1
+		}
+		count, err := kb.CompileBundle(*src, *out)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "error compiling KB bundle: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			_ = enc.Encode(map[string]any{"compiled_rules": count, "out": *out})
+			return 0
+		}
+		fmt.Printf("compiled %d rules to %s\n", count, *out)
+		return 0
+	case "search":
+	default:
+		fmt.Fprintln(os.Stderr, "usage: aits-oracle kb <search|compile> [flags]")
 		return 1
 	}
 	fs := flag.NewFlagSet("kb search", flag.ContinueOnError)
 	limit := fs.Int("limit", 10, "Maximum matches to return")
 	kbDir := fs.String("kb-dir", "", "Optional KB directory")
+	kbBundle := fs.String("kb-bundle", "", "Alias for --kb-dir (compiled JSON bundle path)")
 	toolManifest := fs.String("tool-manifest", "", "Optional build-time tool manifest JSON path")
 	sock := fs.String("socket", "", "Optional UDS daemon socket")
 	asJSON := fs.Bool("json", false, "Output JSON")
@@ -803,8 +861,12 @@ func cmdKB(args []string) int {
 		client := server.NewClient(*sock, 3*time.Second)
 		matches, err = client.KBSearch(context.Background(), query, *limit)
 	} else {
+		kbPath := *kbDir
+		if kbPath == "" {
+			kbPath = *kbBundle
+		}
 		var idx *kb.Index
-		idx, err = loadKBWithManifest(*kbDir, *toolManifest)
+		idx, err = loadKBWithManifest(kbPath, *toolManifest)
 		if err == nil {
 			matches = idx.Search(query, *limit)
 		}
@@ -1053,6 +1115,20 @@ func runHaltCommand(args []string, halted bool) int {
 	if halted {
 		name = "halt"
 	}
+	var flagArgs, posArgs []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if strings.HasPrefix(a, "-") {
+			flagArgs = append(flagArgs, a)
+			if !strings.Contains(a, "=") && (a == "--socket" || a == "-socket" || (halted && (a == "--reason" || a == "-reason"))) && i+1 < len(args) {
+				i++
+				flagArgs = append(flagArgs, args[i])
+			}
+			continue
+		}
+		posArgs = append(posArgs, a)
+	}
+
 	fs := flag.NewFlagSet(name, flag.ContinueOnError)
 	sock := fs.String("socket", server.DefaultSocketPath(), "Unix domain socket path")
 	var reason *string
@@ -1060,15 +1136,16 @@ func runHaltCommand(args []string, halted bool) int {
 		reason = fs.String("reason", "", "Reason for engaging global emergency halt")
 	}
 	asJSON := fs.Bool("json", false, "Output JSON (also automatic when stdout is not a TTY)")
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(flagArgs); err != nil {
 		return 1
 	}
+	posArgs = append(posArgs, fs.Args()...)
 
 	reasonVal := ""
 	if halted && reason != nil {
 		reasonVal = strings.TrimSpace(*reason)
-		if reasonVal == "" && fs.NArg() > 0 {
-			reasonVal = strings.TrimSpace(strings.Join(fs.Args(), " "))
+		if reasonVal == "" && len(posArgs) > 0 {
+			reasonVal = strings.TrimSpace(strings.Join(posArgs, " "))
 		}
 	}
 
@@ -1102,9 +1179,13 @@ func readTextInput(flagVal string, positional []string) (string, error) {
 	if fi.Mode()&os.ModeCharDevice != 0 {
 		return "", errors.New("no input provided (use --input, positional text, or pipe stdin)")
 	}
-	raw, err := io.ReadAll(io.LimitReader(os.Stdin, 4<<20))
+	const maxStdinBytes = 4 << 20
+	raw, err := io.ReadAll(io.LimitReader(os.Stdin, maxStdinBytes+1))
 	if err != nil {
 		return "", err
+	}
+	if len(raw) > maxStdinBytes {
+		return "", fmt.Errorf("stdin input exceeds maximum size of %d bytes (4 MiB)", maxStdinBytes)
 	}
 	return string(raw), nil
 }

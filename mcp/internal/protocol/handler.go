@@ -107,9 +107,6 @@ func (d *Dispatcher) HandleRaw(ctx context.Context, raw []byte) *Response {
 // Handle dispatches a parsed JSON-RPC 2.0 request. Returns nil for notifications.
 func (d *Dispatcher) Handle(ctx context.Context, req *Request) *Response {
 	if req.JSONRPC != JSONRPCVersion || req.Method == "" {
-		if req.IsNotification() {
-			return nil
-		}
 		return &Response{
 			JSONRPC: JSONRPCVersion,
 			ID:      normalizeID(req.ID),

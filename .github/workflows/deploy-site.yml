@@ -6,10 +6,12 @@ on:
       - main
     paths:
       - "site/**"
+      - "install.sh"
       - ".github/workflows/deploy-site.yml"
   pull_request:
     paths:
       - "site/**"
+      - "install.sh"
       - ".github/workflows/deploy-site.yml"
   workflow_dispatch:
 
@@ -94,8 +96,10 @@ jobs:
       - name: Deploy site/ to Cloudflare Pages
         if: steps.cf-check.outputs.configured == 'true'
         uses: cloudflare/wrangler-action@v3
+        env:
+          DEPLOY_BRANCH: ${{ github.head_ref || github.ref_name }}
         with:
           wranglerVersion: "4"
           apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          command: pages deploy site --project-name=aits-site --branch=${{ github.ref_name }}
+          command: pages deploy site --project-name=aits-site --branch="$DEPLOY_BRANCH"

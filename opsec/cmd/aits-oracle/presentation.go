@@ -720,6 +720,7 @@ type oracleTUIState struct {
 	statusFn         func() (*server.StatusResponse, error)
 	approvalsFn      func() ([]eval.ApprovalRecord, error)
 	setConfigFn      func(server.ConfigRequest) (*server.StatusResponse, error)
+	setHaltFn        func(halted bool, reason string) (*server.StatusResponse, error)
 	decideApprovalFn func(decisionID, decision, reason string) (eval.ApprovalRecord, error)
 }
 
@@ -1157,6 +1158,28 @@ func (s *oracleTUIState) handleKey(k tui.Key, maxRows int) bool {
 			cur := s.status != nil && s.status.JudgeEnabled
 			next := !cur
 			s.toggleConfig("judge", cur, server.ConfigRequest{JudgeEnabled: &next}, func(st *server.StatusResponse) bool { return st.JudgeEnabled })
+		case 'h', 'H':
+			if s.setHaltFn == nil {
+				s.statusMsg = "daemon halt unavailable"
+				break
+			}
+			curHalted := s.status != nil && s.status.Halted
+			nextHalted := !curHalted
+			st, err := s.setHaltFn(nextHalted, "tui toggle")
+			if err != nil {
+				s.statusMsg = fmt.Sprintf("halt toggle failed: %v", err)
+				break
+			}
+			if st != nil {
+				s.status = st
+				s.statusErr = nil
+				nextHalted = st.Halted
+			}
+			if nextHalted {
+				s.statusMsg = "halt:on"
+			} else {
+				s.statusMsg = "halt:off"
+			}
 		case 'a', 'A':
 			s.decideSelected("approve")
 		case 'x', 'X':
@@ -1545,9 +1568,9 @@ func (s *oracleTUIState) render(width, maxRows int, theme tui.Theme) []string {
 	if s.approvalsView {
 		countStr = fmt.Sprintf("[%d-%d/%d]  pending:%d", startIdx, endIdx, listTotal, pendingCount)
 	}
-	hints := "[↑/↓ Enter:info p:pending /:filter f:verdict a/x:approve/deny o:oracle t:judge r q]"
+	hints := "[↑/↓ Enter:info p:pending /:filter f:verdict a/x:approve/deny o:oracle t:judge h:halt/resume r q]"
 	if width < 95 {
-		hints = "[↑/↓ Enter p:pend / f a/x o t r q]"
+		hints = "[↑/↓ Enter p:pend / f a/x o t h r q]"
 	}
 	if s.filtering {
 		hints = "[type:filter Enter:apply Esc:clear]"
@@ -1738,6 +1761,9 @@ func cmdTUI(args []string) int {
 		},
 		setConfigFn: func(req server.ConfigRequest) (*server.StatusResponse, error) {
 			return client.SetConfig(context.Background(), req)
+		},
+		setHaltFn: func(halted bool, reason string) (*server.StatusResponse, error) {
+			return client.SetHalt(context.Background(), halted, reason)
 		},
 		decideApprovalFn: func(decisionID, decision, reason string) (eval.ApprovalRecord, error) {
 			return client.DecideApproval(context.Background(), decisionID, decision, reason)

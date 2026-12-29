@@ -570,3 +570,36 @@ func TestPivotCRUDProxychainsAndShellExport(t *testing.T) {
 		t.Fatalf("expected ErrNotFound after RemovePivot, got %v", err)
 	}
 }
+
+func TestUpdatePivotAndExportHostsCSVTags(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), ".aits-history.json")
+	store := NewStore(storePath)
+
+	p, err := store.AddPivot(Pivot{Name: "socks1", Kind: "socks5", ListenAddr: "127.0.0.1:1080"})
+	if err != nil {
+		t.Fatalf("AddPivot: %v", err)
+	}
+	p.Kind = "http"
+	p.ListenAddr = "127.0.0.1:8080"
+	p.TargetCIDR = "10.10.0.0/16"
+	p.Notes = "burp upstream"
+	updated, err := store.UpdatePivot(p)
+	if err != nil {
+		t.Fatalf("UpdatePivot: %v", err)
+	}
+	if updated.Kind != "http" || updated.ListenAddr != "127.0.0.1:8080" || updated.TargetCIDR != "10.10.0.0/16" || updated.Notes != "burp upstream" {
+		t.Fatalf("unexpected updated pivot: %+v", updated)
+	}
+
+	csvStr, err := ExportHostsCSV([]Host{{ID: "h1", IP: "10.10.10.10", Hostname: "dc01", Role: "dc", OS: "Windows", Tags: []string{"smb", "kerberos"}, Notes: "primary"}})
+	if err != nil {
+		t.Fatalf("ExportHostsCSV: %v", err)
+	}
+	rows, err := csv.NewReader(strings.NewReader(csvStr)).ReadAll()
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("unexpected CSV rows: %v, err=%v", rows, err)
+	}
+	if rows[0][5] != "tags" || rows[1][5] != "smb,kerberos" {
+		t.Fatalf("expected tags column in host CSV, got header=%v row=%v", rows[0], rows[1])
+	}
+}

@@ -27,7 +27,9 @@ function parseArgs(argv) {
     allowRemote: false,
     workspaceDir: process.cwd(),
     aitsHome: path.join(os.homedir(), '.aits'),
-    opsecSocket: ''
+    opsecSocket: '',
+    ollamaUrl: '',
+    lmStudioUrl: ''
   };
   for (let i = 2; i < argv.length; i += 1) {
     const a = argv[i];
@@ -44,6 +46,10 @@ function parseArgs(argv) {
       out.workspaceDir = path.resolve(argv[++i]);
     } else if (a === '--opsec-socket' && argv[i + 1]) {
       out.opsecSocket = String(argv[++i]);
+    } else if (a === '--ollama-url' && argv[i + 1]) {
+      out.ollamaUrl = String(argv[++i]);
+    } else if (a === '--lmstudio-url' && argv[i + 1]) {
+      out.lmStudioUrl = String(argv[++i]);
     }
   }
   if (!out.opsecSocket) {
@@ -129,35 +135,43 @@ class FileSecretStore {
   }
 }
 
-function listLocalContainers() {
-  return new Promise((resolve) => {
-    execFile('podman', ['ps', '-a', '--format', 'json'], { timeout: 3000 }, (err, stdout) => {
-      if (err || !stdout) {
-        resolve([]);
+function parseContainerPsOutput(stdout) {
+  const text = String(stdout || '').trim();
+  if (!text) return [];
+  let items = [];
+  if (text.startsWith('[')) {
+    const parsed = JSON.parse(text);
+    items = Array.isArray(parsed) ? parsed : [];
+  } else {
+    items = text.split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
+  }
+  return items
+    .map((c) => {
+      const name = Array.isArray(c.Names) ? c.Names[0] : (c.Names || c.Name || c.Id || c.ID || '');
+      return {
+        name: String(name),
+        status: String(c.State || c.Status || ''),
+        image: String(c.Image || '')
+      };
+    })
+    .filter((c) => c.name.startsWith('aits-') || c.image.includes('aits'));
+}
+
+function listLocalContainers(execFn = execFile) {
+  const runRuntime = (bin) => new Promise((resolve, reject) => {
+    execFn(bin, ['ps', '-a', '--format', 'json'], { timeout: 3000 }, (err, stdout) => {
+      if (err) {
+        reject(err);
         return;
       }
       try {
-        const parsed = JSON.parse(stdout);
-        if (!Array.isArray(parsed)) {
-          resolve([]);
-          return;
-        }
-        const aitsOnly = parsed
-          .map((c) => {
-            const name = Array.isArray(c.Names) ? c.Names[0] : (c.Names || c.Id || '');
-            return {
-              name: String(name),
-              status: String(c.State || c.Status || ''),
-              image: String(c.Image || '')
-            };
-          })
-          .filter((c) => c.name.startsWith('aits-') || c.image.includes('aits'));
-        resolve(aitsOnly);
-      } catch (_) {
-        resolve([]);
+        resolve(parseContainerPsOutput(stdout));
+      } catch (parseErr) {
+        reject(parseErr);
       }
     });
   });
+  return runRuntime('podman').catch(() => runRuntime('docker')).catch(() => []);
 }
 
 /**
@@ -231,6 +245,8 @@ function createStandaloneServer(opts) {
     listContainers: opts.listContainers || listLocalContainers,
     workspaceDir: opts.workspaceDir || '',
     aitsHome,
+    ollamaUrl: opts.ollamaUrl || undefined,
+    lmStudioUrl: opts.lmStudioUrl || undefined,
     initialNotice: 'AITS BENCH · LOCAL STANDALONE MODE',
     refreshContainersOnReady: true
   });
@@ -428,5 +444,7 @@ module.exports = {
   createStandaloneServer,
   parseArgs,
   isLoopbackHost,
-  formatHostForUrl
+  formatHostForUrl,
+  listLocalContainers,
+  parseContainerPsOutput
 };

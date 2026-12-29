@@ -480,3 +480,57 @@ func TestInlineRegion(t *testing.T) {
 		t.Fatalf("non-TTY InlineRegion emitted ANSI escape: %q", pipeOut.String())
 	}
 }
+
+func TestReadKeyUnhandledControlBytesReturnUnknown(t *testing.T) {
+	ctrlBytes := []byte{0x01, 0x04, 0x0c, 0x1a}
+	r := bytes.NewReader(ctrlBytes)
+	for _, b := range ctrlBytes {
+		k, err := ReadKey(r)
+		if err != nil {
+			t.Fatalf("byte 0x%02x: unexpected error: %v", b, err)
+		}
+		if k.Kind != KeyUnknown || k.Rune != 0 {
+			t.Fatalf("byte 0x%02x: got %+v (%s), want KeyUnknown", b, k, k)
+		}
+	}
+}
+
+func TestInlineRegionSanitizesEmbeddedNewlines(t *testing.T) {
+	var out bytes.Buffer
+	reg := NewInlineRegion(&out, PlainTheme(), true)
+	reg.Render([]string{"line1\r\nerr", "line2\nmore\rtext"}, 40)
+
+	if reg.prevLines != 2 {
+		t.Fatalf("prevLines = %d, want 2", reg.prevLines)
+	}
+	got := out.String()
+	// Expect exactly 2 lines terminated by \r\n (no extra embedded newlines).
+	stripped := strings.TrimPrefix(got, "\x1b[?25l")
+	if strings.Count(stripped, "\r\n") != 2 || strings.Count(stripped, "\n") != 2 {
+		t.Fatalf("expected exactly 2 CRLF lines after sanitization, got %q", got)
+	}
+	if !strings.Contains(stripped, "line1 err\r\n") || !strings.Contains(stripped, "line2 more text\r\n") {
+		t.Fatalf("expected embedded CR/LF collapsed to single spaces, got %q", stripped)
+	}
+
+	// Next render should move up by prevLines == 2.
+	out.Reset()
+	reg.Render([]string{"ok"}, 40)
+	if !strings.HasPrefix(out.String(), "\r\x1b[2A\x1b[J") {
+		t.Fatalf("expected cursor-up by 2 lines, got %q", out.String())
+	}
+}
+
+func TestDetectRenderContextNonTTYFileDefaults120(t *testing.T) {
+	t.Setenv("COLUMNS", "")
+	f, err := os.CreateTemp(t.TempDir(), "nontty-ctx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+
+	th, cols, isTTY := DetectRenderContext(f)
+	if isTTY || th.Color() || cols != 120 {
+		t.Fatalf("DetectRenderContext(non-TTY file) = (color=%v, cols=%d, isTTY=%v), want (false, 120, false)", th.Color(), cols, isTTY)
+	}
+}

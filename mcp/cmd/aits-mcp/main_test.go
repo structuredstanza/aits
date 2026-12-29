@@ -1,9 +1,13 @@
 package main
 
 import (
+	"errors"
+	"io"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 )
 
@@ -80,4 +84,35 @@ func TestResolveOpsecSocket(t *testing.T) {
 			t.Fatalf("got (%q, %v), want (\"\", false)", sock, auto)
 		}
 	})
+}
+
+func TestLoadWorkflowsExpandsTildeHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	wfDir := filepath.Join(home, ".aits", "workflows")
+	if err := os.MkdirAll(wfDir, 0o750); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	wfYAML := "name: demo_wf\ndescription: Demo\nsteps:\n  - name: step1\n    command: echo ok\n"
+	if err := os.WriteFile(filepath.Join(wfDir, "demo.yml"), []byte(wfYAML), 0o600); err != nil {
+		t.Fatalf("write wf: %v", err)
+	}
+
+	logger := log.New(io.Discard, "", 0)
+	wfs := loadWorkflows("~/.aits/workflows", logger)
+	if len(wfs) != 1 || wfs[0].Name != "demo_wf" {
+		t.Fatalf("expected 1 workflow demo_wf via tilde expansion, got %+v", wfs)
+	}
+}
+
+func TestIsTransientDialErr(t *testing.T) {
+	if !isTransientDialErr(syscall.EAGAIN) {
+		t.Fatal("expected EAGAIN to be transient")
+	}
+	if !isTransientDialErr(&net.OpError{Op: "dial", Err: os.ErrDeadlineExceeded}) {
+		t.Fatal("expected timeout net.OpError to be transient")
+	}
+	if isTransientDialErr(errors.New("connection refused")) {
+		t.Fatal("expected non-timeout/non-EAGAIN error not to be transient")
+	}
 }

@@ -269,14 +269,13 @@ func (t Table) budget(width, gap int) (active []int, widths []int, usedGap int) 
 // DetectRenderContext returns the Theme, terminal width, and whether w is a TTY.
 // For non-TTY writers it defaults to 120 columns (or $COLUMNS if positive).
 func DetectRenderContext(w io.Writer) (Theme, int, bool) {
-	if f, ok := w.(*os.File); ok {
+	if f, ok := w.(*os.File); ok && IsTTY(f) {
 		th := DetectTheme(f)
-		isTTY := IsTTY(f)
 		cols, _ := Size(f.Fd())
 		if cols <= 0 {
 			cols = 80
 		}
-		return th, cols, isTTY
+		return th, cols, true
 	}
 	cols := 120
 	if v, err := strconv.Atoi(os.Getenv("COLUMNS")); err == nil && v > 0 {

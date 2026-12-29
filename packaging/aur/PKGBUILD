@@ -33,7 +33,8 @@ build() {
 package() {
   cd "${srcdir}/${pkgname}-${pkgver}"
 
-  install -d "${pkgdir}/opt/aits/bin" "${pkgdir}/opt/aits/scripts" "${pkgdir}/usr/bin"
+  install -d "${pkgdir}/opt/aits/bin" "${pkgdir}/opt/aits/scripts" "${pkgdir}/usr/bin" \
+    "${pkgdir}/opt/aits/mcp/workflows" "${pkgdir}/opt/aits/opsec/kb" "${pkgdir}/opt/aits/opsec/sidecar"
   for b in aits aits-hist aits-mcp aits-trace aits-oracle; do
     install -m755 "build/${b}" "${pkgdir}/opt/aits/bin/${b}"
     ln -sf "/opt/aits/bin/${b}" "${pkgdir}/usr/bin/${b}"
@@ -41,6 +42,11 @@ package() {
   ln -sf "/opt/aits/bin/aits-hist" "${pkgdir}/usr/bin/aih"
 
   install -m755 "scripts/aits-daemons.sh" "${pkgdir}/opt/aits/scripts/aits-daemons.sh"
+  ln -sf "/opt/aits/scripts/aits-daemons.sh" "${pkgdir}/usr/bin/aits-daemons"
+
+  install -m644 mcp/workflows/*.yml "${pkgdir}/opt/aits/mcp/workflows/"
+  install -m644 "opsec/kb/example-roe.yml" "${pkgdir}/opt/aits/opsec/kb/example-roe.yml"
+  install -m644 "opsec/sidecar/server.py" "${pkgdir}/opt/aits/opsec/sidecar/server.py"
 
   cp -a "studio" "${pkgdir}/opt/aits/studio"
   rm -rf "${pkgdir}/opt/aits/studio/node_modules" "${pkgdir}/opt/aits/studio/test"
@@ -48,7 +54,5 @@ package() {
   ln -sf "/opt/aits/studio/bin/aits-bench-web.js" "${pkgdir}/usr/bin/aits-bench-web"
 
   install -Dm644 "README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
-  if [[ -f "LICENSE" ]]; then
-    install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
-  fi
+  install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
 }

@@ -1435,3 +1435,148 @@ func TestCLI_ScrubRejectsInvalidPolicy(t *testing.T) {
 		t.Fatalf("scrub with invalid --policy local-only exited %d, want 2", code)
 	}
 }
+
+func TestCLI_Waves3And4Ergonomics(t *testing.T) {
+	dir := t.TempDir()
+	r, err := roe.Parse([]byte(roe.Template("cli-ergo")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ev := eval.NewEvaluator(r, nil, nil)
+	ev.VPN = alwaysUpVPNCLI{}
+	ev.Now = func() time.Time { return time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC) }
+
+	sock := filepath.Join(dir, "opsec.sock")
+	srv := server.NewServer(sock, Version, ev, nil, nil)
+	if err := srv.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() { _ = srv.Serve(ctx) }()
+
+	client := server.NewClient(sock, time.Second)
+	for i := 0; i < 20; i++ {
+		if _, err := client.Status(ctx); err == nil {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// M1.8: evaluate forwards --approval-id, --agent-id, --taint-ids in eval.Request.
+	evCode, evOut := captureStdout(t, func() int {
+		return run([]string{
+			"evaluate", "--socket", sock, "--json",
+			"--caller", "mcp",
+			"--agent-id", "agent-42",
+			"--taint-ids", "taint-a, taint-b",
+			"--command", "nxc smb 10.10.20.14 --shares",
+		})
+	})
+	if evCode != 2 {
+		t.Fatalf("expected ASK (exit 2) for noisy command under stealth, got %d: %s", evCode, evOut)
+	}
+	var evResp eval.Response
+	if err := json.Unmarshal([]byte(evOut), &evResp); err != nil {
+		t.Fatalf("unmarshal evaluate json: %v", err)
+	}
+	if evResp.AgentID != "agent-42" || !evResp.Tainted || len(evResp.TaintIDs) != 2 {
+		t.Fatalf("expected agent-42 + 2 taint_ids forwarded, got agent=%q tainted=%v taint_ids=%v", evResp.AgentID, evResp.Tainted, evResp.TaintIDs)
+	}
+	if _, err := client.DecideApproval(ctx, evResp.DecisionID, "approve", "ok"); err != nil {
+		t.Fatalf("DecideApproval: %v", err)
+	}
+	evCode2, evOut2 := captureStdout(t, func() int {
+		return run([]string{
+			"evaluate", "--socket", sock, "--json",
+			"--caller", "mcp",
+			"--agent-id", "agent-42",
+			"--taint-ids", "taint-a, taint-b",
+			"--approval-id", evResp.DecisionID,
+			"--command", "nxc smb 10.10.20.14 --shares",
+		})
+	})
+	if evCode2 != 0 {
+		t.Fatalf("expected ALLOW (exit 0) with --approval-id, got %d: %s", evCode2, evOut2)
+	}
+	var evResp2 eval.Response
+	if err := json.Unmarshal([]byte(evOut2), &evResp2); err != nil || evResp2.ApprovalConsumed != evResp.DecisionID {
+		t.Fatalf("expected approval_consumed=%q, got err=%v resp=%+v", evResp.DecisionID, err, evResp2)
+	}
+
+	// M1.11: halt "reason" --socket <sock> hoists flags after positional reason.
+	haltCode, haltOut := captureStdout(t, func() int {
+		return run([]string{"halt", "positional panic reason", "--socket", sock, "--json"})
+	})
+	if haltCode != 0 {
+		t.Fatalf("halt with trailing --socket exited %d: %s", haltCode, haltOut)
+	}
+	var stHalt server.StatusResponse
+	if err := json.Unmarshal([]byte(haltOut), &stHalt); err != nil || !stHalt.Halted || stHalt.HaltReason != "positional panic reason" {
+		t.Fatalf("unexpected halt output: err=%v out=%s", err, haltOut)
+	}
+
+	// L1.5: TUI 'h' hotkey toggles Halt/Resume and footer displays h:halt/resume.
+	tuiState := oracleTUIState{
+		sockPath: sock,
+		status:   &stHalt,
+		setHaltFn: func(halted bool, reason string) (*server.StatusResponse, error) {
+			return client.SetHalt(context.Background(), halted, reason)
+		},
+	}
+	tuiState.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'h'}, 24)
+	if tuiState.status == nil || tuiState.status.Halted || tuiState.statusMsg != "halt:off" {
+		t.Fatalf("expected 'h' to resume halted daemon, got status=%+v msg=%q", tuiState.status, tuiState.statusMsg)
+	}
+	tuiState.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'h'}, 24)
+	if tuiState.status == nil || !tuiState.status.Halted || tuiState.statusMsg != "halt:on" {
+		t.Fatalf("expected second 'h' to re-halt daemon, got status=%+v msg=%q", tuiState.status, tuiState.statusMsg)
+	}
+	footerLines := strings.Join(tuiState.render(140, 24, tui.PlainTheme()), "\n")
+	if !strings.Contains(footerLines, "h:halt/resume") {
+		t.Fatalf("expected h:halt/resume in TUI footer, got:\n%s", footerLines)
+	}
+	_, _ = client.SetHalt(ctx, false, "")
+
+	// L1.3: readTextInput fails closed if stdin > 4 MiB.
+	rPipe, wPipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	origStdin := os.Stdin
+	os.Stdin = rPipe
+	defer func() { os.Stdin = origStdin; _ = rPipe.Close() }()
+	go func() {
+		chunk := bytes.Repeat([]byte("A"), 64*1024)
+		for i := 0; i < 65; i++ { // 65 * 64 KiB > 4 MiB
+			_, _ = wPipe.Write(chunk)
+		}
+		_ = wPipe.Close()
+	}()
+	if _, err := readTextInput("", nil); err == nil || !strings.Contains(err.Error(), "4 MiB") {
+		t.Fatalf("expected >4 MiB stdin error, got %v", err)
+	}
+
+	// L1.4: aits-oracle kb compile compiles sources into a bundle loadable with --kb-bundle.
+	kbSrc := filepath.Join(dir, "kb-src")
+	if err := os.MkdirAll(kbSrc, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	profile := "rules:\n  - id: CUSTOM-TEST-01\n    name: Custom Compile Rule\n    tool: customtool\n    patterns:\n      - customtool\n    noise_score: 55\n    severity: medium\n"
+	if err := os.WriteFile(filepath.Join(kbSrc, "custom.yml"), []byte(profile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bundlePath := filepath.Join(dir, "bundle.json")
+	kbCode, kbOut := captureStdout(t, func() int {
+		return run([]string{"kb", "compile", "--src", kbSrc, "--out", bundlePath, "--json"})
+	})
+	if kbCode != 0 || !strings.Contains(kbOut, `"compiled_rules": 1`) {
+		t.Fatalf("kb compile failed: code=%d out=%s", kbCode, kbOut)
+	}
+	searchCode, searchOut := captureStdout(t, func() int {
+		return run([]string{"kb", "search", "--kb-bundle", bundlePath, "--json", "customtool"})
+	})
+	if searchCode != 0 || !strings.Contains(searchOut, "CUSTOM-TEST-01") {
+		t.Fatalf("kb search --kb-bundle failed: code=%d out=%s", searchCode, searchOut)
+	}
+}

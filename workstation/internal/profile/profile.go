@@ -399,7 +399,8 @@ func List(profilesDir string) ([]*Profile, error) {
 			fullPath := filepath.Join(srcPath, f.Name())
 			p, err := LoadFile(fullPath)
 			if err != nil {
-				return nil, fmt.Errorf("invalid profile %s/%s: %w", source, f.Name(), err)
+				fmt.Fprintf(os.Stderr, "warning: skipping invalid profile %s/%s: %v\n", source, f.Name(), err)
+				continue
 			}
 			profiles = append(profiles, p)
 		}

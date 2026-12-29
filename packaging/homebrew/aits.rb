@@ -34,12 +34,18 @@ class Aits < Formula
     chmod 0755, libexec/"scripts/aits-daemons.sh"
     chmod 0755, libexec/"studio/bin/aits-bench-web.js"
 
+    (libexec/"mcp/workflows").install Dir["mcp/workflows/*.yml"]
+    (libexec/"opsec/kb").install "opsec/kb/example-roe.yml"
+    (libexec/"opsec/sidecar").install "opsec/sidecar/server.py"
+    prefix.install "LICENSE" if File.exist?("LICENSE")
+
     %w[aits aits-hist aits-mcp aits-trace aits-oracle].each do |b|
       bin.install_symlink libexec_bin/b
     end
     bin.install_symlink libexec_bin/"aits-hist" => "aih"
     bin.install_symlink libexec/"studio/bin/aits-bench-web.js" => "aits-bench-web"
     bin.write_exec_script libexec/"scripts/aits-daemons.sh"
+    bin.install_symlink "aits-daemons.sh" => "aits-daemons"
   end
 
   test do
@@ -47,7 +53,11 @@ class Aits < Formula
     assert_match "0.1.0", shell_output("#{bin}/aits-oracle version")
     assert_predicate bin/"aih", :exist?
     assert_predicate bin/"aits-bench-web", :exist?
+    assert_predicate bin/"aits-daemons", :exist?
     assert_predicate libexec/"scripts/aits-daemons.sh", :exist?
+    assert_predicate libexec/"mcp/workflows/web_recon.yml", :exist?
+    assert_predicate libexec/"opsec/kb/example-roe.yml", :exist?
+    assert_predicate libexec/"opsec/sidecar/server.py", :exist?
     assert_predicate libexec/"studio/package.json", :exist?
   end
 end

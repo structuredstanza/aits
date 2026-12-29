@@ -124,7 +124,10 @@ func LintFiles(paths []string, r *roe.RoE, idx *kb.Index) (LintReport, error) {
 		if err != nil {
 			return report, fmt.Errorf("read %s: %w", p, err)
 		}
-		cmds := extractCommandsForLint(p, string(data))
+		cmds, err := extractCommandsForLint(p, string(data))
+		if err != nil {
+			return report, fmt.Errorf("parse %s: %w", p, err)
+		}
 		for _, c := range cmds {
 			// 1. Hard safety floor check
 			if ruleName, blocked := checkHardSafetyFloor(c.cmd); blocked {
@@ -200,60 +203,80 @@ func noiseToSARIFLevel(noise int, r *roe.RoE) string {
 	}
 }
 
-func extractCommandsForLint(path, content string) []extractedCommand {
+func extractCommandsForLint(path, content string) ([]extractedCommand, error) {
 	ext := strings.ToLower(filepath.Ext(path))
 	switch ext {
 	case ".yml", ".yaml":
-		return extractYAMLCommands(content)
+		return extractYAMLCommands(content), nil
 	default:
 		return extractShellCommands(content)
 	}
 }
 
-func extractShellCommands(content string) []extractedCommand {
+type lineContinuation struct {
+	buf   strings.Builder
+	start int
+}
+
+func (lc *lineContinuation) feed(lineNum int, trimmed string) (extractedCommand, bool) {
+	if lc.buf.Len() == 0 {
+		lc.start = lineNum
+	}
+	if strings.HasSuffix(trimmed, `\`) {
+		part := strings.TrimSpace(strings.TrimSuffix(trimmed, `\`))
+		if lc.buf.Len() > 0 && part != "" {
+			lc.buf.WriteByte(' ')
+		}
+		lc.buf.WriteString(part)
+		return extractedCommand{}, false
+	}
+	if lc.buf.Len() > 0 {
+		if trimmed != "" {
+			lc.buf.WriteByte(' ')
+			lc.buf.WriteString(trimmed)
+		}
+		cmd := extractedCommand{line: lc.start, cmd: lc.buf.String()}
+		lc.buf.Reset()
+		lc.start = 0
+		return cmd, true
+	}
+	return extractedCommand{line: lineNum, cmd: trimmed}, true
+}
+
+func (lc *lineContinuation) flush() (extractedCommand, bool) {
+	if lc.buf.Len() == 0 {
+		return extractedCommand{}, false
+	}
+	cmd := extractedCommand{line: lc.start, cmd: lc.buf.String()}
+	lc.buf.Reset()
+	lc.start = 0
+	return cmd, true
+}
+
+func extractShellCommands(content string) ([]extractedCommand, error) {
 	var out []extractedCommand
 	scanner := bufio.NewScanner(strings.NewReader(content))
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	lineNum := 0
-	var contBuf strings.Builder
-	contStart := 0
+	var lc lineContinuation
 
 	for scanner.Scan() {
 		lineNum++
-		raw := scanner.Text()
-		trimmed := strings.TrimSpace(raw)
-
-		if contBuf.Len() == 0 {
-			if trimmed == "" || strings.HasPrefix(trimmed, "#") {
-				continue
-			}
-			contStart = lineNum
-		}
-
-		if strings.HasSuffix(trimmed, `\`) {
-			part := strings.TrimSpace(strings.TrimSuffix(trimmed, `\`))
-			if contBuf.Len() > 0 && part != "" {
-				contBuf.WriteByte(' ')
-			}
-			contBuf.WriteString(part)
+		trimmed := strings.TrimSpace(scanner.Text())
+		if lc.buf.Len() == 0 && (trimmed == "" || strings.HasPrefix(trimmed, "#")) {
 			continue
 		}
-
-		if contBuf.Len() > 0 {
-			if trimmed != "" {
-				contBuf.WriteByte(' ')
-				contBuf.WriteString(trimmed)
-			}
-			out = append(out, extractedCommand{line: contStart, cmd: contBuf.String()})
-			contBuf.Reset()
-			contStart = 0
-		} else {
-			out = append(out, extractedCommand{line: lineNum, cmd: trimmed})
+		if cmd, ok := lc.feed(lineNum, trimmed); ok {
+			out = append(out, cmd)
 		}
 	}
-	if contBuf.Len() > 0 {
-		out = append(out, extractedCommand{line: contStart, cmd: contBuf.String()})
+	if err := scanner.Err(); err != nil {
+		return nil, err
 	}
-	return out
+	if cmd, ok := lc.flush(); ok {
+		out = append(out, cmd)
+	}
+	return out, nil
 }
 
 func extractYAMLCommands(content string) []extractedCommand {
@@ -262,6 +285,7 @@ func extractYAMLCommands(content string) []extractedCommand {
 
 	inBlock := false
 	blockIndent := -1
+	var lc lineContinuation
 
 	for i, raw := range lines {
 		lineNum := i + 1
@@ -273,8 +297,13 @@ func extractYAMLCommands(content string) []extractedCommand {
 		indent := countLeadingSpaces(raw)
 		if inBlock {
 			if indent > blockIndent {
-				out = append(out, extractedCommand{line: lineNum, cmd: trimmed})
+				if cmd, ok := lc.feed(lineNum, trimmed); ok {
+					out = append(out, cmd)
+				}
 				continue
+			}
+			if cmd, ok := lc.flush(); ok {
+				out = append(out, cmd)
 			}
 			inBlock = false
 			blockIndent = -1
@@ -295,7 +324,7 @@ func extractYAMLCommands(content string) []extractedCommand {
 			continue
 		}
 
-		if rest == "|" || rest == "|-" || rest == ">" || rest == ">-" {
+		if isYAMLBlockScalarHeader(rest) {
 			inBlock = true
 			blockIndent = indent
 			continue
@@ -306,7 +335,32 @@ func extractYAMLCommands(content string) []extractedCommand {
 			out = append(out, extractedCommand{line: lineNum, cmd: cmd})
 		}
 	}
+	if cmd, ok := lc.flush(); ok {
+		out = append(out, cmd)
+	}
 	return out
+}
+
+func isYAMLBlockScalarHeader(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" || (s[0] != '|' && s[0] != '>') {
+		return false
+	}
+	rest := s[1:]
+	sawChomp := false
+	sawIndent := false
+	for i := 0; i < len(rest); i++ {
+		ch := rest[i]
+		switch {
+		case (ch == '+' || ch == '-') && !sawChomp:
+			sawChomp = true
+		case ch >= '1' && ch <= '9' && !sawIndent:
+			sawIndent = true
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 func countLeadingSpaces(s string) int {

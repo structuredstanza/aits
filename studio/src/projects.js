@@ -151,6 +151,26 @@ class BenchStore {
   }
 
   /**
+   * Updates engagement scope (`inScope` / `outOfScope`) for a project and persists atomically.
+   * @param {string} projectId
+   * @param {{ inScope?: string[], outOfScope?: string[] }} scope
+   * @returns {ProjectRecord}
+   */
+  updateProjectScope(projectId, scope) {
+    const project = this.getProject(projectId);
+    if (!project) {
+      throw new Error(`Project not found: ${projectId}`);
+    }
+    project.scope = {
+      inScope: Array.isArray(scope && scope.inScope) ? scope.inScope.filter(Boolean) : [],
+      outOfScope: Array.isArray(scope && scope.outOfScope) ? scope.outOfScope.filter(Boolean) : []
+    };
+    project.updatedAt = new Date().toISOString();
+    this.save();
+    return project;
+  }
+
+  /**
    * Creates a Room (parallel session workspace) inside a project.
    * @param {string} projectId
    * @param {string} name

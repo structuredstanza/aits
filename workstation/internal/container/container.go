@@ -71,6 +71,9 @@ func ImageBaseName(image string) string {
 	if slash := strings.LastIndexByte(s, '/'); slash >= 0 {
 		s = s[slash+1:]
 	}
+	if at := strings.IndexByte(s, '@'); at > 0 {
+		s = s[:at]
+	}
 	if colon := strings.IndexByte(s, ':'); colon > 0 {
 		s = s[:colon]
 	}
@@ -154,9 +157,10 @@ type StartOptions struct {
 	Timezone    string
 	Detach      bool
 	Ephemeral   bool
-	NoTmux      bool
-	AutoPull    *bool
-	OnPull      func(image string)
+	NoTmux         bool
+	AutoPull       *bool
+	OnPull         func(image string)
+	OnBeforeAttach func(meta *EngagementMeta)
 }
 
 // EngagementMeta summarizes resolved settings for a container launch.
@@ -180,6 +184,9 @@ type EngagementMeta struct {
 type Manager struct {
 	Config     *config.Config
 	Runtime    runtime.Runtime
+	Stdin      io.Reader
+	Stdout     io.Writer
+	Stderr     io.Writer
 	EnvLookup  func(string) string
 	Stat       func(string) (os.FileInfo, error)
 	Getwd      func() (string, error)
@@ -192,6 +199,9 @@ func NewManager(cfg *config.Config, rt runtime.Runtime) *Manager {
 	return &Manager{
 		Config:     cfg,
 		Runtime:    rt,
+		Stdin:      os.Stdin,
+		Stdout:     os.Stdout,
+		Stderr:     os.Stderr,
 		EnvLookup:  os.Getenv,
 		Stat:       os.Stat,
 		Getwd:      os.Getwd,
@@ -599,15 +609,20 @@ func (m *Manager) detectGUI() (string, []runtime.MountSpec, map[string]string, e
 	// 1. Check Wayland.
 	waylandDisplay := strings.TrimSpace(m.EnvLookup("WAYLAND_DISPLAY"))
 	xdgRuntime := strings.TrimSpace(m.EnvLookup("XDG_RUNTIME_DIR"))
-	if waylandDisplay != "" && xdgRuntime != "" {
-		sockPath := filepath.Join(xdgRuntime, waylandDisplay)
+	if waylandDisplay != "" && (filepath.IsAbs(waylandDisplay) || xdgRuntime != "") {
+		sockPath := waylandDisplay
+		sockName := filepath.Base(waylandDisplay)
+		if !filepath.IsAbs(waylandDisplay) {
+			sockPath = filepath.Join(xdgRuntime, waylandDisplay)
+			sockName = waylandDisplay
+		}
 		if _, err := m.Stat(sockPath); err == nil {
 			ctrRuntimeDir := "/tmp/runtime-aits"
-			ctrSock := filepath.Join(ctrRuntimeDir, waylandDisplay)
+			ctrSock := filepath.Join(ctrRuntimeDir, sockName)
 			return "wayland",
 				[]runtime.MountSpec{{Source: sockPath, Target: ctrSock, ReadOnly: false}},
 				map[string]string{
-					"WAYLAND_DISPLAY": waylandDisplay,
+					"WAYLAND_DISPLAY": sockName,
 					"XDG_RUNTIME_DIR": ctrRuntimeDir,
 					"GDK_BACKEND":     "wayland",
 					"QT_QPA_PLATFORM": "wayland",
@@ -670,6 +685,9 @@ func RemoteImageRef(image string) string {
 	if strings.HasPrefix(repo, "aits/") {
 		prof := strings.TrimPrefix(repo, "aits/")
 		if prof != "" && !strings.Contains(prof, "/") {
+			if strings.HasPrefix(tag, "@") {
+				return DefaultGHCRPrefix + prof + tag
+			}
 			return DefaultGHCRPrefix + prof + ":" + tag
 		}
 	}
@@ -731,6 +749,11 @@ func imageMatches(img runtime.ImageInfo, target string) bool {
 
 func splitImageRef(ref string) (repo, tag string) {
 	s := strings.TrimSpace(ref)
+	digest := ""
+	if at := strings.IndexByte(s, '@'); at >= 0 {
+		digest = s[at:]
+		s = s[:at]
+	}
 	lastSlash := strings.LastIndexByte(s, '/')
 	lastColon := strings.LastIndexByte(s, ':')
 	if lastColon > lastSlash {
@@ -738,7 +761,14 @@ func splitImageRef(ref string) (repo, tag string) {
 		tag = s[lastColon+1:]
 	} else {
 		repo = s
-		tag = "latest"
+		if digest != "" {
+			tag = digest
+		} else {
+			tag = "latest"
+		}
+	}
+	if digest != "" && !strings.HasPrefix(tag, "@") {
+		tag += digest
 	}
 	return normalizeImageRepo(repo), tag
 }
@@ -773,6 +803,18 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (meta *Engagemen
 		if opts.Ephemeral {
 			return nil, fmt.Errorf("cannot use --rm on existing container %s", engName)
 		}
+		if ignored := ignoredCreationFlags(opts); len(ignored) > 0 {
+			errOut := m.Stderr
+			if errOut == nil {
+				errOut = os.Stderr
+			}
+			vpnNote := ""
+			if opts.VPNPath != "" {
+				vpnNote = " (--vpn is NOT applied to existing containers)"
+			}
+			fmt.Fprintf(errOut, "warning: container %s already exists; ignoring creation-only flag(s): %s%s. Use `aits rm %s` or choose a new name to apply them.\n",
+				engName, strings.Join(ignored, ", "), vpnNote, engName)
+		}
 		if !strings.EqualFold(existing.State, "running") {
 			if err := m.Runtime.Start(ctx, ctrName); err != nil {
 				return nil, fmt.Errorf("start existing container %s: %w", ctrName, err)
@@ -787,6 +829,9 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (meta *Engagemen
 		}
 		meta = metaFromContainerInfo(existing)
 		if !opts.Detach {
+			if opts.OnBeforeAttach != nil {
+				opts.OnBeforeAttach(meta)
+			}
 			if err := m.Exec(ctx, engName, InteractiveShellCommand(shell, !opts.NoTmux)); err != nil {
 				return meta, err
 			}
@@ -815,6 +860,9 @@ func (m *Manager) Start(ctx context.Context, opts StartOptions) (meta *Engagemen
 		return nil, fmt.Errorf("create container %s: %w", ctrName, err)
 	}
 	if !opts.Detach {
+		if opts.OnBeforeAttach != nil {
+			opts.OnBeforeAttach(meta)
+		}
 		if opts.Ephemeral {
 			defer func() {
 				// Use a fresh uncancelled context so Ctrl-C / SIGINT during the session
@@ -897,13 +945,63 @@ func (m *Manager) Exec(ctx context.Context, name string, cmd []string) error {
 	if len(cmd) == 0 {
 		cmd = []string{m.Config.Shell}
 	}
+	stdin := m.Stdin
+	if stdin == nil {
+		stdin = os.Stdin
+	}
+	stdout := m.Stdout
+	if stdout == nil {
+		stdout = os.Stdout
+	}
+	tty := isTTYStream(stdin) && isTTYStream(stdout)
 	return m.Runtime.Exec(ctx, runtime.ExecSpec{
 		Container:   ContainerName(engName),
 		Workdir:     "/workspace",
 		Command:     cmd,
 		Interactive: true,
-		TTY:         true,
+		TTY:         tty,
 	})
+}
+
+func isTTYStream(v any) bool {
+	f, ok := v.(*os.File)
+	if !ok || f == nil {
+		return false
+	}
+	fi, err := f.Stat()
+	return err == nil && (fi.Mode()&os.ModeCharDevice) != 0
+}
+
+func ignoredCreationFlags(opts StartOptions) []string {
+	var flags []string
+	if opts.VPNPath != "" {
+		flags = append(flags, "--vpn")
+	}
+	if opts.Image != "" {
+		flags = append(flags, "--image")
+	}
+	if opts.ProfileRef != "" {
+		flags = append(flags, "--profile")
+	}
+	if opts.GUI != nil {
+		flags = append(flags, "--gui")
+	}
+	if opts.Desktop != nil {
+		flags = append(flags, "--desktop")
+	}
+	if len(opts.Env) > 0 {
+		flags = append(flags, "--env")
+	}
+	if len(opts.Mounts) > 0 {
+		flags = append(flags, "--mount")
+	}
+	if opts.Network != "" {
+		flags = append(flags, "--network")
+	}
+	if opts.CWD {
+		flags = append(flags, "--cwd")
+	}
+	return flags
 }
 
 // Remove deletes the container and, if wipeWorkspace is true, removes its managed

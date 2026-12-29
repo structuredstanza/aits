@@ -356,3 +356,52 @@ rules:
 		t.Fatal("H4.3: expected cancelled context to abort copyBoundedFile")
 	}
 }
+
+func TestParseYAMLZeroIndentRulesAndDefaultTriggersBoundaries(t *testing.T) {
+	rules, err := ParseYAML([]byte(`
+rules:
+- name: zero-indent-one
+  binaries: [kinit]
+  env_dump: true
+- name: zero-indent-two
+  command_regex: "^echo\\s+hi$"
+  run_command: "id"
+`))
+	if err != nil {
+		t.Fatalf("ParseYAML zero-indent rules failed: %v", err)
+	}
+	if len(rules) != 2 || rules[0].Name != "zero-indent-one" || rules[1].Name != "zero-indent-two" {
+		t.Fatalf("unexpected zero-indent rules: %+v", rules)
+	}
+
+	defRules, err := LoadRules(filepath.Join("..", "..", "profiles", "default-triggers.yml"))
+	if err != nil {
+		t.Fatalf("LoadRules default-triggers.yml failed: %v", err)
+	}
+
+	for _, benign := range []string{
+		"cat /workspace/nxc.txt",
+		"echo getTGT",
+		"cat /workspace/openvpn.conf",
+		"cat /workspace/secretsdump.txt",
+	} {
+		if m := Match(defRules, benign, benign, 0); len(m) != 0 {
+			t.Errorf("expected no trigger match for %q, got %+v", benign, m)
+		}
+	}
+
+	for _, tc := range []struct {
+		cmd  string
+		want string
+	}{
+		{"nxc smb 10.10.10.5", "kerberos-ticket-capture"},
+		{"sudo proxychains4 getTGT.py corp/user", "kerberos-ticket-capture"},
+		{"sudo ip route add 10.10.0.0/16 dev tun0", "vpn-network-change"},
+		{"secretsdump.py corp/admin@10.10.10.5", "credential-access"},
+	} {
+		m := Match(defRules, tc.cmd, tc.cmd, 0)
+		if len(m) == 0 || m[0].Name != tc.want {
+			t.Errorf("cmd %q: expected rule %q, got %+v", tc.cmd, tc.want, m)
+		}
+	}
+}

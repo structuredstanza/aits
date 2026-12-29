@@ -1,20 +1,20 @@
-//go:build !linux
+//go:build !linux && !darwin
 
 package tui
 
 import "errors"
 
-// Size returns fallback terminal dimensions (COLUMNS/LINES or 80x24) on non-Linux platforms.
+// Size returns fallback terminal dimensions (COLUMNS/LINES or 80x24) on unsupported platforms.
 func Size(fd uintptr) (cols, rows int) {
 	return sizeFallback()
 }
 
-// MakeRaw is unsupported on non-Linux platforms in this zero-dependency stdlib package.
+// MakeRaw is unsupported on this platform in this zero-dependency stdlib package.
 func MakeRaw(fd uintptr) (restore func(), err error) {
-	return func() {}, errors.New("tui: raw mode is only supported on linux")
+	return func() {}, errors.New("tui: raw mode is only supported on linux and darwin")
 }
 
-// WatchResize returns a no-op channel and stop function on non-Linux platforms.
+// WatchResize returns a no-op channel and stop function on unsupported platforms.
 func WatchResize() (<-chan struct{}, func()) {
 	ch := make(chan struct{})
 	return ch, func() {}

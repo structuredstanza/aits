@@ -161,3 +161,20 @@ func TestDetectRuntime(t *testing.T) {
 		t.Errorf("expected error for unsupported runtime")
 	}
 }
+
+func TestQuoteYAMLString_LeadingDash(t *testing.T) {
+	for _, in := range []string{"- item", "-"} {
+		q := QuoteYAMLString(in)
+		if !strings.HasPrefix(q, `"`) {
+			t.Fatalf("QuoteYAMLString(%q) = %q, want quoted", in, q)
+		}
+		m, err := ParseYAML([]byte("val: " + q + "\n"))
+		if err != nil {
+			t.Fatalf("ParseYAML(%q): %v", q, err)
+		}
+		got, ok, err := GetString(m, "val")
+		if err != nil || !ok || got != in {
+			t.Fatalf("round-trip failed: got=(%q,%v,%v) want=%q", got, ok, err, in)
+		}
+	}
+}

@@ -1,7 +1,9 @@
 package container
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -480,4 +482,111 @@ func TestBuildRunSpec_OpsecSocketPreference(t *testing.T) {
 	if count != 1 || gotSource2 != restrictedSock {
 		t.Fatalf("expected single mount from %q, got count=%d source=%q", restrictedSock, count, gotSource2)
 	}
+}
+
+func TestStart_ExistingContainerWarnsAndOnBeforeAttach(t *testing.T) {
+	mgr, fr, tmp := newTestManager(t, nil)
+	var errBuf bytes.Buffer
+	mgr.Stderr = &errBuf
+	fr.inspectReply = &runtime.ContainerInfo{
+		Name:  "aits-acme",
+		State: "exited",
+		Image: "aits/base:latest",
+		Labels: map[string]string{
+			LabelDesktop:     "true",
+			LabelDesktopPort: "6080",
+		},
+	}
+
+	var events []string
+	bTrue := true
+	_, err := mgr.Start(context.Background(), StartOptions{
+		Name:    "acme",
+		Image:   "ad",
+		VPNPath: filepath.Join(tmp, "client.ovpn"),
+		GUI:     &bTrue,
+		CWD:     true,
+		OnBeforeAttach: func(meta *EngagementMeta) {
+			events = append(events, "before_attach:"+meta.EngagementName)
+		},
+	})
+	if err != nil {
+		t.Fatalf("Start existing failed: %v", err)
+	}
+	if len(fr.runCalls) != 0 {
+		t.Fatalf("expected no Run call for existing container, got %d", len(fr.runCalls))
+	}
+	warn := errBuf.String()
+	for _, want := range []string{"already exists", "--vpn", "--image", "--gui", "--cwd", "aits rm acme"} {
+		if !strings.Contains(warn, want) {
+			t.Errorf("expected warning to contain %q, got %q", want, warn)
+		}
+	}
+	if len(events) != 1 || events[0] != "before_attach:acme" || len(fr.execCalls) != 1 {
+		t.Errorf("expected OnBeforeAttach before Exec, got events=%v execCalls=%d", events, len(fr.execCalls))
+	}
+}
+
+func TestExec_NonTTYAndDetectGUIAbsoluteWaylandAndDigestRefs(t *testing.T) {
+	mgr, fr, tmp := newTestManager(t, nil)
+	mgr.Stdin = strings.NewReader("id\n")
+	var outBuf bytes.Buffer
+	mgr.Stdout = &outBuf
+	if err := mgr.Exec(context.Background(), "box", []string{"id"}); err != nil {
+		t.Fatalf("Exec failed: %v", err)
+	}
+	if len(fr.execCalls) != 1 || !fr.execCalls[0].Interactive || fr.execCalls[0].TTY {
+		t.Fatalf("expected Interactive=true and TTY=false for non-TTY streams, got %+v", fr.execCalls)
+	}
+
+	// Regular file *os.File is also not a char device TTY.
+	regFile, err := os.CreateTemp(tmp, "pipe-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer regFile.Close()
+	mgr.Stdin = regFile
+	mgr.Stdout = regFile
+	if err := mgr.Exec(context.Background(), "box", []string{"id"}); err != nil {
+		t.Fatalf("Exec regular file failed: %v", err)
+	}
+	if fr.execCalls[1].TTY {
+		t.Fatalf("expected TTY=false for regular file, got %+v", fr.execCalls[1])
+	}
+
+	// Absolute WAYLAND_DISPLAY without XDG_RUNTIME_DIR.
+	absSock := filepath.Join(tmp, "wayland-9")
+	if err := os.WriteFile(absSock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	mgr.EnvLookup = func(k string) string {
+		if k == "WAYLAND_DISPLAY" {
+			return absSock
+		}
+		return ""
+	}
+	mode, mounts, envMap, err := mgr.detectGUI()
+	if err != nil {
+		t.Fatalf("detectGUI abs wayland failed: %v", err)
+	}
+	if mode != "wayland" || len(mounts) != 1 || mounts[0].Source != absSock || mounts[0].Target != "/tmp/runtime-aits/wayland-9" || envMap["WAYLAND_DISPLAY"] != "wayland-9" {
+		t.Fatalf("unexpected abs wayland GUI config: mode=%s mounts=%+v env=%+v", mode, mounts, envMap)
+	}
+
+	// @sha256: digests in splitImageRef, ImageBaseName, and RemoteImageRef.
+	repo, tag := splitImageRef("ghcr.io/structuredstanza/aits-web@sha256:deadbeef")
+	if repo != "ghcr.io/structuredstanza/aits-web" || tag != "@sha256:deadbeef" {
+		t.Errorf("splitImageRef digest = (%q, %q)", repo, tag)
+	}
+	repo2, tag2 := splitImageRef("ghcr.io/structuredstanza/aits-web:v1@sha256:deadbeef")
+	if repo2 != "ghcr.io/structuredstanza/aits-web" || tag2 != "v1@sha256:deadbeef" {
+		t.Errorf("splitImageRef tag+digest = (%q, %q)", repo2, tag2)
+	}
+	if got := ImageBaseName("ghcr.io/structuredstanza/aits-web@sha256:deadbeef"); got != "aits-web" {
+		t.Errorf("ImageBaseName digest = %q", got)
+	}
+	if got := RemoteImageRef("aits/web@sha256:deadbeef"); got != "ghcr.io/structuredstanza/aits-web@sha256:deadbeef" {
+		t.Errorf("RemoteImageRef digest = %q", got)
+	}
+	_ = errors.New
 }

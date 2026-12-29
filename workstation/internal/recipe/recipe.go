@@ -362,7 +362,8 @@ func List(dir string) ([]*Recipe, error) {
 		fullPath := filepath.Join(dir, entry.Name())
 		r, err := Load(fullPath)
 		if err != nil {
-			return nil, fmt.Errorf("invalid recipe %s: %w", entry.Name(), err)
+			fmt.Fprintf(os.Stderr, "warning: skipping invalid recipe %s: %v\n", entry.Name(), err)
+			continue
 		}
 		out = append(out, r)
 	}

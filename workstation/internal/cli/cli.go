@@ -162,7 +162,11 @@ func (a *App) newManager() (*container.Manager, *config.Config, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	return container.NewManager(cfg, rt), cfg, nil
+	mgr := container.NewManager(cfg, rt)
+	mgr.Stdin = a.Stdin
+	mgr.Stdout = a.Stdout
+	mgr.Stderr = a.Stderr
+	return mgr, cfg, nil
 }
 
 // --- Commands ---
@@ -660,6 +664,21 @@ func (a *App) cmdStart(ctx context.Context, st Styler, args []string) error {
 	setFlags := make(map[string]bool)
 	fs.Visit(func(f *flag.Flag) { setFlags[f.Name] = true })
 
+	printSummary := func(m *container.EngagementMeta) {
+		fmt.Fprintf(a.Stdout, "%s Started %s (%s)\n", st.Green("✓"), st.Bold(m.EngagementName), m.Image)
+		if m.WorkspaceHost != "" {
+			fmt.Fprintf(a.Stdout, "  Workspace: %s -> /workspace\n", m.WorkspaceHost)
+		}
+		if m.DesktopEnabled {
+			if m.DesktopPassword != "" {
+				fmt.Fprintf(a.Stdout, "  Desktop:   http://127.0.0.1:%d/vnc.html (password: %s)\n", m.DesktopPort, st.Yellow(m.DesktopPassword))
+			} else {
+				fmt.Fprintf(a.Stdout, "  Desktop:   http://127.0.0.1:%d/vnc.html\n", m.DesktopPort)
+			}
+		}
+	}
+
+	printedBeforeAttach := false
 	autoPull := !needsNamePrompt
 	opts := container.StartOptions{
 		Name:        name,
@@ -682,6 +701,12 @@ func (a *App) cmdStart(ctx context.Context, st Styler, args []string) error {
 		AutoPull:    &autoPull,
 		OnPull: func(img string) {
 			fmt.Fprintf(a.Stderr, "%s Pulling %s...\n", st.Dim("▸"), img)
+		},
+		OnBeforeAttach: func(m *container.EngagementMeta) {
+			if m != nil && m.DesktopEnabled {
+				printSummary(m)
+				printedBeforeAttach = true
+			}
 		},
 	}
 	if setFlags["gui"] {
@@ -716,18 +741,8 @@ func (a *App) cmdStart(ctx context.Context, st Styler, args []string) error {
 
 	if meta.EphemeralRemoved {
 		fmt.Fprintf(a.Stdout, "%s Removed ephemeral container %s\n", st.Green("✓"), st.Bold(meta.EngagementName))
-	} else if detach || meta.DesktopEnabled {
-		fmt.Fprintf(a.Stdout, "%s Started %s (%s)\n", st.Green("✓"), st.Bold(meta.EngagementName), meta.Image)
-		if meta.WorkspaceHost != "" {
-			fmt.Fprintf(a.Stdout, "  Workspace: %s -> /workspace\n", meta.WorkspaceHost)
-		}
-		if meta.DesktopEnabled {
-			if meta.DesktopPassword != "" {
-				fmt.Fprintf(a.Stdout, "  Desktop:   http://127.0.0.1:%d/vnc.html (password: %s)\n", meta.DesktopPort, st.Yellow(meta.DesktopPassword))
-			} else {
-				fmt.Fprintf(a.Stdout, "  Desktop:   http://127.0.0.1:%d/vnc.html\n", meta.DesktopPort)
-			}
-		}
+	} else if !printedBeforeAttach && (detach || meta.DesktopEnabled) {
+		printSummary(meta)
 	}
 	return nil
 }
@@ -1092,18 +1107,15 @@ func (a *App) cmdImage(ctx context.Context, st Styler, args []string) error {
 		fs := flag.NewFlagSet("image ls", flag.ContinueOnError)
 		fs.SetOutput(a.Stderr)
 		var all bool
-		fs.BoolVar(&all, "all", false, "Show all images, not only aits/*")
+		fs.BoolVar(&all, "all", false, "Show all images, not only AITS images")
 		if err := fs.Parse(rest); err != nil {
 			return err
 		}
-		filter := "aits/*"
-		if all {
-			filter = ""
-		}
-		imgs, err := rt.Images(ctx, filter)
+		rawImgs, err := rt.Images(ctx, "")
 		if err != nil {
 			return err
 		}
+		imgs := filterAndDedupeImages(rawImgs, all)
 		if len(imgs) == 0 {
 			fmt.Fprintln(a.Stdout, st.Dim("No matching images found."))
 			return nil
@@ -1625,9 +1637,37 @@ func splitCommaList(vals []string) []string {
 	return out
 }
 
+func filterAndDedupeImages(raw []runtime.ImageInfo, all bool) []runtime.ImageInfo {
+	seen := make(map[string]bool, len(raw))
+	out := make([]runtime.ImageInfo, 0, len(raw))
+	for _, img := range raw {
+		repo := strings.ToLower(strings.TrimSpace(img.Repository))
+		if !all && !isAITSImageRepo(repo) {
+			continue
+		}
+		key := repo + ":" + strings.ToLower(strings.TrimSpace(img.Tag))
+		if repo == "" || repo == "<none>" {
+			key = img.ID + "|" + key
+		}
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		out = append(out, img)
+	}
+	return out
+}
+
+func isAITSImageRepo(lowerRepo string) bool {
+	if strings.HasPrefix(lowerRepo, "aits/") || strings.HasPrefix(lowerRepo, "localhost/aits/") {
+		return true
+	}
+	return strings.HasPrefix(lowerRepo, strings.ToLower(container.DefaultGHCRPrefix))
+}
+
 func resolveRecipeBaseImage(ctx context.Context, rt runtime.Runtime, from, defaultImage string) string {
 	resolved := container.ResolveImageAlias(from, defaultImage)
-	if container.IsImageAlias(from) && rt != nil && rt.Kind() == runtime.KindPodman {
+	if container.IsImageAlias(from) && rt != nil {
 		if imgs, err := rt.Images(ctx, ""); err == nil {
 			base := strings.ToLower(strings.TrimSpace(from))
 			wantTag := "latest"
@@ -1638,14 +1678,19 @@ func resolveRecipeBaseImage(ctx context.Context, rt runtime.Runtime, from, defau
 				}
 				base = base[:idx]
 			}
-			wantRepo := "localhost/aits/" + base
-			for _, img := range imgs {
-				tag := img.Tag
-				if tag == "" || tag == "<none>" {
-					tag = "latest"
-				}
-				if strings.EqualFold(img.Repository, wantRepo) && tag == wantTag {
-					return img.Repository + ":" + tag
+			wantLocal := "localhost/aits/" + base
+			wantShort := "aits/" + base
+			wantRemoteRef := container.RemoteImageRef(wantShort + ":" + wantTag)
+			wantRemoteRepo := strings.TrimSuffix(wantRemoteRef, ":"+wantTag)
+			for _, candidateRepo := range []string{wantLocal, wantShort, wantRemoteRepo} {
+				for _, img := range imgs {
+					tag := img.Tag
+					if tag == "" || tag == "<none>" {
+						tag = "latest"
+					}
+					if strings.EqualFold(img.Repository, candidateRepo) && tag == wantTag {
+						return img.Repository + ":" + tag
+					}
 				}
 			}
 		}

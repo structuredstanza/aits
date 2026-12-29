@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/aits/workstation/internal/closeout"
+	"github.com/aits/workstation/internal/config"
 	"github.com/aits/workstation/internal/container"
 	"github.com/aits/workstation/internal/report"
 	aitssync "github.com/aits/workstation/internal/sync"
@@ -224,6 +225,7 @@ func (a *App) cmdCloseout(ctx context.Context, st Styler, args []string) error {
 		return err
 	}
 
+	archivePath = config.ExpandPath(archivePath)
 	res, err := closeout.Archive(closeout.ArchiveOptions{
 		Engagement:    eng,
 		BaseDir:       cfg.Paths.BaseDir,
@@ -372,6 +374,7 @@ func (a *App) cmdReport(st Styler, args []string) error {
 		return err
 	}
 
+	outDir = config.ExpandPath(outDir)
 	sum, err := report.Generate(report.Options{
 		Engagement:    eng,
 		Format:        format,
@@ -423,6 +426,7 @@ func (a *App) cmdSync(st Styler, args []string) error {
 		if err := container.ValidateName(eng); err != nil {
 			return err
 		}
+		keyFile = config.ExpandPath(keyFile)
 		res, err := aitssync.Init(aitssync.Options{
 			Engagement:    eng,
 			BaseDir:       cfg.Paths.BaseDir,
@@ -456,6 +460,7 @@ func (a *App) cmdSync(st Styler, args []string) error {
 		if err := container.ValidateName(eng); err != nil {
 			return err
 		}
+		keyFile = config.ExpandPath(keyFile)
 		res, err := aitssync.Push(aitssync.Options{
 			Engagement:    eng,
 			BaseDir:       cfg.Paths.BaseDir,
@@ -485,6 +490,7 @@ func (a *App) cmdSync(st Styler, args []string) error {
 		if err := container.ValidateName(eng); err != nil {
 			return err
 		}
+		keyFile = config.ExpandPath(keyFile)
 		res, err := aitssync.Pull(aitssync.Options{
 			Engagement:    eng,
 			BaseDir:       cfg.Paths.BaseDir,

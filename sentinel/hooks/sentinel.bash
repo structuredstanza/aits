@@ -33,7 +33,7 @@ if [[ -z "${AITS_SENTINEL_SESSION_ID:-}" ]]; then
   export AITS_SENTINEL_SESSION_ID
 fi
 
-_AITS_SENTINEL_HOST="${AITS_CONTAINER_NAME:-$(hostname -s 2>/dev/null || echo unknown)}"
+_AITS_SENTINEL_HOST="${AITS_CONTAINER_NAME:-${AITS_CONTAINER:-$(hostname -s 2>/dev/null || echo unknown)}}"
 _AITS_SENTINEL_ACTIVE=0
 _AITS_SENTINEL_IN_PROMPT=0
 _AITS_SENTINEL_RAW=""
@@ -145,9 +145,16 @@ _aits_sentinel_prompt_command() {
   local _log_file="${AITS_SENTINEL_LOG:-/var/log/aits/sentinel/logs.json}"
   local _artifacts_dir="${AITS_SENTINEL_ARTIFACTS:-/var/log/aits/sentinel/artifacts}"
   local _triggers="${AITS_SENTINEL_TRIGGERS:-}"
-  if [[ -z "${_triggers}" && -r /etc/aits/default-triggers.yml ]]; then
-    _triggers="/etc/aits/default-triggers.yml"
-  fi
+  case "${_triggers}" in
+    none|NONE|off|OFF)
+      _triggers=""
+      ;;
+    "")
+      if [[ -r /etc/aits/default-triggers.yml ]]; then
+        _triggers="/etc/aits/default-triggers.yml"
+      fi
+      ;;
+  esac
 
   local _hash_flag="--hash-chain=true"
   case "${AITS_SENTINEL_HASH_CHAIN:-1}" in
@@ -170,7 +177,7 @@ _aits_sentinel_prompt_command() {
     --session-id "${AITS_SENTINEL_SESSION_ID}"
     --pid "$$"
     --cwd "${PWD}"
-    --container "${AITS_CONTAINER_NAME:-${_AITS_SENTINEL_HOST}}"
+    --container "${AITS_CONTAINER_NAME:-${AITS_CONTAINER:-${_AITS_SENTINEL_HOST}}}"
     --image "${AITS_IMAGE_TAG:-${AITS_IMAGE:-unknown}}"
     --operator "${AITS_OPERATOR_USER:-${AITS_OPERATOR:-${USER:-unknown}}}"
     --log-file "${_log_file}"

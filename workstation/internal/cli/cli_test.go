@@ -1205,7 +1205,8 @@ func TestCLI_CloseoutReportAndSync(t *testing.T) {
 	if err := os.MkdirAll(sentDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(sentDir, "logs.json"), []byte(`{"event_id":"e1"}`+"\n"), 0o600); err != nil {
+	validChainedEvent := `{"event_id":"a6bb5e8b-993e-4f52-bf94-ab9a822de332","timestamp_start":"2026-12-29T22:38:30.838865227Z","timestamp_end":"2026-12-29T22:38:30.838865227Z","duration_ms":0,"container_name":"acme","image_tag":"","operator_host_user":"obscurity","shell_type":"bash","session_id":"","pid":3170023,"cwd":"/home/obscurity","raw_command":"id","resolved_command":"id","exit_code":0,"event_hash":"d94ca00ed4c398f88c4d940852fe7e314203bcb5f7399921a3a74c2518d70a45"}` + "\n"
+	if err := os.WriteFile(filepath.Join(sentDir, "logs.json"), []byte(validChainedEvent), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1251,5 +1252,222 @@ func TestCLI_CloseoutReportAndSync(t *testing.T) {
 	}
 	if _, err := os.Stat(wsFail); err != nil {
 		t.Errorf("workspace should not be wiped when container stop failed: %v", err)
+	}
+}
+
+func TestCLI_ImageLSIncludesGHCRAndRecipeFindsGHCR(t *testing.T) {
+	rt := &stubRuntime{
+		images: []runtime.ImageInfo{
+			{ID: "img1", Repository: "localhost/aits/base", Tag: "latest", Size: "500MB", Created: "1d"},
+			{ID: "img2", Repository: "ghcr.io/structuredstanza/aits-web", Tag: "latest", Size: "1.1GB", Created: "2d"},
+			{ID: "img2", Repository: "ghcr.io/structuredstanza/aits-web", Tag: "latest", Size: "1.1GB", Created: "2d"},
+			{ID: "img3", Repository: "docker.io/library/ubuntu", Tag: "24.04", Size: "80MB", Created: "3d"},
+		},
+	}
+	app, out, errBuf, _ := newTestApp(t, rt)
+
+	if code := app.Run(context.Background(), []string{"image", "ls"}); code != 0 {
+		t.Fatalf("image ls exit=%d stderr=%s", code, errBuf.String())
+	}
+	got := out.String()
+	if !strings.Contains(got, "localhost/aits/base") || !strings.Contains(got, "ghcr.io/structuredstanza/aits-web") {
+		t.Errorf("image ls missing expected AITS/GHCR images:\n%s", got)
+	}
+	if strings.Contains(got, "ubuntu") {
+		t.Errorf("image ls without --all should hide non-AITS images:\n%s", got)
+	}
+	if strings.Count(got, "ghcr.io/structuredstanza/aits-web") != 1 {
+		t.Errorf("expected deduplicated GHCR image row:\n%s", got)
+	}
+
+	// --all includes non-AITS images too.
+	out.Reset()
+	if code := app.Run(context.Background(), []string{"image", "ls", "--all"}); code != 0 {
+		t.Fatalf("image ls --all exit=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "ubuntu") {
+		t.Errorf("image ls --all should show ubuntu:\n%s", out.String())
+	}
+
+	// Recipe --from web resolves to local ghcr.io/structuredstanza/aits-web:latest when localhost/aits/web is absent.
+	if code := app.Run(context.Background(), []string{"image", "create", "gh-web", "--from", "web", "--apt", "jq"}); code != 0 {
+		t.Fatalf("image create exit=%d stderr=%s", code, errBuf.String())
+	}
+	out.Reset()
+	if code := app.Run(context.Background(), []string{"image", "build", "--recipe", "gh-web", "--dry-run"}); code != 0 {
+		t.Fatalf("image build --dry-run exit=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "FROM ghcr.io/structuredstanza/aits-web:latest") {
+		t.Errorf("expected FROM ghcr.io/structuredstanza/aits-web:latest, got:\n%s", out.String())
+	}
+}
+
+type desktopBeforeAttachStub struct {
+	stubRuntime
+	out          *bytes.Buffer
+	seenAtExec   string
+}
+
+func (d *desktopBeforeAttachStub) Exec(ctx context.Context, spec runtime.ExecSpec) error {
+	d.seenAtExec = d.out.String()
+	return d.stubRuntime.Exec(ctx, spec)
+}
+
+func TestCLI_StartDesktopPrintsBeforeAttachWithoutDuplicate(t *testing.T) {
+	rt := &desktopBeforeAttachStub{
+		stubRuntime: stubRuntime{inspectErr: errors.New("not found")},
+	}
+	app, out, errBuf, _ := newTestApp(t, rt)
+	rt.out = out
+
+	if code := app.Run(context.Background(), []string{"start", "deskbox", "--desktop"}); code != 0 {
+		t.Fatalf("start --desktop exit=%d stderr=%s", code, errBuf.String())
+	}
+	if !strings.Contains(rt.seenAtExec, "http://127.0.0.1:6080/vnc.html") || !strings.Contains(rt.seenAtExec, "password:") {
+		t.Errorf("expected desktop URL and password printed BEFORE Exec attach, got:\n%q", rt.seenAtExec)
+	}
+	if got := out.String(); strings.Count(got, "http://127.0.0.1:6080/vnc.html") != 1 {
+		t.Errorf("expected desktop URL printed exactly once (not duplicated after exit), got:\n%s", got)
+	}
+}
+
+func TestCLI_UI_PausedUnpausePersistentDefaultNameAndInspectIP(t *testing.T) {
+	rt := &stubRuntime{
+		listResult: []runtime.ContainerInfo{
+			{
+				ID:     "cid1",
+				Name:   "aits-pbox",
+				Image:  "aits/ad:latest",
+				State:  "paused",
+				Status: "Paused",
+				Labels: map[string]string{
+					container.LabelName: "pbox",
+				},
+			},
+		},
+		inspectInfo: &runtime.ContainerInfo{
+			ID:        "cid1",
+			Name:      "aits-pbox",
+			State:     "paused",
+			IPAddress: "10.88.0.9",
+			Network:   "podman",
+		},
+	}
+	app, _, _, _ := newTestApp(t, rt)
+	mgr, _, err := app.newManager()
+	if err != nil {
+		t.Fatalf("newManager: %v", err)
+	}
+
+	restoreCalls := 0
+	makeRawCalls := 0
+	restoreFn := func() { restoreCalls++ }
+	makeRawFn := func() (func(), error) {
+		makeRawCalls++
+		return func() { restoreCalls++ }, nil
+	}
+
+	// 1. 'i' inspects IP, 's' unpauses paused container, '\r' (Enter) on paused calls Unpause+Exec, 'n1\r' creates persistent default 'base-1'.
+	var out bytes.Buffer
+	err = runUIWithIO(
+		context.Background(),
+		mgr,
+		strings.NewReader("is\rq"),
+		&out,
+		tui.PlainTheme(),
+		true,
+		110,
+		24,
+		time.Hour,
+		nil,
+		make(chan struct{}),
+		restoreFn,
+		makeRawFn,
+	)
+	if err != nil {
+		t.Fatalf("runUIWithIO error: %v", err)
+	}
+	if len(rt.unpaused) != 2 || rt.unpaused[0] != "aits-pbox" || rt.unpaused[1] != "aits-pbox" {
+		t.Errorf("expected Unpause on both 's' and Enter for paused container, got %v", rt.unpaused)
+	}
+	if len(rt.started) != 0 {
+		t.Errorf("expected no Runtime.Start calls for paused container, got %v", rt.started)
+	}
+	if !strings.Contains(out.String(), "10.88.0.9") {
+		t.Errorf("expected Inspect-populated IP 10.88.0.9 in UI output:\n%s", out.String())
+	}
+
+	// 2. 'n1\r' creates persistent <alias>-1 (not -temp) and restores/re-enters raw mode around Start.
+	rt.inspectInfo = nil
+	rt.inspectErr = errors.New("not found")
+	restoreCalls = 0
+	makeRawCalls = 0
+	out.Reset()
+	err = runUIWithIO(
+		context.Background(),
+		mgr,
+		strings.NewReader("n1\rq"),
+		&out,
+		tui.PlainTheme(),
+		true,
+		110,
+		24,
+		time.Hour,
+		nil,
+		make(chan struct{}),
+		restoreFn,
+		makeRawFn,
+	)
+	if err != nil {
+		t.Fatalf("runUIWithIO new box error: %v", err)
+	}
+	if len(rt.runSpecs) != 1 || rt.runSpecs[0].Name != "aits-base-1" {
+		t.Errorf("expected persistent default name aits-base-1, got %+v", rt.runSpecs)
+	}
+	if restoreCalls < 2 || makeRawCalls != 1 {
+		t.Errorf("expected raw mode restored around mgr.Start and re-entered, restore=%d makeRaw=%d", restoreCalls, makeRawCalls)
+	}
+
+	// 3. Omitting dead IP column when no container has IPAddress.
+	offset := 0
+	noIPLines := buildUILinesWithStatus([]runtime.ContainerInfo{{ID: "c1", Name: "aits-box", Image: "aits/base:latest", State: "running", Status: "Up"}}, UIStatus{}, 0, &offset, false, "", 120, 24, tui.PlainTheme())
+	if strings.Contains(noIPLines[3], "IP") {
+		t.Errorf("expected dead IP column omitted when no container has IP, header=%q", noIPLines[3])
+	}
+}
+
+func TestCLI_ExpandPathOnWorkflowFlags(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	rt := &stubRuntime{inspectErr: errors.New("not found")}
+	app, _, errBuf, tmp := newTestApp(t, rt)
+
+	ws := filepath.Join(tmp, "workspaces", "acme")
+	if err := os.MkdirAll(ws, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws, ".aits-history.json"), []byte(`{"version":1,"next_cred_id":1,"next_host_id":1,"creds":[],"hosts":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if code := app.Run(context.Background(), []string{"report", "acme", "--format", "md", "--out", "~/rep-out"}); code != 0 {
+		t.Fatalf("report exit=%d stderr=%s", code, errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(home, "rep-out", "engagement-report.md")); err != nil {
+		t.Fatalf("expected report expanded into ~/rep-out: %v", err)
+	}
+
+	if code := app.Run(context.Background(), []string{"sync", "init", "acme", "--key-file", "~/custom.key"}); code != 0 {
+		t.Fatalf("sync init exit=%d stderr=%s", code, errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(home, "custom.key")); err != nil {
+		t.Fatalf("expected key-file expanded into ~/custom.key: %v", err)
+	}
+
+	if code := app.Run(context.Background(), []string{"closeout", "acme", "--archive", "~/acme-out.tar.gz"}); code != 0 {
+		t.Fatalf("closeout exit=%d stderr=%s", code, errBuf.String())
+	}
+	if _, err := os.Stat(filepath.Join(home, "acme-out.tar.gz")); err != nil {
+		t.Fatalf("expected archive expanded into ~/acme-out.tar.gz: %v", err)
 	}
 }

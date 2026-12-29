@@ -191,8 +191,8 @@ func ParseYAML(data []byte) ([]Rule, error) {
 
 	for _, ln := range lines {
 		// Check top-level keys when not yet in rules or when indent returns to top-level.
-		if !inRules || ln.indent <= rulesIndent {
-			if inRules && ln.indent <= rulesIndent {
+		if !inRules || ln.indent < rulesIndent || (ln.indent == rulesIndent && !strings.HasPrefix(ln.text, "-")) {
+			if inRules {
 				flushRule()
 				inRules = false
 				listField = ""
