@@ -17,8 +17,12 @@
 ### 1. Build & Install
 
 ```bash
+# Permanent suite install (includes aits-oracle + shell aliases)
+curl -fsSL https://exploit.computer/install.sh | bash
+
+# Or build from a local clone
 make build-oracle
-make install   # Installs aits, aits-hist, aih, aits-mcp, aits-trace, and aits-oracle
+make install   # Installs aits, aits-hist, aih, aits-mcp, aits-trace, aits-oracle, and aits-bench-web
 ```
 
 ### 2. Generate & Validate `roe.yml`

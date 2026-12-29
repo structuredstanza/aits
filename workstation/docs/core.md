@@ -41,6 +41,10 @@ flowchart TD
 ### Build & Install
 
 ```bash
+# Recommended: permanent one-line install (~/.local/share/aits + ~/.local/bin + shell aliases)
+curl -fsSL https://exploit.computer/install.sh | bash
+
+# Or build manually from a local clone
 make build
 make vet
 make test

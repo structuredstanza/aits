@@ -18,8 +18,8 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=Manrope:wght@300;400;600&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="assets/style.css?v=20261228d">
-  <script src="assets/app.js?v=20261228d" defer></script>
+  <link rel="stylesheet" href="assets/style.css?v=20261228e">
+  <script src="assets/app.js?v=20261228e" defer></script>
 </head>
 <body>
   <a class="skip-link" href="#main">Skip to content</a>
@@ -78,12 +78,13 @@
           <div class="install-bar" aria-label="Quick install command">
             <div class="install-bar-head">
               <div class="install-tabs" role="tablist" aria-label="Install method">
-                <button type="button" class="tab-chip is-active" id="install-tab-build" role="tab" aria-selected="true" aria-controls="hero-install-panel" tabindex="0" data-install-mode="build">Build &amp; Install</button>
+                <button type="button" class="tab-chip is-active" id="install-tab-curl" role="tab" aria-selected="true" aria-controls="hero-install-panel" tabindex="0" data-install-mode="curl">Quick Install</button>
+                <button type="button" class="tab-chip" id="install-tab-build" role="tab" aria-selected="false" aria-controls="hero-install-panel" tabindex="-1" data-install-mode="build">From Source</button>
                 <button type="button" class="tab-chip" id="install-tab-launch" role="tab" aria-selected="false" aria-controls="hero-install-panel" tabindex="-1" data-install-mode="launch">First Engagement</button>
               </div>
               <button type="button" class="copy-btn" id="hero-copy-btn" data-copy-target="hero-install-cmd">Copy</button>
             </div>
-            <pre class="install-code" id="hero-install-panel" role="tabpanel" aria-labelledby="install-tab-build" tabindex="0"><code id="hero-install-cmd">git clone https://github.com/structuredstanza/aits.git &amp;&amp; cd aits &amp;&amp; make build &amp;&amp; make install</code></pre>
+            <pre class="install-code" id="hero-install-panel" role="tabpanel" aria-labelledby="install-tab-curl" tabindex="0"><code id="hero-install-cmd">curl -fsSL https://exploit.computer/install.sh | bash</code></pre>
           </div>
         </div>
 

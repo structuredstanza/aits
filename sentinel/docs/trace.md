@@ -36,8 +36,12 @@ flowchart LR
 ### Build & Install
 
 ```bash
+# Permanent suite install (includes aits-trace + shell integration)
+curl -fsSL https://exploit.computer/install.sh | bash
+
+# Or build from a local clone
 make build-trace      # Builds ./bin/aits-trace (zero external Go deps)
-make install          # Installs aits, aits-hist, aih, aits-mcp, aits-trace, and aits-oracle into ~/.local/bin
+make install          # Installs aits, aits-hist, aih, aits-mcp, aits-trace, aits-oracle, and aits-bench-web into ~/.local/bin
 ```
 
 ### Initialize a Host-Mirrored Directory

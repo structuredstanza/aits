@@ -18,8 +18,9 @@
 
   // Quick-install tabs in Hero
   var installCommands = {
+    curl: "curl -fsSL https://exploit.computer/install.sh | bash",
     build: "git clone https://github.com/structuredstanza/aits.git && cd aits && make build && make install",
-    launch: "aits config init && make up && aits up client-acme ad --vpn ~/vpns/acme.ovpn"
+    launch: "aits-up && aits up client-acme ad --vpn ~/vpns/acme.ovpn"
   };
 
   var installCmdEl = document.getElementById("hero-install-cmd");

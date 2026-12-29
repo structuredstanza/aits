@@ -21,11 +21,17 @@
 ### 1. Install the CLI Tools
 
 ```bash
-# Permanent install (~/.local/share/aits + ~/.local/bin + shell integration)
+# Permanent install (~/.local/share/aits + ~/.local/bin + Bash/Zsh/Fish PATH & aliases)
 curl -fsSL https://exploit.computer/install.sh | bash
-# GitHub mirror: curl -fsSL https://raw.githubusercontent.com/structuredstanza/aits/main/install.sh | bash
-# Optional flags: ... | bash -s -- --codium --vscode --system --uninstall --help
+# GitHub mirror:
+curl -fsSL https://raw.githubusercontent.com/structuredstanza/aits/main/install.sh | bash
+# System-wide (/opt/aits + /usr/local/bin), editor extensions, or clean uninstall:
+curl -fsSL https://exploit.computer/install.sh | bash -s -- --codium --vscode
+curl -fsSL https://exploit.computer/install.sh | sudo bash -s -- --system
+curl -fsSL https://exploit.computer/install.sh | bash -s -- --uninstall   # Preserves ~/.aits data
 ```
+
+The permanent installer sets up `$AITS_INSTALL_DIR` (`~/.local/share/aits` or `/opt/aits`), symlinks all 7 commands (`aits`, `aits-hist`, `aih`, `aits-mcp`, `aits-trace`, `aits-oracle`, `aits-bench-web`), initializes `~/.aits/config.yml`, and installs idempotent shell aliases (`aits-up`, `aits-down`, `aits-status`) across Bash, Zsh, and Fish.
 
 Or build manually from a local clone:
 

@@ -11,8 +11,12 @@ Every command executes strictly inside a labeled, allowlisted engagement contain
 ### Build & Install
 
 ```bash
+# Permanent suite install (includes aits-mcp + shell integration)
+curl -fsSL https://exploit.computer/install.sh | bash
+
+# Or build from a local clone
 make build-mcp      # Builds ./bin/aits-mcp (zero external Go deps)
-make install        # Installs aits, aits-hist, aih, and aits-mcp into ~/.local/bin
+make install        # Installs aits, aits-hist, aih, aits-mcp, aits-trace, aits-oracle, and aits-bench-web into ~/.local/bin
 ```
 
 ### Start an Engagement Container

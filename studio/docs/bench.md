@@ -14,16 +14,19 @@ Built around AITS core values:
 
 AITS Bench requires Node.js `>= 18` and an editor supporting VS Code Extension API `^1.85.0` (VS Code, VSCodium, Cursor, or Windsurf).
 
-### Package `.vsix`, Install into VSCodium, or Run Standalone Web Mode
+### Permanent Installer, `.vsix` Packaging, or Standalone Web Mode
 
 ```bash
-# Package zero-dep dist/aits-bench-0.1.0.vsix
+# Recommended: permanent suite install + link AITS Bench into VSCodium / VS Code
+curl -fsSL https://exploit.computer/install.sh | bash -s -- --codium --vscode
+
+# Or from a local clone: package zero-dep dist/aits-bench-0.1.0.vsix
 make package-bench
 
 # Symlink directly into VSCodium (~/.vscode-oss/extensions/aits.aits-bench-0.1.0)
 make install-codium
 
-# Or run standalone local web cockpit (also started by `make up`)
+# Or run standalone local web cockpit (also started by `aits-up` / `make up`)
 aits-bench-web --host 127.0.0.1 --port 8788 --workspace /path/to/engagement
 ```
 
