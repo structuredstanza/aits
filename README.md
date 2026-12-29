@@ -33,6 +33,8 @@ curl -fsSL https://exploit.computer/install.sh | bash -s -- --uninstall   # Pres
 
 The permanent installer sets up `$AITS_INSTALL_DIR` (`~/.local/share/aits` or `/opt/aits`), symlinks all 7 commands (`aits`, `aits-hist`, `aih`, `aits-mcp`, `aits-trace`, `aits-oracle`, `aits-bench-web`), initializes `~/.aits/config.yml`, and installs idempotent shell aliases (`aits-up`, `aits-down`, `aits-status`) across Bash, Zsh, and Fish.
 
+**Packages & Releases:** Prebuilt static archives (`linux/amd64`, `linux/arm64`, `darwin/arm64` + `SHA256SUMS` + `aits-bench-*.vsix`) are published on GitHub Releases, alongside Homebrew ([`packaging/homebrew/aits.rb`](packaging/homebrew/aits.rb)) and Arch AUR ([`packaging/aur/PKGBUILD`](packaging/aur/PKGBUILD)).
+
 Or build manually from a local clone:
 
 ```bash
@@ -203,5 +205,6 @@ aits-oracle kb search T1046
 - **[AITS Trace User Guide](sentinel/docs/trace.md)** — Shell instrumentation hooks, NDJSON schema, SHA-256 hash-chain verification, Trigger-Action artifact profiles, and host-side SIEM forwarder setup.
 - **[AITS Bench User Guide](studio/docs/bench.md)** — VS Code/VSCodium/Cursor/Windsurf installation, parallel Rooms & Sessions, Cloud vs. Local Ollama OpSec, guardrails, Kill-Chain tracker, and offline Atlas search.
 - **[AITS Oracle User Guide](opsec/docs/oracle.md)** — Fail-closed `roe.yml` policy enforcement, VPN kill-switch, offline MITRE ATT&CK / Sigma knowledge base & compiler, local `0600` UDS daemon, and reversible Cloud LLM scrubbing.
+- **[AITS Oracle Engineering Deep-Dive](opsec/docs/deep-dive.md)** — Full architecture postmortem, 7,265-rule KB compiler, Conformal Risk Control, Hauls 1–4 runtime telemetry / `CaMeL` taint separation / build-time auto-taxonomy, blind holdout benchmarks, and reproducible verification commands.
 
 Source repository: [github.com/structuredstanza/aits](https://github.com/structuredstanza/aits) · Showcase: [exploit.computer](https://exploit.computer)

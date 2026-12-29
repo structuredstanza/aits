@@ -22,7 +22,7 @@ else
 BASE_IMAGE        ?= $(IMAGE_PREFIX)/base:$(IMAGE_TAG)
 endif
 
-.PHONY: help build build-mcp build-sentinel build-trace build-opsec build-oracle test test-tui test-mcp test-sentinel test-opsec test-studio test-e2e vet vet-tui vet-mcp vet-sentinel vet-opsec install uninstall install-codium package-bench clean \
+.PHONY: help build build-mcp build-sentinel build-trace build-opsec build-oracle test test-tui test-mcp test-sentinel test-opsec test-studio test-e2e vet vet-tui vet-mcp vet-sentinel vet-opsec install uninstall install-codium package-bench release-local clean \
         image-base image-web image-ad image-osint image-full rebuild-images rebuild-all \
         lint-scripts lint-studio up down status
 
@@ -112,6 +112,9 @@ install-codium: ## Install AITS Bench extension into VSCodium (~/.vscode-oss/ext
 package-bench: ## Package AITS Bench (studio/) into dist/aits-bench-<version>.vsix
 	python3 "$(CURDIR)/scripts/package-bench.py"
 
+release-local: ## Build cross-platform release tarballs, VSIX, and SHA256SUMS into dist/release
+	bash "$(CURDIR)/scripts/build-release.sh" $(if $(VERSION),--version "$(VERSION)",) --out "$(CURDIR)/dist/release"
+
 clean: ## Remove build artifacts
 	rm -rf "$(BIN_DIR)" "$(CURDIR)/dist"
 	find "$(OPSEC_DIR)" -type d -name __pycache__ -exec rm -rf {} +
@@ -168,6 +171,7 @@ lint-scripts: ## Validate shell scripts syntax with bash -n (and zsh -n if insta
 		"$(OPSEC_DIR)/scripts/sync-kb-sources.sh" \
 		"$(CURDIR)/scripts/e2e-smoke.sh" \
 		"$(CURDIR)/scripts/aits-daemons.sh" \
+		"$(CURDIR)/scripts/build-release.sh" \
 		"$(CURDIR)/install.sh"; do \
 		echo "Checking bash syntax: $$f"; \
 		bash -n "$$f"; \

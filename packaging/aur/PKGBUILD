@@ -1,0 +1,54 @@
+# Maintainer: structuredstanza <https://github.com/structuredstanza/aits>
+pkgname=aits
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Container-native offensive security workstation, MCP server, trace logger, bench UI, and OPSEC oracle"
+arch=('x86_64' 'aarch64')
+url="https://github.com/structuredstanza/aits"
+license=('MIT')
+depends=('nodejs')
+makedepends=('go')
+optdepends=(
+  'podman: rootless container runtime for engagement workspaces'
+  'fish: default interactive workstation shell'
+  'tmux: workstation topbar HUD'
+  'python: OPSEC Tier-2 ONNX judge sidecar'
+)
+source=("${pkgname}-${pkgver}.tar.gz::https://github.com/structuredstanza/aits/archive/refs/tags/v${pkgver}.tar.gz")
+# UPDATE ON RELEASE: replace SKIP with `sha256sum aits-0.1.0.tar.gz`
+sha256sums=('SKIP')
+
+build() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+  export CGO_ENABLED=0
+  mkdir -p build
+
+  (cd workstation && go build -trimpath -ldflags="-s -w" -o ../build/aits ./cmd/aits)
+  (cd workstation && go build -trimpath -ldflags="-s -w" -o ../build/aits-hist ./cmd/aits-hist)
+  (cd mcp && go build -trimpath -ldflags="-s -w" -o ../build/aits-mcp ./cmd/aits-mcp)
+  (cd sentinel && go build -trimpath -ldflags="-s -w" -o ../build/aits-trace ./cmd/aits-trace)
+  (cd opsec && go build -trimpath -ldflags="-s -w" -o ../build/aits-oracle ./cmd/aits-oracle)
+}
+
+package() {
+  cd "${srcdir}/${pkgname}-${pkgver}"
+
+  install -d "${pkgdir}/opt/aits/bin" "${pkgdir}/opt/aits/scripts" "${pkgdir}/usr/bin"
+  for b in aits aits-hist aits-mcp aits-trace aits-oracle; do
+    install -m755 "build/${b}" "${pkgdir}/opt/aits/bin/${b}"
+    ln -sf "/opt/aits/bin/${b}" "${pkgdir}/usr/bin/${b}"
+  done
+  ln -sf "/opt/aits/bin/aits-hist" "${pkgdir}/usr/bin/aih"
+
+  install -m755 "scripts/aits-daemons.sh" "${pkgdir}/opt/aits/scripts/aits-daemons.sh"
+
+  cp -a "studio" "${pkgdir}/opt/aits/studio"
+  rm -rf "${pkgdir}/opt/aits/studio/node_modules" "${pkgdir}/opt/aits/studio/test"
+  chmod 0755 "${pkgdir}/opt/aits/studio/bin/aits-bench-web.js"
+  ln -sf "/opt/aits/studio/bin/aits-bench-web.js" "${pkgdir}/usr/bin/aits-bench-web"
+
+  install -Dm644 "README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+  if [[ -f "LICENSE" ]]; then
+    install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  fi
+}

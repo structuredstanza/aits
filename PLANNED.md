@@ -67,13 +67,11 @@ Evaluated hardened `bin/aits-oracle` + recompiled `compiled-kb.json` (`5,059` ru
 - **Clean Interactive Snapshots (`aits commit <ctr> <image> [--clean]`):** Extended `runtime.Runtime` with `Commit(ctx, CommitSpec)` (`podman/docker commit`) and wired `aits commit` to enforce `aits.managed=true`, require a running container (or explicit `--clean=false`), and scrub `/tmp`, `/var/tmp`, shell histories (`bash`/`zsh`/`fish`), and container trace logs without touching `/workspace` before committing.
 - **Build-Time Auto-Taxonomy in Oracle (`opsec/internal/kb/manifest.go`, `opsec/cmd/aits-oracle/main.go`):** `aits-oracle` automatically merges `/etc/aits/tool-manifest.json` (in-container), `$AITS_HOME/tool-manifests/*.json` (host), and explicit `--tool-manifest` / `AITS_TOOL_MANIFEST` into `kb.Index` as command-position rules while skipping already-covered tools and `IsUbiquitousBenignCommand` (`0` `LintIndex` issues).
 
-### Haul 5 — Public v1 Release Engineering & Community Launch
-**Goal:** Frictionless installation and reproducible verification for external security engineers and researchers.
-- **Breakdown:**
-  1. Tagged GitHub Releases with cross-compiled static binaries (`linux/amd64`, `linux/arm64`, `darwin/arm64`) + `SHA256SUMS` + signed provenance.
-  2. One-line `install.sh` *(DONE — live at `exploit.computer/install.sh`)*, plus Homebrew tap / AUR `PKGBUILD` recipes and published `aits-bench.vsix` release asset.
-  3. Periodic Kali Rolling taxonomy drift check in CI (`opsec/scripts/audit_kali_taxonomy.py`).
-  4. Finalize & publish the OPSEC Oracle engineering deep-dive blogpost and reproducible benchmark artifacts.
+### Haul 5 — Public v1 Release Engineering & Community Launch — **DONE**
+- **Cross-Platform Release Builds & CI (`.github/workflows/release.yml`, `scripts/build-release.sh`):** Automated release pipeline and reproducible local builder emitting static binaries and archives for `linux/amd64`, `linux/arm64`, and `darwin/arm64`, verified `SHA256SUMS`, and the `aits-bench-<version>.vsix` extension asset.
+- **Installers & Package Managers (`install.sh`, `packaging/homebrew/aits.rb`, `packaging/aur/PKGBUILD`):** Permanent installer (`exploit.computer/install.sh` + GitHub mirror), Homebrew tap formula, and Arch AUR `PKGBUILD` covering all 7 CLI commands and editor extension options.
+- **Continuous Kali Taxonomy Drift CI (`.github/workflows/kali-taxonomy-drift.yml`):** Automated Podman-backed workflow running `opsec/scripts/audit_kali_taxonomy.py` against `kalilinux/kali-rolling` to surface upstream Kali Rolling host-interacting tool drift.
+- **Published Architecture Deep-Dive & Verification Guide (`opsec/docs/deep-dive.md`):** Finalized OPSEC Oracle systems-and-ML postmortem covering Hauls 1–4 runtime telemetry, `CaMeL` taint separation, build-time auto-taxonomy, operator hardening, and reproducible verification/benchmark commands.
 
 ### Haul 6 — Oracle-Governed C2 Integration (`AdaptixC2` Primary + Pluggable `C2Adapter`)
 **Goal:** Bring C2-plane operations under the same fail-closed RoE enforcement, endpoint EDR/telemetry scoring, CaMeL taint separation, tamper-evident Trace auditing, and Bench visualization as AITS Core containers—without introducing third-party Go/Node dependencies into core binaries.
