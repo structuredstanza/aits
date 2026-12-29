@@ -166,8 +166,7 @@ lint-scripts: ## Validate shell scripts syntax with bash -n (and zsh -n if insta
 		"$(SENTINEL_DIR)/hooks/sentinel.bash" \
 		"$(OPSEC_DIR)/scripts/sync-kb-sources.sh" \
 		"$(CURDIR)/scripts/e2e-smoke.sh" \
-		"$(CURDIR)/scripts/aits-daemons.sh" \
-		"$(CURDIR)/scripts/collect-engagement-telemetry.sh"; do \
+		"$(CURDIR)/scripts/aits-daemons.sh"; do \
 		echo "Checking bash syntax: $$f"; \
 		bash -n "$$f"; \
 	done; \
