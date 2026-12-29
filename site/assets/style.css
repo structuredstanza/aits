@@ -760,11 +760,11 @@ h1 {
 }
 
 .cmd-list li {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
   padding: 0.55rem 0.75rem;
   border-top: 1px solid var(--border-subtle);
+  font-size: 0.77rem;
+  color: var(--dim);
+  overflow-wrap: anywhere;
 }
 
 .cmd-list li:first-child {
@@ -772,18 +772,21 @@ h1 {
 }
 
 .cmd-list code {
-  display: block;
-  max-width: 100%;
   font-size: 0.77rem;
   color: var(--text);
-  overflow-x: auto;
-  -webkit-overflow-scrolling: touch;
   overflow-wrap: anywhere;
 }
 
-.cmd-list span {
+.cmd-list li > span {
+  display: block;
+  margin-top: 3px;
   font-size: 0.78rem;
+  line-height: 1.45;
   color: var(--muted);
+}
+
+.cmd-list li > span code {
+  font-size: 0.74rem;
 }
 
 .code-box {
@@ -1106,16 +1109,22 @@ h1 {
   }
 
   .install-bar-head {
-    align-items: stretch;
+    gap: 6px;
+    padding: 8px 10px;
   }
 
   .install-tabs {
-    flex: 1 1 auto;
+    gap: 4px;
   }
 
   .install-tabs .tab-chip {
-    flex: 1 1 auto;
-    text-align: center;
+    padding: 6px 8px;
+    font-size: 0.7rem;
+  }
+
+  .install-bar-head .copy-btn {
+    margin-left: auto;
+    padding: 6px 10px;
   }
 }
 
