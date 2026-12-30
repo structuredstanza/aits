@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	"github.com/aits/opsec/internal/yamlutil"
 )
 
 var atomicArgRe = regexp.MustCompile(`#\{([a-zA-Z0-9_.-]+)\}`)
@@ -84,15 +86,15 @@ func parseAtomicRedTeamYAML(data []byte, source string) ([]Rule, error) {
 
 	for i := 0; i < len(lines); i++ {
 		raw := lines[i]
-		cleaned := stripYAMLComment(raw)
+		cleaned := yamlutil.StripYAMLComment(raw)
 		trimmed := strings.TrimSpace(cleaned)
 		if trimmed == "" || trimmed == "---" || trimmed == "..." {
 			continue
 		}
-		indent := countLeadingSpaces(cleaned)
+		indent := yamlutil.CountLeadingSpaces(cleaned)
 
 		if indent == 0 && !strings.HasPrefix(trimmed, "- ") {
-			if k, v, ok := splitYAMLKV(trimmed); ok {
+			if k, v, ok := yamlutil.SplitYAMLKV(trimmed); ok {
 				kLower := strings.ToLower(k)
 				if ind, isBlock := isYAMLBlockScalar(v); isBlock {
 					blockVal, nextIdx := readYAMLBlockScalar(lines, i+1, indent, ind)
@@ -101,9 +103,9 @@ func parseAtomicRedTeamYAML(data []byte, source string) ([]Rule, error) {
 				}
 				switch kLower {
 				case "attack_technique":
-					techniqueID = strings.ToUpper(unquoteYAML(v))
+					techniqueID = strings.ToUpper(yamlutil.UnquoteYAML(v))
 				case "display_name":
-					displayName = unquoteYAML(v)
+					displayName = yamlutil.UnquoteYAML(v)
 				case "atomic_tests":
 					inTests = true
 				default:
@@ -121,7 +123,7 @@ func parseAtomicRedTeamYAML(data []byte, source string) ([]Rule, error) {
 		}
 
 		if subSection == "supported_platforms" && strings.HasPrefix(trimmed, "- ") && !strings.Contains(trimmed, ":") {
-			p := unquoteYAML(strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")))
+			p := yamlutil.UnquoteYAML(strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")))
 			if p != "" {
 				cur.platforms = append(cur.platforms, p)
 			}
@@ -132,8 +134,8 @@ func parseAtomicRedTeamYAML(data []byte, source string) ([]Rule, error) {
 			flush()
 			cur = &atomicTest{defaults: make(map[string]string)}
 			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
-			if k, v, ok := splitYAMLKV(rest); ok && strings.EqualFold(k, "name") {
-				cur.name = unquoteYAML(v)
+			if k, v, ok := yamlutil.SplitYAMLKV(rest); ok && strings.EqualFold(k, "name") {
+				cur.name = yamlutil.UnquoteYAML(v)
 			}
 			continue
 		}
@@ -141,7 +143,7 @@ func parseAtomicRedTeamYAML(data []byte, source string) ([]Rule, error) {
 			continue
 		}
 
-		if k, v, ok := splitYAMLKV(trimmed); ok {
+		if k, v, ok := yamlutil.SplitYAMLKV(trimmed); ok {
 			kLower := strings.ToLower(k)
 			if ind, isBlock := isYAMLBlockScalar(v); isBlock {
 				blockVal, nextIdx := readYAMLBlockScalar(lines, i+1, indent, ind)
@@ -153,13 +155,15 @@ func parseAtomicRedTeamYAML(data []byte, source string) ([]Rule, error) {
 				curArgName = ""
 				switch kLower {
 				case "name":
-					cur.name = unquoteYAML(v)
+					cur.name = yamlutil.UnquoteYAML(v)
 				case "auto_generated_guid":
-					cur.guid = strings.ToLower(unquoteYAML(v))
+					cur.guid = strings.ToLower(yamlutil.UnquoteYAML(v))
 				case "supported_platforms":
 					subSection = "supported_platforms"
 					if strings.HasPrefix(v, "[") && strings.HasSuffix(v, "]") {
-						cur.platforms = append(cur.platforms, parseInlineYAMLList(v)...)
+						if items, err := yamlutil.ParseInlineList(v); err == nil {
+							cur.platforms = append(cur.platforms, items...)
+						}
 					}
 				case "input_arguments":
 					subSection = "input_arguments"
@@ -174,11 +178,11 @@ func parseAtomicRedTeamYAML(data []byte, source string) ([]Rule, error) {
 				if indent == 4 && v == "" {
 					curArgName = k
 				} else if kLower == "default" && curArgName != "" {
-					cur.defaults[curArgName] = unquoteYAML(v)
+					cur.defaults[curArgName] = yamlutil.UnquoteYAML(v)
 				}
 			case "executor":
 				if kLower == "command" {
-					cur.command = unquoteYAML(v)
+					cur.command = yamlutil.UnquoteYAML(v)
 				}
 			}
 		}
@@ -340,16 +344,16 @@ func parseLOLBASYAML(data []byte, source string) ([]Rule, error) {
 
 	for i := 0; i < len(lines); i++ {
 		raw := lines[i]
-		cleaned := stripYAMLComment(raw)
+		cleaned := yamlutil.StripYAMLComment(raw)
 		trimmed := strings.TrimSpace(cleaned)
 		if trimmed == "" || trimmed == "---" || trimmed == "..." {
 			continue
 		}
-		indent := countLeadingSpaces(cleaned)
+		indent := yamlutil.CountLeadingSpaces(cleaned)
 
 		if indent == 0 && !strings.HasPrefix(trimmed, "- ") {
 			inCommands = false
-			if k, v, ok := splitYAMLKV(trimmed); ok {
+			if k, v, ok := yamlutil.SplitYAMLKV(trimmed); ok {
 				kLower := strings.ToLower(k)
 				section = kLower
 				if ind, isBlock := isYAMLBlockScalar(v); isBlock {
@@ -359,9 +363,9 @@ func parseLOLBASYAML(data []byte, source string) ([]Rule, error) {
 				}
 				switch kLower {
 				case "name":
-					name = unquoteYAML(v)
+					name = yamlutil.UnquoteYAML(v)
 				case "description":
-					description = unquoteYAML(v)
+					description = yamlutil.UnquoteYAML(v)
 				case "commands":
 					inCommands = true
 				}
@@ -374,7 +378,7 @@ func parseLOLBASYAML(data []byte, source string) ([]Rule, error) {
 			if strings.HasPrefix(rest, "- ") {
 				rest = strings.TrimSpace(strings.TrimPrefix(rest, "- "))
 			}
-			if k, v, ok := splitYAMLKV(rest); ok {
+			if k, v, ok := yamlutil.SplitYAMLKV(rest); ok {
 				if ind, isBlock := isYAMLBlockScalar(v); isBlock {
 					blockVal, nextIdx := readYAMLBlockScalar(lines, i+1, indent, ind)
 					i = nextIdx
@@ -382,15 +386,15 @@ func parseLOLBASYAML(data []byte, source string) ([]Rule, error) {
 				}
 				switch strings.ToLower(k) {
 				case "command":
-					if c := unquoteYAML(v); c != "" {
+					if c := yamlutil.UnquoteYAML(v); c != "" {
 						commands = append(commands, c)
 					}
 				case "mitreid":
-					if m := strings.ToUpper(unquoteYAML(v)); m != "" {
+					if m := strings.ToUpper(yamlutil.UnquoteYAML(v)); m != "" {
 						mitreIDs = append(mitreIDs, m)
 					}
 				case "category":
-					if cat := strings.ToLower(unquoteYAML(v)); cat != "" {
+					if cat := strings.ToLower(yamlutil.UnquoteYAML(v)); cat != "" {
 						categories = append(categories, cat)
 					}
 				}
@@ -518,14 +522,14 @@ func parseGTFOBinsYAML(data []byte, binName, source string) ([]Rule, error) {
 
 	for i := 0; i < len(lines); i++ {
 		raw := lines[i]
-		cleaned := stripYAMLComment(raw)
+		cleaned := yamlutil.StripYAMLComment(raw)
 		trimmed := strings.TrimSpace(cleaned)
 		if trimmed == "" || trimmed == "---" || trimmed == "..." {
 			continue
 		}
-		indent := countLeadingSpaces(cleaned)
+		indent := yamlutil.CountLeadingSpaces(cleaned)
 		if indent == 0 && !strings.HasPrefix(trimmed, "- ") {
-			if k, _, ok := splitYAMLKV(trimmed); ok {
+			if k, _, ok := yamlutil.SplitYAMLKV(trimmed); ok {
 				inFunctions = strings.ToLower(k) == "functions"
 			}
 			continue
@@ -534,7 +538,7 @@ func parseGTFOBinsYAML(data []byte, binName, source string) ([]Rule, error) {
 			continue
 		}
 		if indent == 2 && !strings.HasPrefix(trimmed, "-") {
-			if k, _, ok := splitYAMLKV(trimmed); ok {
+			if k, _, ok := yamlutil.SplitYAMLKV(trimmed); ok {
 				functions = append(functions, strings.ToLower(k))
 			}
 			continue
@@ -544,13 +548,13 @@ func parseGTFOBinsYAML(data []byte, binName, source string) ([]Rule, error) {
 		if strings.HasPrefix(rest, "- ") {
 			rest = strings.TrimSpace(strings.TrimPrefix(rest, "- "))
 		}
-		if k, v, ok := splitYAMLKV(rest); ok && strings.EqualFold(k, "code") {
+		if k, v, ok := yamlutil.SplitYAMLKV(rest); ok && strings.EqualFold(k, "code") {
 			if ind, isBlock := isYAMLBlockScalar(v); isBlock {
 				blockVal, nextIdx := readYAMLBlockScalar(lines, i+1, indent, ind)
 				i = nextIdx
 				v = blockVal
 			}
-			if v = strings.TrimSpace(unquoteYAML(v)); v != "" {
+			if v = strings.TrimSpace(yamlutil.UnquoteYAML(v)); v != "" {
 				codeBlocks = append(codeBlocks, v)
 			}
 		}
@@ -657,15 +661,15 @@ func parseWADComsMarkdown(data []byte, baseName, source string) ([]Rule, error) 
 
 	for i := 0; i < len(lines); i++ {
 		raw := lines[i]
-		cleaned := stripYAMLComment(raw)
+		cleaned := yamlutil.StripYAMLComment(raw)
 		trimmed := strings.TrimSpace(cleaned)
 		if trimmed == "" {
 			continue
 		}
-		indent := countLeadingSpaces(cleaned)
+		indent := yamlutil.CountLeadingSpaces(cleaned)
 
 		if indent == 0 && !strings.HasPrefix(trimmed, "- ") {
-			if k, v, ok := splitYAMLKV(trimmed); ok {
+			if k, v, ok := yamlutil.SplitYAMLKV(trimmed); ok {
 				kLower := strings.ToLower(k)
 				section = kLower
 				if ind, isBlock := isYAMLBlockScalar(v); isBlock {
@@ -675,16 +679,16 @@ func parseWADComsMarkdown(data []byte, baseName, source string) ([]Rule, error) 
 				}
 				switch kLower {
 				case "command":
-					command = unquoteYAML(v)
+					command = yamlutil.UnquoteYAML(v)
 				case "description":
-					description = unquoteYAML(v)
+					description = yamlutil.UnquoteYAML(v)
 				}
 			}
 			continue
 		}
 
 		if strings.HasPrefix(trimmed, "- ") {
-			val := unquoteYAML(strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")))
+			val := yamlutil.UnquoteYAML(strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")))
 			if val == "" {
 				continue
 			}
@@ -774,22 +778,22 @@ func parseHijackLibsYAML(data []byte, source string) ([]Rule, error) {
 	section := ""
 
 	for _, raw := range lines {
-		cleaned := stripYAMLComment(raw)
+		cleaned := yamlutil.StripYAMLComment(raw)
 		trimmed := strings.TrimSpace(cleaned)
 		if trimmed == "" || trimmed == "---" || trimmed == "..." {
 			continue
 		}
-		indent := countLeadingSpaces(cleaned)
+		indent := yamlutil.CountLeadingSpaces(cleaned)
 
 		if indent == 0 && !strings.HasPrefix(trimmed, "- ") {
-			if k, v, ok := splitYAMLKV(trimmed); ok {
+			if k, v, ok := yamlutil.SplitYAMLKV(trimmed); ok {
 				kLower := strings.ToLower(k)
 				section = kLower
 				switch kLower {
 				case "name":
-					name = unquoteYAML(v)
+					name = yamlutil.UnquoteYAML(v)
 				case "vendor":
-					vendor = unquoteYAML(v)
+					vendor = yamlutil.UnquoteYAML(v)
 				}
 			}
 			continue
@@ -800,8 +804,8 @@ func parseHijackLibsYAML(data []byte, source string) ([]Rule, error) {
 			if strings.HasPrefix(rest, "- ") {
 				rest = strings.TrimSpace(strings.TrimPrefix(rest, "- "))
 			}
-			if k, v, ok := splitYAMLKV(rest); ok && strings.EqualFold(k, "path") {
-				p := unquoteYAML(v)
+			if k, v, ok := yamlutil.SplitYAMLKV(rest); ok && strings.EqualFold(k, "path") {
+				p := yamlutil.UnquoteYAML(v)
 				if idx := strings.LastIndexAny(p, `/\`); idx >= 0 {
 					p = p[idx+1:]
 				}

@@ -5,6 +5,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/aits/opsec/internal/yamlutil"
 )
 
 // parseToolProfileYAML parses AITS Tool OPSEC YAML profiles:
@@ -38,12 +40,12 @@ func parseToolProfileYAML(data []byte, source string) ([]Rule, error) {
 	}
 
 	for lineNum, raw := range lines {
-		cleaned := stripYAMLComment(raw)
+		cleaned := yamlutil.StripYAMLComment(raw)
 		trimmed := strings.TrimSpace(cleaned)
 		if trimmed == "" || trimmed == "---" || trimmed == "..." {
 			continue
 		}
-		indent := countLeadingSpaces(cleaned)
+		indent := yamlutil.CountLeadingSpaces(cleaned)
 
 		if !inRules {
 			if trimmed == "rules:" {
@@ -69,7 +71,7 @@ func parseToolProfileYAML(data []byte, source string) ([]Rule, error) {
 			itemIndent = indent
 			cur = &Rule{}
 			rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
-			if k, v, ok := splitYAMLKV(rest); ok {
+			if k, v, ok := yamlutil.SplitYAMLKV(rest); ok {
 				if err := assignRuleField(cur, k, v, &curListField); err != nil {
 					return nil, fmt.Errorf("line %d: %w", lineNum+1, err)
 				}
@@ -83,13 +85,13 @@ func parseToolProfileYAML(data []byte, source string) ([]Rule, error) {
 
 		// List element belonging to curListField.
 		if strings.HasPrefix(trimmed, "- ") && curListField != "" {
-			val := unquoteYAML(strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")))
+			val := yamlutil.UnquoteYAML(strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")))
 			appendRuleListField(cur, curListField, val)
 			continue
 		}
 
 		// Regular key: value inside a rule item.
-		if k, v, ok := splitYAMLKV(trimmed); ok {
+		if k, v, ok := yamlutil.SplitYAMLKV(trimmed); ok {
 			curListField = ""
 			if err := assignRuleField(cur, k, v, &curListField); err != nil {
 				return nil, fmt.Errorf("line %d: %w", lineNum+1, err)
@@ -106,33 +108,34 @@ func assignRuleField(r *Rule, key, val string, curListField *string) error {
 
 	switch key {
 	case "id":
-		r.ID = unquoteYAML(val)
+		r.ID = yamlutil.UnquoteYAML(val)
 	case "name", "title":
-		r.Name = unquoteYAML(val)
+		r.Name = yamlutil.UnquoteYAML(val)
 	case "tool":
-		r.Tool = unquoteYAML(val)
+		r.Tool = yamlutil.UnquoteYAML(val)
 	case "severity", "level":
-		r.Severity = strings.ToLower(unquoteYAML(val))
+		r.Severity = strings.ToLower(yamlutil.UnquoteYAML(val))
 	case "noise_score":
 		if val != "" {
-			n, err := strconv.Atoi(unquoteYAML(val))
+			n, err := strconv.Atoi(yamlutil.UnquoteYAML(val))
 			if err != nil {
 				return fmt.Errorf("invalid noise_score %q: %w", val, err)
 			}
 			r.NoiseScore = n
 		}
 	case "source":
-		r.Source = unquoteYAML(val)
+		r.Source = yamlutil.UnquoteYAML(val)
 	case "aliases", "patterns", "match_all", "exclude_patterns", "mitre_ids", "detections", "safer_alternatives", "tags", "telemetry":
 		if val == "" {
 			*curListField = key
 		} else if strings.HasPrefix(val, "[") && strings.HasSuffix(val, "]") {
-			items := parseInlineYAMLList(val)
-			for _, it := range items {
-				appendRuleListField(r, key, it)
+			if items, err := yamlutil.ParseInlineList(val); err == nil {
+				for _, it := range items {
+					appendRuleListField(r, key, it)
+				}
 			}
 		} else {
-			appendRuleListField(r, key, unquoteYAML(val))
+			appendRuleListField(r, key, yamlutil.UnquoteYAML(val))
 		}
 	}
 	return nil
@@ -221,7 +224,7 @@ func readYAMLBlockScalar(lines []string, startIdx, parentIndent int, indicator s
 			i++
 			continue
 		}
-		indent := countLeadingSpaces(raw)
+		indent := yamlutil.CountLeadingSpaces(raw)
 		if indent <= parentIndent {
 			break
 		}
@@ -473,12 +476,12 @@ func parseSingleSigmaDoc(doc, source string) []Rule {
 
 	for i := 0; i < len(lines); i++ {
 		raw := lines[i]
-		cleaned := stripYAMLComment(raw)
+		cleaned := yamlutil.StripYAMLComment(raw)
 		trimmed := strings.TrimSpace(cleaned)
 		if trimmed == "" || trimmed == "..." {
 			continue
 		}
-		indent := countLeadingSpaces(cleaned)
+		indent := yamlutil.CountLeadingSpaces(cleaned)
 
 		if indent == 0 {
 			inCondition = false
@@ -486,7 +489,7 @@ func parseSingleSigmaDoc(doc, source string) []Rule {
 			detSubKey = ""
 			detFieldKey = ""
 			curSel = nil
-			k, v, ok := splitYAMLKV(trimmed)
+			k, v, ok := yamlutil.SplitYAMLKV(trimmed)
 			if !ok {
 				continue
 			}
@@ -499,19 +502,21 @@ func parseSingleSigmaDoc(doc, source string) []Rule {
 			}
 			switch kLower {
 			case "id":
-				id = unquoteYAML(v)
+				id = yamlutil.UnquoteYAML(v)
 			case "title":
-				title = unquoteYAML(v)
+				title = yamlutil.UnquoteYAML(v)
 			case "level":
-				level = strings.ToLower(unquoteYAML(v))
+				level = strings.ToLower(yamlutil.UnquoteYAML(v))
 			case "description":
-				description = unquoteYAML(v)
+				description = yamlutil.UnquoteYAML(v)
 			case "tags":
 				if strings.HasPrefix(v, "[") && strings.HasSuffix(v, "]") {
-					for _, t := range parseInlineYAMLList(v) {
-						tags = append(tags, t)
-						if m := extractMitreFromTag(t); m != "" {
-							mitreIDs = append(mitreIDs, m)
+					if items, err := yamlutil.ParseInlineList(v); err == nil {
+						for _, t := range items {
+							tags = append(tags, t)
+							if m := extractMitreFromTag(t); m != "" {
+								mitreIDs = append(mitreIDs, m)
+							}
 						}
 					}
 				}
@@ -522,7 +527,7 @@ func parseSingleSigmaDoc(doc, source string) []Rule {
 		switch section {
 		case "tags":
 			if strings.HasPrefix(trimmed, "- ") {
-				t := unquoteYAML(strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")))
+				t := yamlutil.UnquoteYAML(strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")))
 				if t != "" {
 					tags = append(tags, t)
 					if m := extractMitreFromTag(t); m != "" {
@@ -531,19 +536,19 @@ func parseSingleSigmaDoc(doc, source string) []Rule {
 				}
 			}
 		case "logsource":
-			if k, v, ok := splitYAMLKV(trimmed); ok {
+			if k, v, ok := yamlutil.SplitYAMLKV(trimmed); ok {
 				switch strings.ToLower(k) {
 				case "product":
-					logProduct = unquoteYAML(v)
+					logProduct = yamlutil.UnquoteYAML(v)
 				case "category":
-					logCategory = unquoteYAML(v)
+					logCategory = yamlutil.UnquoteYAML(v)
 				case "service":
-					logService = unquoteYAML(v)
+					logService = yamlutil.UnquoteYAML(v)
 				}
 			}
 		case "safer_alternatives":
 			if strings.HasPrefix(trimmed, "- ") {
-				alt := unquoteYAML(strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")))
+				alt := yamlutil.UnquoteYAML(strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")))
 				if alt != "" {
 					saferAlts = append(saferAlts, alt)
 				}
@@ -554,7 +559,7 @@ func parseSingleSigmaDoc(doc, source string) []Rule {
 					continue
 				}
 				rest := strings.TrimSpace(strings.TrimPrefix(trimmed, "- "))
-				if fk, fv, ok := splitYAMLKV(rest); ok {
+				if fk, fv, ok := yamlutil.SplitYAMLKV(rest); ok {
 					curSel.isListOfMaps = true
 					detFieldKey = strings.ToLower(fk)
 					if ind, isBlock := isYAMLBlockScalar(fv); isBlock {
@@ -564,16 +569,18 @@ func parseSingleSigmaDoc(doc, source string) []Rule {
 					}
 					if fv != "" {
 						if strings.HasPrefix(fv, "[") && strings.HasSuffix(fv, "]") {
-							for _, item := range parseInlineYAMLList(fv) {
-								curSel.addValue(detFieldKey, item)
+							if items, err := yamlutil.ParseInlineList(fv); err == nil {
+								for _, item := range items {
+									curSel.addValue(detFieldKey, item)
+								}
 							}
 						} else {
-							curSel.addValue(detFieldKey, unquoteYAML(fv))
+							curSel.addValue(detFieldKey, yamlutil.UnquoteYAML(fv))
 						}
 					}
 					continue
 				}
-				val := unquoteYAML(rest)
+				val := yamlutil.UnquoteYAML(rest)
 				if val != "" {
 					fk := detFieldKey
 					if fk == "" {
@@ -588,7 +595,7 @@ func parseSingleSigmaDoc(doc, source string) []Rule {
 				}
 				continue
 			}
-			if k, v, ok := splitYAMLKV(trimmed); ok {
+			if k, v, ok := yamlutil.SplitYAMLKV(trimmed); ok {
 				kLower := strings.ToLower(k)
 				if kLower == "condition" {
 					inCondition = true
@@ -601,7 +608,7 @@ func parseSingleSigmaDoc(doc, source string) []Rule {
 						i = nextIdx
 						v = blockVal
 					}
-					condition = strings.TrimSpace(unquoteYAML(v))
+					condition = strings.TrimSpace(yamlutil.UnquoteYAML(v))
 					continue
 				}
 				if indent <= 4 && (strings.HasPrefix(kLower, "filter") || strings.HasPrefix(kLower, "falsepositive")) {
@@ -634,11 +641,13 @@ func parseSingleSigmaDoc(doc, source string) []Rule {
 				}
 				if v != "" {
 					if strings.HasPrefix(v, "[") && strings.HasSuffix(v, "]") {
-						for _, item := range parseInlineYAMLList(v) {
-							curSel.addValue(detFieldKey, item)
+						if items, err := yamlutil.ParseInlineList(v); err == nil {
+							for _, item := range items {
+								curSel.addValue(detFieldKey, item)
+							}
 						}
 					} else {
-						curSel.addValue(detFieldKey, unquoteYAML(v))
+						curSel.addValue(detFieldKey, yamlutil.UnquoteYAML(v))
 					}
 				}
 			}
@@ -1045,102 +1054,4 @@ func dedupeStrings(in []string) []string {
 		}
 	}
 	return out
-}
-
-func countLeadingSpaces(s string) int {
-	n := 0
-	for _, r := range s {
-		if r == ' ' {
-			n++
-		} else if r == '\t' {
-			n += 2
-		} else {
-			break
-		}
-	}
-	return n
-}
-
-func stripYAMLComment(s string) string {
-	inSingle := false
-	inDouble := false
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c == '\'' && !inDouble {
-			inSingle = !inSingle
-		} else if c == '"' && !inSingle && (i == 0 || s[i-1] != '\\') {
-			inDouble = !inDouble
-		} else if c == '#' && !inSingle && !inDouble {
-			if i == 0 || s[i-1] == ' ' || s[i-1] == '\t' {
-				return s[:i]
-			}
-		}
-	}
-	return s
-}
-
-func splitYAMLKV(s string) (string, string, bool) {
-	inSingle := false
-	inDouble := false
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if c == '\'' && !inDouble {
-			inSingle = !inSingle
-		} else if c == '"' && !inSingle && (i == 0 || s[i-1] != '\\') {
-			inDouble = !inDouble
-		} else if c == ':' && !inSingle && !inDouble {
-			if i+1 == len(s) || s[i+1] == ' ' || s[i+1] == '\t' {
-				return strings.TrimSpace(s[:i]), strings.TrimSpace(s[i+1:]), true
-			}
-		}
-	}
-	return "", "", false
-}
-
-func unquoteYAML(s string) string {
-	s = strings.TrimSpace(s)
-	if len(s) >= 2 {
-		if s[0] == '"' && s[len(s)-1] == '"' {
-			if u, err := strconv.Unquote(s); err == nil {
-				return u
-			}
-			return s[1 : len(s)-1]
-		}
-		if s[0] == '\'' && s[len(s)-1] == '\'' {
-			return strings.ReplaceAll(s[1:len(s)-1], "''", "'")
-		}
-	}
-	return s
-}
-
-func parseInlineYAMLList(s string) []string {
-	inner := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(s), "["), "]"))
-	if inner == "" {
-		return nil
-	}
-	var items []string
-	var cur strings.Builder
-	inSingle := false
-	inDouble := false
-	for i := 0; i < len(inner); i++ {
-		c := inner[i]
-		if c == '\'' && !inDouble {
-			inSingle = !inSingle
-			cur.WriteByte(c)
-		} else if c == '"' && !inSingle && (i == 0 || inner[i-1] != '\\') {
-			inDouble = !inDouble
-			cur.WriteByte(c)
-		} else if c == ',' && !inSingle && !inDouble {
-			if item := unquoteYAML(cur.String()); item != "" {
-				items = append(items, item)
-			}
-			cur.Reset()
-		} else {
-			cur.WriteByte(c)
-		}
-	}
-	if item := unquoteYAML(cur.String()); item != "" {
-		items = append(items, item)
-	}
-	return items
 }

@@ -805,3 +805,414 @@ test('M5.8: targetMap does not create phantom "Found" hosts or substring IP fals
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('Fix #6: aits-bench-web --allow-remote + --public-host allows LAN/Tailscale Host/Origin and web-bridge caches/clears token', async () => {
+  const parsed = parseArgs([
+    'node',
+    'aits-bench-web.js',
+    '--host', '0.0.0.0',
+    '--allow-remote',
+    '--public-host', 'bench.tailnet.ts.net'
+  ]);
+  assert.equal(parsed.host, '0.0.0.0');
+  assert.equal(parsed.allowRemote, true);
+  assert.equal(parsed.publicHost, 'bench.tailnet.ts.net');
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aits-bench-remote-'));
+  const token = 'remote-test-token-12345';
+  const server = createStandaloneServer({
+    host: '0.0.0.0',
+    port: 0,
+    allowRemote: true,
+    publicHost: 'bench.tailnet.ts.net',
+    token,
+    aitsHome: tmpDir,
+    listContainers: async () => []
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = /** @type {import('node:net').AddressInfo} */ (server.address());
+  const port = addr.port;
+
+  try {
+    // 1. LAN / Tailscale IP with matching port is allowed and omits <meta name="aits-bench-token">
+    const lanHost = `100.64.1.5:${port}`;
+    const lanGet = await rawHttpRequest({
+      port,
+      method: 'GET',
+      path: '/',
+      headers: { Host: lanHost }
+    });
+    assert.equal(lanGet.status, 200);
+    assert.ok(!lanGet.body.includes('aits-bench-token'), 'Remote mode must not embed token in HTML meta tag');
+
+    // 2. Matching remote Origin on POST /api/message is allowed
+    const lanPost = await rawHttpRequest({
+      port,
+      method: 'POST',
+      path: '/api/message',
+      headers: {
+        Host: lanHost,
+        Origin: `http://${lanHost}`,
+        'X-AITS-Token': token,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ type: 'ready' })
+    });
+    assert.equal(lanPost.status, 200);
+
+    // 3. --public-host without port (e.g. TLS reverse proxy) is allowed
+    const pubPost = await rawHttpRequest({
+      port,
+      method: 'POST',
+      path: '/api/message',
+      headers: {
+        Host: 'bench.tailnet.ts.net',
+        Origin: 'https://bench.tailnet.ts.net',
+        'X-AITS-Token': token,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ type: 'ready' })
+    });
+    assert.equal(pubPost.status, 200);
+
+    // 4. Cross-origin attacker Origin and wrong-port Host are still rejected with 403
+    const evilOrigin = await rawHttpRequest({
+      port,
+      method: 'POST',
+      path: '/api/message',
+      headers: {
+        Host: lanHost,
+        Origin: 'https://evil.example',
+        'X-AITS-Token': token,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ type: 'ready' })
+    });
+    assert.equal(evilOrigin.status, 403);
+
+    const wrongPort = await rawHttpRequest({
+      port,
+      method: 'GET',
+      path: '/',
+      headers: { Host: '100.64.1.5:9999' }
+    });
+    assert.equal(wrongPort.status, 403);
+
+    // 5. Verify media/web-bridge.js prompt, sessionStorage caching, and 401 clearing
+    const vm = require('node:vm');
+    const storageMap = new Map();
+    let promptCalls = 0;
+    let nextPromptVal = 'bad-token';
+    let nextFetchStatus = 401;
+    const dispatched = [];
+    const sandbox = {
+      window: {
+        sessionStorage: {
+          getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+          setItem: (k, v) => storageMap.set(k, String(v)),
+          removeItem: (k) => storageMap.delete(k)
+        },
+        prompt: () => {
+          promptCalls += 1;
+          return nextPromptVal;
+        },
+        dispatchEvent: (ev) => dispatched.push(ev)
+      },
+      document: {
+        querySelector: () => null
+      },
+      MessageEvent: class {
+        constructor(type, init) {
+          this.type = type;
+          this.data = init && init.data;
+        }
+      },
+      fetch: async (_url, init) => ({
+        ok: nextFetchStatus >= 200 && nextFetchStatus < 300,
+        status: nextFetchStatus,
+        statusText: nextFetchStatus === 401 ? 'Unauthorized' : 'OK',
+        _sentToken: init.headers['x-aits-token'],
+        json: async () => (nextFetchStatus === 401 ? { error: 'Missing or invalid session token' } : { messages: [{ type: 'notice', text: 'ok' }] })
+      })
+    };
+    const bridgeCode = fs.readFileSync(path.resolve(__dirname, '../media/web-bridge.js'), 'utf8');
+    vm.runInNewContext(bridgeCode, sandbox);
+    const api = sandbox.window.acquireVsCodeApi();
+
+    api.postMessage({ type: 'ready' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(promptCalls, 1);
+    assert.equal(storageMap.has('aitsBenchToken'), false, 'HTTP 401 must clear sessionStorage token');
+
+    nextPromptVal = token;
+    nextFetchStatus = 200;
+    api.postMessage({ type: 'ready' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(promptCalls, 2);
+    assert.equal(storageMap.get('aitsBenchToken'), token, 'Valid token must stay cached in sessionStorage');
+
+    api.postMessage({ type: 'refreshContainers' });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(promptCalls, 2, 'Cached token must be reused without prompting again');
+  } finally {
+    if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Fix #9 & #14: bench.js reconciles .session-pane incrementally without destroying composer/selects and clears optimisticBusy at 500 messages', () => {
+  const vm = require('node:vm');
+
+  class MockClassList {
+    constructor(el) {
+      this._el = el;
+      this._set = new Set();
+    }
+    _syncFrom(str) {
+      this._set = new Set(String(str || '').split(/\s+/).filter(Boolean));
+    }
+    _write() {
+      this._el._className = Array.from(this._set).join(' ');
+    }
+    add(...names) { for (const n of names) if (n) this._set.add(n); this._write(); }
+    remove(...names) { for (const n of names) this._set.delete(n); this._write(); }
+    toggle(name, force) {
+      if (force === undefined) {
+        if (this._set.has(name)) this._set.delete(name);
+        else this._set.add(name);
+      } else if (force) {
+        this._set.add(name);
+      } else {
+        this._set.delete(name);
+      }
+      this._write();
+    }
+    contains(name) { return this._set.has(name); }
+  }
+
+  class MockElement {
+    constructor(tag, id = '') {
+      this.tagName = String(tag).toUpperCase();
+      this.id = id;
+      this.children = [];
+      this.parentNode = null;
+      this.attrs = {};
+      this.dataset = {};
+      this.listeners = {};
+      this._textContent = '';
+      this._className = '';
+      this.classList = new MockClassList(this);
+      this.value = '';
+      this.scrollTop = 0;
+      this.scrollHeight = 100;
+      this.clientHeight = 100;
+      if (id) this.attrs.id = id;
+    }
+    get className() { return this._className; }
+    set className(v) {
+      this._className = String(v || '');
+      this.classList._syncFrom(this._className);
+    }
+    get textContent() { return this._textContent; }
+    set textContent(v) { this._textContent = String(v ?? ''); }
+    get firstChild() { return this.children[0] || null; }
+    get lastElementChild() { return this.children[this.children.length - 1] || null; }
+    get options() { return this.children.filter((c) => c.tagName === 'OPTION'); }
+    setAttribute(k, v) {
+      this.attrs[k] = String(v);
+      if (k === 'id') this.id = String(v);
+      if (k === 'value') this.value = String(v);
+    }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this.attrs, k) ? this.attrs[k] : null; }
+    addEventListener(type, fn) {
+      if (!this.listeners[type]) this.listeners[type] = [];
+      this.listeners[type].push(fn);
+    }
+    dispatchEvent(ev) {
+      for (const fn of (this.listeners[ev.type] || [])) fn(ev);
+    }
+    requestSubmit() {
+      this.dispatchEvent({ type: 'submit', preventDefault() {} });
+    }
+    appendChild(child) {
+      return this.insertBefore(child, null);
+    }
+    insertBefore(child, ref) {
+      if (child.parentNode) child.parentNode.removeChild(child);
+      child.parentNode = this;
+      if (!ref) {
+        this.children.push(child);
+      } else {
+        const idx = this.children.indexOf(ref);
+        if (idx === -1) this.children.push(child);
+        else this.children.splice(idx, 0, child);
+      }
+      if (this.tagName === 'SELECT' && child.tagName === 'OPTION' && child.getAttribute('selected') === 'selected') {
+        this.value = child.value;
+      }
+      return child;
+    }
+    removeChild(child) {
+      const idx = this.children.indexOf(child);
+      if (idx !== -1) {
+        this.children.splice(idx, 1);
+        child.parentNode = null;
+      }
+      return child;
+    }
+    focus() {}
+    querySelectorAll(sel) {
+      const directOnly = sel.startsWith(':scope > ');
+      const classMatch = sel.replace(':scope > ', '').replace(/^\./, '');
+      const out = [];
+      const walk = (node, depth) => {
+        for (const c of node.children) {
+          if (c.classList.contains(classMatch)) out.push(c);
+          if (!directOnly && depth < 10) walk(c, depth + 1);
+        }
+      };
+      walk(this, 0);
+      return out;
+    }
+    querySelector(sel) {
+      return this.querySelectorAll(sel)[0] || null;
+    }
+  }
+
+  const byId = new Map();
+  const getEl = (id, tag = 'div') => {
+    if (!byId.has(id)) byId.set(id, new MockElement(tag, id));
+    return byId.get(id);
+  };
+
+  for (const [id, tag] of [
+    ['project-select', 'select'], ['btn-new-project', 'button'], ['btn-edit-scope', 'button'],
+    ['view-rooms', 'section'], ['view-target-map', 'section'], ['view-killchain', 'section'],
+    ['view-atlas', 'section'], ['room-tabs', 'nav'], ['btn-new-room', 'button'],
+    ['btn-new-session', 'button'], ['btn-set-key', 'button'], ['btn-refresh', 'button'],
+    ['status-containers', 'span'], ['status-targets', 'span'], ['status-customizations', 'span'],
+    ['oracle-posture', 'span'], ['btn-halt-toggle', 'button'], ['oracle-noise-label', 'span'],
+    ['oracle-noise-bar', 'progress'], ['oracle-coverage', 'span'], ['oracle-tier2', 'span'],
+    ['status-notice', 'div'], ['session-grid', 'div'], ['tmap-stat-subnets', 'span'],
+    ['tmap-stat-hosts', 'span'], ['tmap-stat-compromised', 'span'], ['tmap-stat-creds', 'span'],
+    ['tmap-stat-noise', 'span'], ['btn-tmap-refresh', 'button'], ['tmap-svg-wrap', 'div'],
+    ['tmap-creds-count', 'span'], ['tmap-creds-list', 'div'], ['tmap-inspector-body', 'div'],
+    ['tmap-add-form', 'form'], ['tmap-in-ip', 'input'], ['tmap-in-host', 'input'],
+    ['tmap-in-ports', 'input'], ['tmap-in-status', 'select'], ['tmap-in-notes', 'input'],
+    ['killchain-list', 'div'], ['kc-form', 'form'], ['kc-stage', 'select'],
+    ['kc-severity', 'select'], ['kc-parent', 'select'], ['kc-target', 'input'],
+    ['kc-title', 'input'], ['kc-detail', 'input'], ['btn-add-kc', 'button'],
+    ['atlas-query', 'input'], ['btn-atlas-search', 'button'], ['atlas-results', 'div'],
+    ['atlas-doc-view', 'pre'], ['atlas-doc-empty', 'div'], ['apikey-modal', 'div'],
+    ['apikey-status-list', 'div'], ['apikey-form', 'form'], ['apikey-provider', 'select'],
+    ['apikey-input', 'input'], ['btn-close-apikey', 'button'], ['btn-clear-apikey', 'button'],
+    ['btn-cancel-apikey', 'button']
+  ]) {
+    getEl(id, tag);
+  }
+  getEl('apikey-modal').classList.add('hidden');
+
+  const posted = [];
+  const winListeners = {};
+  const sandbox = {
+    acquireVsCodeApi: () => ({
+      postMessage: (m) => posted.push(m),
+      getState: () => null,
+      setState: () => {}
+    }),
+    document: {
+      visibilityState: 'hidden',
+      activeElement: null,
+      body: new MockElement('body'),
+      getElementById: (id) => byId.get(id) || null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      createElement: (tag) => new MockElement(tag),
+      createElementNS: (_ns, tag) => new MockElement(tag),
+      addEventListener: () => {}
+    },
+    window: {
+      addEventListener: (type, fn) => {
+        if (!winListeners[type]) winListeners[type] = [];
+        winListeners[type].push(fn);
+      }
+    },
+    setTimeout,
+    clearTimeout,
+    Date,
+    Math,
+    Array,
+    Object,
+    Map,
+    Set,
+    String,
+    Number,
+    Boolean
+  };
+
+  const benchCode = fs.readFileSync(path.resolve(__dirname, '../media/bench.js'), 'utf8');
+  vm.runInNewContext(benchCode, sandbox);
+  const emitMsg = (data) => {
+    for (const fn of (winListeners.message || [])) fn({ data });
+  };
+
+  // Build a session already at the 500-message cap
+  const msgs500 = [];
+  for (let i = 0; i < 500; i += 1) {
+    msgs500.push({
+      role: i % 2 === 0 ? 'user' : 'assistant',
+      content: `msg-${i}`,
+      timestamp: `2026-12-30T00:00:${String(i % 60).padStart(2, '0')}.${String(i).padStart(3, '0')}Z`
+    });
+  }
+
+  const makeState = (sessions, busySessions = []) => ({
+    projects: [{ id: 'p1', name: 'P1', scope: { inScope: [], outOfScope: [] }, rooms: [{ id: 'r1', name: 'Room 1', sessions }] }],
+    activeProjectId: 'p1',
+    activeRoomId: 'r1',
+    busySessions,
+    containers: [{ name: 'aits-kali', status: 'running' }],
+    providers: { ollama: { name: 'Ollama', isLocal: true, defaultModel: 'llama3.1' } },
+    modes: ['plan', 'ask', 'auto', 'bypass'],
+    personas: { operator: { name: 'Operator', description: 'Direct' } },
+    oracle: { configured: false, enabled: true, judgeEnabled: false, posture: 'STANDALONE', noiseScore: 0, coverageStatus: 'STANDALONE' }
+  });
+
+  emitMsg({
+    type: 'stateUpdate',
+    state: makeState([{ id: 's1', title: 'S1', provider: 'ollama', model: 'llama3.1', mode: 'ask', persona: 'operator', container: 'aits-kali', messages: msgs500.slice() }])
+  });
+
+  const grid = byId.get('session-grid');
+  const pane = grid.querySelector('.session-pane');
+  assert.ok(pane);
+  const composerForm = pane.querySelector('.session-composer');
+  const textarea = pane.querySelector('.session-input');
+  const firstSelect = pane.querySelector('.session-select');
+
+  // User types a prompt and submits at 500 messages -> optimisticBusy engages
+  textarea.value = 'whoami';
+  composerForm.requestSubmit();
+  let feed = pane.querySelector('.session-messages');
+  assert.ok(feed.querySelector('.session-busy'), 'optimisticBusy must show PROCESSING... on submit');
+
+  // Draft in textarea + DOM instances of pane/textarea/select survive incremental update
+  textarea.value = 'draft in progress';
+  const shifted500 = msgs500.slice(2).concat([
+    { role: 'user', content: 'whoami', timestamp: '2026-12-30T00:10:00.000Z' },
+    { role: 'assistant', content: '```bash\nwhoami\n```', timestamp: '2026-12-30T00:10:01.000Z' }
+  ]);
+  emitMsg({
+    type: 'stateUpdate',
+    state: makeState([{ id: 's1', title: 'S1', provider: 'ollama', model: 'llama3.1', mode: 'auto', persona: 'operator', container: 'aits-kali', messages: shifted500 }])
+  });
+
+  assert.equal(grid.querySelector('.session-pane'), pane, 'Existing .session-pane must be reused in place');
+  assert.equal(pane.querySelector('.session-input'), textarea, '<textarea> must NOT be recreated');
+  assert.equal(pane.querySelector('.session-select'), firstSelect, '<select> must NOT be recreated');
+  assert.equal(textarea.value, 'draft in progress', 'Unsent draft text in <textarea> must be preserved');
+  assert.equal(feed.querySelector('.session-busy'), null, 'optimisticBusy must clear at 500 messages when assistant reply arrives');
+  assert.equal(feed.querySelectorAll('.msg-card').length, 500);
+});

@@ -7,10 +7,26 @@
   }
 
   let savedState = null;
+  const TOKEN_STORAGE_KEY = 'aitsBenchToken';
 
   function readSessionToken() {
     const meta = document.querySelector('meta[name="aits-bench-token"]');
-    return meta ? String(meta.getAttribute('content') || '') : '';
+    if (meta) {
+      return String(meta.getAttribute('content') || '');
+    }
+    try {
+      let stored = window.sessionStorage ? window.sessionStorage.getItem(TOKEN_STORAGE_KEY) : '';
+      if (!stored) {
+        const entered = window.prompt('Enter AITS Bench access token (printed at server startup):');
+        stored = entered ? String(entered).trim() : '';
+        if (stored && window.sessionStorage) {
+          window.sessionStorage.setItem(TOKEN_STORAGE_KEY, stored);
+        }
+      }
+      return stored || '';
+    } catch (_) {
+      return '';
+    }
   }
 
   function emitToWebview(payload) {
@@ -46,6 +62,15 @@
               data = null;
             }
             if (!r.ok) {
+              if (r.status === 401) {
+                try {
+                  if (window.sessionStorage) {
+                    window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+                  }
+                } catch (_) {
+                  // Ignore storage errors
+                }
+              }
               const errText = (data && data.error)
                 ? String(data.error)
                 : `HTTP ${r.status}${r.statusText ? ` ${r.statusText}` : ''}`;

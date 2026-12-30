@@ -178,3 +178,22 @@ func TestQuoteYAMLString_LeadingDash(t *testing.T) {
 		}
 	}
 }
+
+func TestConfig_LoadIgnoresLegacyAutoUpdate(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("AITS_HOME", tmp)
+	cfgPath := filepath.Join(tmp, "config.yml")
+	if err := os.WriteFile(cfgPath, []byte("runtime: docker\nauto_update: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load with legacy auto_update failed: %v", err)
+	}
+	if cfg.Runtime != "docker" {
+		t.Errorf("runtime = %q, want docker", cfg.Runtime)
+	}
+	if strings.Contains(cfg.MarshalYAML(), "auto_update") {
+		t.Errorf("MarshalYAML unexpectedly emitted removed auto_update key")
+	}
+}

@@ -246,7 +246,11 @@ func (c *Collector) PollOnce(ctx context.Context) {
 					activeSYN++
 				}
 				if c.roe != nil {
-					if allowed, _ := c.roe.IsIPAllowed(s.RemoteIP); !allowed {
+					if c.roe.HasInScopeIPOrCIDR() {
+						if allowed, _ := c.roe.IsIPAllowed(s.RemoteIP); !allowed {
+							st.oosIPs[ipStr] = now
+						}
+					} else if oos, _ := c.roe.IsIPOutOfScope(s.RemoteIP); oos {
 						st.oosIPs[ipStr] = now
 					}
 				}

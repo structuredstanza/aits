@@ -1,6 +1,10 @@
 package main
 
 import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -182,13 +186,25 @@ type tuiState struct {
 	filterBuf []rune
 
 	events    []event.Event
+	allEvents []event.Event
 	loadErr   error
 	verifyRes *event.VerifyResult
 	verifyErr error
 
-	hasStat     bool
-	lastSize    int64
-	lastModTime time.Time
+	hasStat      bool
+	lastFileInfo os.FileInfo
+	lastOffset   int64
+	lastSize     int64
+	lastModTime  time.Time
+
+	chainValid       bool
+	chainTotal       int
+	chainHashed      int
+	chainPrevHash    string
+	chainSeenChained bool
+	chainSeenIDs     map[string]int
+	chainErrors      []string
+	chainLineNum     int
 }
 
 func (s *tuiState) syncViewport(maxRows int) {
@@ -228,13 +244,47 @@ func (s *tuiState) syncViewport(maxRows int) {
 	}
 }
 
-func (s *tuiState) reload(reverify bool) {
-	if info, err := os.Stat(s.logFile); err == nil {
-		s.hasStat = true
-		s.lastSize = info.Size()
-		s.lastModTime = info.ModTime()
-	}
+func (s *tuiState) resetChainState() {
+	s.chainValid = true
+	s.chainTotal = 0
+	s.chainHashed = 0
+	s.chainPrevHash = ""
+	s.chainSeenChained = false
+	s.chainSeenIDs = make(map[string]int)
+	s.chainErrors = nil
+	s.chainLineNum = 0
+}
 
+func (s *tuiState) chainStateSnapshot() *event.ChainState {
+	if s.chainSeenIDs == nil {
+		s.resetChainState()
+	}
+	return &event.ChainState{
+		Valid:       s.chainValid,
+		TotalEvents: s.chainTotal,
+		HashChained: s.chainHashed,
+		PrevHash:    s.chainPrevHash,
+		SeenChained: s.chainSeenChained,
+		SeenIDs:     s.chainSeenIDs,
+		Errors:      s.chainErrors,
+		LineNum:     s.chainLineNum,
+	}
+}
+
+func (s *tuiState) storeChainState(cs *event.ChainState) {
+	s.chainValid = cs.Valid
+	s.chainTotal = cs.TotalEvents
+	s.chainHashed = cs.HashChained
+	s.chainPrevHash = cs.PrevHash
+	s.chainSeenChained = cs.SeenChained
+	s.chainSeenIDs = cs.SeenIDs
+	s.chainErrors = cs.Errors
+	s.chainLineNum = cs.LineNum
+	s.verifyRes = cs.Result(event.VerifyChainOptions{})
+	s.verifyErr = nil
+}
+
+func (s *tuiState) applyFilters() {
 	f := event.Filter{
 		Query:         s.filter,
 		Container:     s.container,
@@ -245,33 +295,125 @@ func (s *tuiState) reload(reverify bool) {
 		v := *s.exitCode
 		f.ExitCode = &v
 	}
+	matcher := event.NewFilterMatcher(f)
+	filtered := make([]event.Event, 0, len(s.allEvents))
+	for i := range s.allEvents {
+		ev := &s.allEvents[i]
+		if (!s.nonZeroOnly || ev.ExitCode != 0) && matcher.Match(ev) {
+			filtered = append(filtered, *ev)
+		}
+	}
+	s.events = filtered
+	if len(s.events) == 0 {
+		s.cursor = 0
+		s.offset = 0
+	} else if s.followTail {
+		s.cursor = len(s.events) - 1
+	} else if s.cursor >= len(s.events) {
+		s.cursor = len(s.events) - 1
+	}
+}
 
-	events, err := event.Query(s.logFile, f)
-	s.loadErr = err
-	if err == nil {
-		if s.nonZeroOnly {
-			filtered := make([]event.Event, 0, len(events))
-			for _, ev := range events {
-				if ev.ExitCode != 0 {
-					filtered = append(filtered, ev)
-				}
+func (s *tuiState) readLinesFrom(f *os.File, startOffset int64, verify bool) (int64, error) {
+	if _, err := f.Seek(startOffset, io.SeekStart); err != nil {
+		return startOffset, fmt.Errorf("seek log file: %w", err)
+	}
+	var cs *event.ChainState
+	if verify {
+		cs = s.chainStateSnapshot()
+	}
+	reader := bufio.NewReaderSize(f, 64*1024)
+	offset := startOffset
+	lineNum := s.chainLineNum
+	if startOffset == 0 {
+		lineNum = 0
+	}
+	for {
+		rawLine, readErr := reader.ReadBytes('\n')
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return offset, fmt.Errorf("read log file: %w", readErr)
+		}
+		if len(rawLine) == 0 && errors.Is(readErr, io.EOF) {
+			break
+		}
+		offset += int64(len(rawLine))
+		lineNum++
+		line := bytes.TrimSpace(rawLine)
+		if len(line) > 0 {
+			var ev event.Event
+			if err := json.Unmarshal(line, &ev); err != nil {
+				fmt.Fprintf(os.Stderr, "aits-trace: warning: skipping corrupt log line %d: %v\n", lineNum, err)
+			} else {
+				s.allEvents = append(s.allEvents, ev)
 			}
-			events = filtered
 		}
-		s.events = events
-		if len(s.events) == 0 {
-			s.cursor = 0
-			s.offset = 0
-		} else if s.followTail {
-			s.cursor = len(s.events) - 1
-		} else if s.cursor >= len(s.events) {
-			s.cursor = len(s.events) - 1
+		if verify {
+			cs.FeedLine(rawLine)
 		}
+		if errors.Is(readErr, io.EOF) {
+			break
+		}
+	}
+	if verify {
+		s.storeChainState(cs)
+	}
+	return offset, nil
+}
+
+func (s *tuiState) reload(reverify bool) {
+	f, err := os.Open(s.logFile)
+	if err != nil {
+		s.loadErr = err
+		if reverify {
+			s.verifyRes = nil
+			s.verifyErr = err
+		}
+		return
+	}
+	defer f.Close()
+
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
+		s.loadErr = fmt.Errorf("flock log file: %w", err)
+		if reverify {
+			s.verifyRes = nil
+			s.verifyErr = s.loadErr
+		}
+		return
+	}
+	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+
+	info, err := f.Stat()
+	if err != nil {
+		s.loadErr = err
+		if reverify {
+			s.verifyRes = nil
+			s.verifyErr = err
+		}
+		return
 	}
 
+	s.allEvents = nil
+	s.lastOffset = 0
 	if reverify {
-		s.verifyRes, s.verifyErr = event.VerifyChain(s.logFile)
+		s.resetChainState()
 	}
+
+	nextOffset, err := s.readLinesFrom(f, 0, reverify)
+	s.loadErr = err
+	if err != nil {
+		if reverify {
+			s.verifyRes = nil
+			s.verifyErr = err
+		}
+		return
+	}
+
+	s.hasStat = true
+	s.lastFileInfo = info
+	s.lastOffset = nextOffset
+	s.lastSize = info.Size()
+	s.lastModTime = info.ModTime()
+	s.applyFilters()
 }
 
 func (s *tuiState) reloadIfChanged() bool {
@@ -283,9 +425,55 @@ func (s *tuiState) reloadIfChanged() bool {
 		}
 		return false
 	}
-	if s.hasStat && info.Size() == s.lastSize && info.ModTime().Equal(s.lastModTime) {
+
+	sameFile := s.hasStat && s.lastFileInfo != nil && os.SameFile(s.lastFileInfo, info)
+	if sameFile && info.Size() == s.lastSize && info.ModTime().Equal(s.lastModTime) {
 		return false
 	}
+
+	// Incremental tail-read when the same underlying file grew past lastOffset.
+	if sameFile && info.Size() > s.lastOffset {
+		f, err := os.Open(s.logFile)
+		if err != nil {
+			s.loadErr = err
+			return true
+		}
+		defer f.Close()
+
+		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
+			s.loadErr = fmt.Errorf("flock log file: %w", err)
+			return true
+		}
+		defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
+
+		fInfo, err := f.Stat()
+		if err != nil {
+			s.loadErr = err
+			return true
+		}
+		if os.SameFile(s.lastFileInfo, fInfo) && fInfo.Size() >= s.lastOffset {
+			if fInfo.Size() == s.lastOffset {
+				s.lastFileInfo = fInfo
+				s.lastSize = fInfo.Size()
+				s.lastModTime = fInfo.ModTime()
+				return false
+			}
+			verify := s.verifyRes != nil || s.chainSeenIDs != nil
+			nextOffset, err := s.readLinesFrom(f, s.lastOffset, verify)
+			s.loadErr = err
+			if err != nil {
+				return true
+			}
+			s.hasStat = true
+			s.lastFileInfo = fInfo
+			s.lastOffset = nextOffset
+			s.lastSize = fInfo.Size()
+			s.lastModTime = fInfo.ModTime()
+			s.applyFilters()
+			return true
+		}
+	}
+
 	s.reload(true)
 	return true
 }
@@ -319,7 +507,7 @@ func (s *tuiState) clearFilters(maxRows int) {
 	s.container = ""
 	s.agentID = ""
 	s.exitCode = nil
-	s.reload(false)
+	s.applyFilters()
 	s.syncViewport(maxRows)
 }
 
@@ -359,7 +547,7 @@ func (s *tuiState) handleKey(k tui.Key, maxRows int) (quit bool) {
 			s.filter = string(s.filterBuf)
 			s.filtering = false
 			s.filterBuf = nil
-			s.reload(false)
+			s.applyFilters()
 			s.syncViewport(maxRows)
 		case tui.KeyBackspace:
 			if len(s.filterBuf) > 0 {
@@ -435,11 +623,11 @@ func (s *tuiState) handleKey(k tui.Key, maxRows int) (quit bool) {
 			s.filterBuf = []rune(s.filter)
 		case 'e':
 			s.nonZeroOnly = !s.nonZeroOnly
-			s.reload(false)
+			s.applyFilters()
 			s.syncViewport(maxRows)
 		case 'a':
 			s.artifactsOnly = !s.artifactsOnly
-			s.reload(false)
+			s.applyFilters()
 			s.syncViewport(maxRows)
 		case 'r':
 			s.reload(false)

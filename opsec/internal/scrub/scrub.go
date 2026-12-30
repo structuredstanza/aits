@@ -86,6 +86,9 @@ type Scrubber struct {
 	dynRegexCache   *lruCache[string, *regexp.Regexp]
 	redactionSeq    int
 	secretCache     *lruCache[[32]byte, string] // in-memory per-run dedup only (hashed, bounded LRU), never written to disk
+	reverseGen      uint64
+	rehydrateGen    uint64
+	rehydrateRe     *regexp.Regexp
 }
 
 const (
@@ -640,10 +643,27 @@ func (s *Scrubber) Scrub(text string) Result {
 	// 5. Reversible pseudonymization (when policy == pseudonymize)
 	mapDirty := false
 	var mapSnapshot *mapData
-	if s.policy == roe.CloudPolicyPseudonymize && s.mapPath != "" {
-		mapSnapshot = cloneMapData(s.data)
-	}
+	var unlockMap func()
 	if s.policy == roe.CloudPolicyPseudonymize {
+		if s.mapPath != "" {
+			var err error
+			unlockMap, err = s.lockMapFile()
+			if err != nil {
+				return Result{
+					Blocked: true,
+					Reason:  fmt.Sprintf("fail-closed: persist pseudonym map: %v", err),
+				}
+			}
+			// Reload/merge disk mappings BEFORE allocating aliases so concurrent processes never collide.
+			if err := s.mergeDiskMapLocked(); err != nil {
+				unlockMap()
+				return Result{
+					Blocked: true,
+					Reason:  fmt.Sprintf("fail-closed: persist pseudonym map: %v", err),
+				}
+			}
+			mapSnapshot = cloneMapData(s.data)
+		}
 		// 5a. Client names (longest first, case-insensitive)
 		clients := append([]string(nil), s.knownClients...)
 		sort.Slice(clients, func(i, j int) bool { return len(clients[i]) > len(clients[j]) })
@@ -804,15 +824,22 @@ func (s *Scrubber) Scrub(text string) Result {
 	}
 
 	if mapDirty && s.mapPath != "" {
-		if err := s.saveMapUnlocked(); err != nil {
+		if err := s.writeMapLocked(); err != nil {
+			if unlockMap != nil {
+				unlockMap()
+			}
 			if mapSnapshot != nil {
 				s.data = mapSnapshot
+				s.reverseGen++
 			}
 			return Result{
 				Blocked: true,
 				Reason:  fmt.Sprintf("fail-closed: persist pseudonym map: %v", err),
 			}
 		}
+	}
+	if unlockMap != nil {
+		unlockMap()
 	}
 
 	return Result{
@@ -871,20 +898,37 @@ func (s *Scrubber) Rehydrate(text string) string {
 		return text
 	}
 
-	aliases := make([]string, 0, len(s.data.Reverse))
-	for alias := range s.data.Reverse {
-		aliases = append(aliases, alias)
+	if s.rehydrateRe == nil || s.rehydrateGen != s.reverseGen {
+		aliases := make([]string, 0, len(s.data.Reverse))
+		for alias := range s.data.Reverse {
+			if alias != "" {
+				aliases = append(aliases, alias)
+			}
+		}
+		if len(aliases) == 0 {
+			return text
+		}
+		// Match longest aliases first so IP_10 is matched before IP_1.
+		sort.Slice(aliases, func(i, j int) bool {
+			if len(aliases[i]) != len(aliases[j]) {
+				return len(aliases[i]) > len(aliases[j])
+			}
+			return aliases[i] < aliases[j]
+		})
+		quoted := make([]string, len(aliases))
+		for i, alias := range aliases {
+			quoted[i] = regexp.QuoteMeta(alias)
+		}
+		s.rehydrateRe = regexp.MustCompile(`\b(?:` + strings.Join(quoted, "|") + `)\b`)
+		s.rehydrateGen = s.reverseGen
 	}
-	// Replace longest aliases first so IP_10 is matched before IP_1
-	sort.Slice(aliases, func(i, j int) bool { return len(aliases[i]) > len(aliases[j]) })
 
-	out := text
-	for _, alias := range aliases {
-		realVal := s.data.Reverse[alias]
-		re := s.compiledDynRegex(`\b` + regexp.QuoteMeta(alias) + `\b`)
-		out = re.ReplaceAllLiteralString(out, realVal)
-	}
-	return out
+	return s.rehydrateRe.ReplaceAllStringFunc(text, func(alias string) string {
+		if realVal, ok := s.data.Reverse[alias]; ok {
+			return realVal
+		}
+		return alias
+	})
 }
 
 // SaveMap atomically writes the reversible pseudonym map with 0600 permissions.
@@ -906,6 +950,7 @@ func (s *Scrubber) aliasUnlocked(category, canonicalKey, realVal string) string 
 	alias := fmt.Sprintf("%s_%02d", category, s.data.Counters[category])
 	s.data.Forward[fwdKey] = alias
 	s.data.Reverse[alias] = realVal
+	s.reverseGen++
 	return alias
 }
 
@@ -934,6 +979,7 @@ func (s *Scrubber) loadMapUnlocked() error {
 		loaded.Reverse = make(map[string]string)
 	}
 	s.data = &loaded
+	s.reverseGen++
 	return nil
 }
 
@@ -959,75 +1005,91 @@ func cloneMapData(src *mapData) *mapData {
 	return dst
 }
 
-func (s *Scrubber) saveMapUnlocked() error {
-	snapshot := cloneMapData(s.data)
-	restoreOnErr := func(err error) error {
-		if snapshot != nil {
-			s.data = snapshot
-		}
-		return err
-	}
-
+func (s *Scrubber) lockMapFile() (func(), error) {
 	dir := filepath.Dir(s.mapPath)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return restoreOnErr(fmt.Errorf("create map dir: %w", err))
+		return nil, fmt.Errorf("create map dir: %w", err)
 	}
 
 	lockPath := s.mapPath + ".lock"
 	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return restoreOnErr(fmt.Errorf("open map lock: %w", err))
+		return nil, fmt.Errorf("open map lock: %w", err)
 	}
 	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX); err != nil {
 		_ = lockFile.Close()
-		return restoreOnErr(fmt.Errorf("lock pseudonym map: %w", err))
+		return nil, fmt.Errorf("lock pseudonym map: %w", err)
 	}
-	defer func() {
+	return func() {
 		_ = syscall.Flock(int(lockFile.Fd()), syscall.LOCK_UN)
 		_ = lockFile.Close()
-	}()
+	}, nil
+}
+
+func (s *Scrubber) saveMapUnlocked() error {
+	snapshot := cloneMapData(s.data)
+	restoreOnErr := func(err error) error {
+		if snapshot != nil {
+			s.data = snapshot
+			s.reverseGen++
+		}
+		return err
+	}
+
+	unlock, err := s.lockMapFile()
+	if err != nil {
+		return restoreOnErr(err)
+	}
+	defer unlock()
 
 	// Reload and merge any concurrent mappings written by another process before atomic rename.
 	if err := s.mergeDiskMapLocked(); err != nil {
 		return restoreOnErr(err)
 	}
+	if err := s.writeMapLocked(); err != nil {
+		return restoreOnErr(err)
+	}
+	return nil
+}
 
+func (s *Scrubber) writeMapLocked() error {
+	dir := filepath.Dir(s.mapPath)
 	payload, err := json.MarshalIndent(s.data, "", "  ")
 	if err != nil {
-		return restoreOnErr(fmt.Errorf("marshal pseudonym map: %w", err))
+		return fmt.Errorf("marshal pseudonym map: %w", err)
 	}
 	payload = append(payload, '\n')
 
 	tmp, err := os.CreateTemp(dir, ".aits-oracle-map-*.tmp")
 	if err != nil {
-		return restoreOnErr(fmt.Errorf("create temp map: %w", err))
+		return fmt.Errorf("create temp map: %w", err)
 	}
 	tmpPath := tmp.Name()
 	if err := tmp.Chmod(0o600); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
-		return restoreOnErr(err)
+		return err
 	}
 	if _, err := tmp.Write(payload); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
-		return restoreOnErr(err)
+		return err
 	}
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		_ = os.Remove(tmpPath)
-		return restoreOnErr(err)
+		return err
 	}
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpPath)
-		return restoreOnErr(err)
+		return err
 	}
 	if err := os.Rename(tmpPath, s.mapPath); err != nil {
 		_ = os.Remove(tmpPath)
-		return restoreOnErr(err)
+		return err
 	}
 	if err := os.Chmod(s.mapPath, 0o600); err != nil {
-		return restoreOnErr(err)
+		return err
 	}
 	return nil
 }
@@ -1047,6 +1109,7 @@ func (s *Scrubber) mergeDiskMapLocked() error {
 	if err := json.Unmarshal(raw, &disk); err != nil {
 		return fmt.Errorf("parse pseudonym map %s: %w", s.mapPath, err)
 	}
+	changed := false
 	for cat, cnt := range disk.Counters {
 		if cnt > s.data.Counters[cat] {
 			s.data.Counters[cat] = cnt
@@ -1058,6 +1121,7 @@ func (s *Scrubber) mergeDiskMapLocked() error {
 				s.data.Forward[fwdKey] = alias
 				if rv, ok := disk.Reverse[alias]; ok {
 					s.data.Reverse[alias] = rv
+					changed = true
 				}
 			}
 		}
@@ -1065,7 +1129,11 @@ func (s *Scrubber) mergeDiskMapLocked() error {
 	for alias, rv := range disk.Reverse {
 		if _, exists := s.data.Reverse[alias]; !exists {
 			s.data.Reverse[alias] = rv
+			changed = true
 		}
+	}
+	if changed {
+		s.reverseGen++
 	}
 	return nil
 }

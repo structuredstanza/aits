@@ -199,3 +199,105 @@ func TestGenerate_HardeningRedactionCSVSanitizationChainAndTraversal(t *testing.
 		t.Errorf("expected nmap port list preserved in CSV:\n%s", csvText)
 	}
 }
+
+func TestLoadSentinelEvents_StrictVerifierParity(t *testing.T) {
+	validEv1 := sentinelEvent{EventID: "ev1", TimestampStart: "2026-12-29T10:00:00Z", ContainerName: "aits-sec", ResolvedCommand: "id"}
+	h1, err := computeEventHash(validEv1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validEv2 := sentinelEvent{EventID: "ev2", TimestampStart: "2026-12-29T10:01:00Z", ContainerName: "aits-sec", ResolvedCommand: "whoami", PrevEventHash: h1}
+	h2, err := computeEventHash(validEv2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	validLine1 := `{"event_id":"ev1","timestamp_start":"2026-12-29T10:00:00Z","container_name":"aits-sec","resolved_command":"id","event_hash":"` + h1 + `"}`
+	validLine2 := `{"event_id":"ev2","timestamp_start":"2026-12-29T10:01:00Z","container_name":"aits-sec","resolved_command":"whoami","prev_event_hash":"` + h1 + `","event_hash":"` + h2 + `"}`
+
+	cases := []struct {
+		name      string
+		content   string
+		wantValid bool
+	}{
+		{
+			name:      "valid hash chain",
+			content:   validLine1 + "\n" + validLine2 + "\n",
+			wantValid: true,
+		},
+		{
+			name:      "unchained only log fails",
+			content:   `{"event_id":"ev1","timestamp_start":"2026-12-29T10:00:00Z","container_name":"aits-sec","resolved_command":"id"}` + "\n",
+			wantValid: false,
+		},
+		{
+			name:      "case-insensitive duplicate json key fails",
+			content:   `{"event_id":"ev1","EVENT_ID":"ev1","timestamp_start":"2026-12-29T10:00:00Z","container_name":"aits-sec","resolved_command":"id","event_hash":"` + h1 + `"}` + "\n",
+			wantValid: false,
+		},
+		{
+			name:      "unknown json field fails",
+			content:   `{"event_id":"ev1","extra_unknown":"x","timestamp_start":"2026-12-29T10:00:00Z","container_name":"aits-sec","resolved_command":"id","event_hash":"` + h1 + `"}` + "\n",
+			wantValid: false,
+		},
+		{
+			name:      "trailing json token fails",
+			content:   validLine1 + ` {"trailing":true}` + "\n",
+			wantValid: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "logs.json")
+			if err := os.WriteFile(p, []byte(tc.content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			_, valid, _, errs, err := loadSentinelEvents(p)
+			if err != nil {
+				t.Fatalf("loadSentinelEvents error: %v", err)
+			}
+			if valid != tc.wantValid {
+				t.Errorf("valid = %v, want %v (errs=%v)", valid, tc.wantValid, errs)
+			}
+		})
+	}
+}
+
+func TestRedactCommandSecrets_ParityRules(t *testing.T) {
+	cmd := strings.Join([]string{
+		"echo '-----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecret\n-----END RSA PRIVATE KEY-----'",
+		"echo '-----BEGIN OPENSSH PRIVATE KEY-----'",
+		"curl -H 'X-Key: AIzaSyDaGmWKa4JsXZ_HjGw7ISLn3namBG12345' https://maps.googleapis.com",
+		"export ANTHROPIC=sk-ant-api03-1234567890abcdef OR=sk-or-v1-1234567890abcdef OA=sk-proj-1234567890abcdef",
+		"git clone https://github_pat_11AAAAAA00000000000000_BBBBBBBBBBBBBB@github.com/org/repo.git",
+		"echo AKIAIOSFODNN7EXAMPLE ASIAIOSFODNN7EXAMPLE AIDAIOSFODNN7EXAMPLE AROAIOSFODNN7EXAMPLE",
+		"curl -u alice:CurlSecret1 --user bob:CurlSecret2 --user=carol:CurlSecret3 --proxy-user dave:ProxySecret4 https://api.local",
+		"nxc smb 10.0.0.1 -u admin",
+	}, " && ")
+
+	got := redactCommandSecrets(cmd, nil)
+	for _, secret := range []string{
+		"MIIEowIBAAKCAQEAsecret",
+		"-----BEGIN OPENSSH PRIVATE KEY-----",
+		"AIzaSyDaGmWKa4JsXZ_HjGw7ISLn3namBG12345",
+		"sk-ant-api03-1234567890abcdef",
+		"sk-or-v1-1234567890abcdef",
+		"sk-proj-1234567890abcdef",
+		"github_pat_11AAAAAA00000000000000_BBBBBBBBBBBBBB",
+		"AKIAIOSFODNN7EXAMPLE",
+		"ASIAIOSFODNN7EXAMPLE",
+		"AIDAIOSFODNN7EXAMPLE",
+		"AROAIOSFODNN7EXAMPLE",
+		"CurlSecret1",
+		"CurlSecret2",
+		"CurlSecret3",
+		"ProxySecret4",
+	} {
+		if strings.Contains(got, secret) {
+			t.Errorf("secret %q leaked in redacted output:\n%s", secret, got)
+		}
+	}
+	if !strings.Contains(got, "nxc smb 10.0.0.1 -u admin") {
+		t.Errorf("expected non-secret -u username preserved:\n%s", got)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -914,5 +915,77 @@ func TestLRUCache_EvictionOrderAndCap(t *testing.T) {
 	}
 	if _, ok := z.Get("x"); ok {
 		t.Fatal("zero-cap cache Get should return false")
+	}
+}
+
+func TestScrub_ConcurrentSameCategoryMapNoCollision(t *testing.T) {
+	sharedMap := filepath.Join(t.TempDir(), ".aits-oracle-map.json")
+	r := testRoE(t)
+
+	scA, err := New(Options{RoE: r, MapPath: sharedMap, Policy: roe.CloudPolicyPseudonymize})
+	if err != nil {
+		t.Fatal(err)
+	}
+	scB, err := New(Options{RoE: r, MapPath: sharedMap, Policy: roe.CloudPolicyPseudonymize})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var resA, resB Result
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		resA = scA.Scrub("target A 10.10.20.14")
+	}()
+	go func() {
+		defer wg.Done()
+		resB = scB.Scrub("target B 10.10.20.15")
+	}()
+	wg.Wait()
+
+	if resA.Blocked || resB.Blocked {
+		t.Fatalf("unexpected block: A=%+v B=%+v", resA, resB)
+	}
+	if resA.Scrubbed == "target A "+strings.TrimPrefix(resB.Scrubbed, "target B ") {
+		t.Fatalf("concurrent scrubbers collided on same IP alias: A=%q B=%q", resA.Scrubbed, resB.Scrubbed)
+	}
+
+	reloaded, err := New(Options{RoE: r, MapPath: sharedMap, Policy: roe.CloudPolicyPseudonymize})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotA := reloaded.Rehydrate(resA.Scrubbed)
+	gotB := reloaded.Rehydrate(resB.Scrubbed)
+	if gotA != "target A 10.10.20.14" || gotB != "target B 10.10.20.15" {
+		t.Fatalf("rehydration lost mapping: gotA=%q gotB=%q", gotA, gotB)
+	}
+}
+
+func TestScrub_RehydrateCombinedRegexPrefixesAndInvalidation(t *testing.T) {
+	sc, err := New(Options{RoE: testRoE(t), Policy: roe.CloudPolicyPseudonymize})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Inject prefix-overlapping aliases (IP_1 vs IP_10) to verify longest-first alternation.
+	sc.mu.Lock()
+	sc.data.Reverse["IP_1"] = "10.10.20.1"
+	sc.data.Reverse["IP_10"] = "10.10.20.10"
+	sc.reverseGen++
+	sc.mu.Unlock()
+
+	if got := sc.Rehydrate("hosts IP_10 and IP_1"); got != "hosts 10.10.20.10 and 10.10.20.1" {
+		t.Fatalf("prefix alias collision in Rehydrate: got %q", got)
+	}
+
+	// Adding new alias via Scrub must invalidate the cached Rehydrate regex.
+	res := sc.Scrub("new host 10.10.20.99")
+	if res.Blocked {
+		t.Fatalf("unexpected block: %s", res.Reason)
+	}
+	combined := "IP_10, IP_1, and " + strings.TrimPrefix(res.Scrubbed, "new host ")
+	if got := sc.Rehydrate(combined); got != "10.10.20.10, 10.10.20.1, and 10.10.20.99" {
+		t.Fatalf("cached regex failed to update after new alias: got %q", got)
 	}
 }

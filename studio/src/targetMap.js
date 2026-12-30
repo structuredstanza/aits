@@ -319,9 +319,12 @@ function buildTargetEnvironment(opts = {}) {
   }
 
   // 2. Load `.aits-history.json` hosts & creds (masked only — never include plaintext secrets)
+  /** @type {any[]} */
+  const parsedHistories = [];
   for (const hp of historyPaths) {
     const data = readJsonSafe(hp);
     if (!data || typeof data !== 'object') continue;
+    parsedHistories.push(data);
     const hList = Array.isArray(data.hosts) ? data.hosts : [];
     for (const h of hList) {
       if (!h || (!h.ip && !h.hostname)) continue;
@@ -337,7 +340,7 @@ function buildTargetEnvironment(opts = {}) {
       if (host && h.created_at) host.lastSeen = h.created_at;
     }
   }
-  for (const { record } of collectHistoryCreds(historyPaths)) {
+  for (const { record } of collectHistoryCreds(parsedHistories)) {
     creds.push(record);
   }
 
@@ -624,18 +627,18 @@ function maskSecret(s) {
 }
 
 /**
- * Collects deduplicated credential records (masked) alongside their raw secrets from history files.
+ * Collects deduplicated credential records (masked) alongside their raw secrets from history objects or file paths.
  * Raw secrets are never returned by `buildTargetEnvironment`; use `revealCredentialSecret` on demand.
- * @param {string[]} historyPaths
+ * @param {Array<string | Record<string, any>>} historyEntries
  * @returns {Array<{ record: any, secret: string }>}
  */
-function collectHistoryCreds(historyPaths) {
+function collectHistoryCreds(historyEntries) {
   /** @type {Array<{ record: any, secret: string }>} */
   const entries = [];
   /** @type {Set<string>} */
   const seenCredKeys = new Set();
-  for (const hp of historyPaths) {
-    const data = readJsonSafe(hp);
+  for (const item of historyEntries) {
+    const data = typeof item === 'string' ? readJsonSafe(item) : item;
     if (!data || typeof data !== 'object') continue;
     const cList = Array.isArray(data.creds) ? data.creds : [];
     for (const c of cList) {

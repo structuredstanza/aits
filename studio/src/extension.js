@@ -532,9 +532,6 @@ module.exports = {
   activate,
   deactivate,
   BenchController,
-  ContainersTreeProvider,
-  ProjectsTreeProvider,
-  KillChainTreeProvider,
   extractCommandsFromResponse,
   handleOracleSlashCommand
 };

@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/aits/opsec/internal/yamlutil"
 )
 
 // Posture defines the operational noise tolerance of an engagement.
@@ -630,7 +632,7 @@ func parseSimpleYAML(input string, r *RoE) error {
 
 	for i, rawLine := range lines {
 		lineNum := i + 1
-		cleaned := stripYAMLComment(rawLine)
+		cleaned := yamlutil.StripYAMLComment(rawLine)
 		if strings.TrimSpace(cleaned) == "" {
 			continue
 		}
@@ -639,7 +641,7 @@ func parseSimpleYAML(input string, r *RoE) error {
 			continue
 		}
 
-		indent := countLeadingSpaces(cleaned)
+		indent := yamlutil.CountLeadingSpaces(cleaned)
 		if indent == 0 {
 			section = ""
 			subSection = ""
@@ -650,7 +652,7 @@ func parseSimpleYAML(input string, r *RoE) error {
 		if strings.HasPrefix(trimmed, "- ") || trimmed == "-" {
 			val := ""
 			if len(trimmed) > 1 {
-				val = unquoteYAML(strings.TrimSpace(trimmed[1:]))
+				val = yamlutil.UnquoteYAML(strings.TrimSpace(trimmed[1:]))
 			}
 			target := section
 			if subSection != "" && indent >= sectionIndent {
@@ -663,12 +665,10 @@ func parseSimpleYAML(input string, r *RoE) error {
 		}
 
 		// Key: Value
-		colonIdx := strings.Index(trimmed, ":")
-		if colonIdx < 0 {
+		key, valPart, ok := yamlutil.SplitYAMLKV(trimmed)
+		if !ok {
 			return fmt.Errorf("line %d: malformed YAML line %q", lineNum, trimmed)
 		}
-		key := strings.TrimSpace(trimmed[:colonIdx])
-		valPart := strings.TrimSpace(trimmed[colonIdx+1:])
 
 		if indent == 0 {
 			section = key
@@ -705,23 +705,23 @@ func parseSimpleYAML(input string, r *RoE) error {
 func setTopLevelField(r *RoE, key, valPart string) error {
 	switch key {
 	case "engagement_name", "name":
-		r.EngagementName = unquoteYAML(valPart)
+		r.EngagementName = yamlutil.UnquoteYAML(valPart)
 	case "posture":
-		r.Posture = Posture(strings.ToLower(unquoteYAML(valPart)))
+		r.Posture = Posture(strings.ToLower(yamlutil.UnquoteYAML(valPart)))
 	case "in_scope":
-		items, err := parseInlineList(valPart)
+		items, err := yamlutil.ParseInlineList(valPart)
 		if err != nil {
 			return err
 		}
 		r.InScope = append(r.InScope, items...)
 	case "out_of_scope":
-		items, err := parseInlineList(valPart)
+		items, err := yamlutil.ParseInlineList(valPart)
 		if err != nil {
 			return err
 		}
 		r.OutOfScope = append(r.OutOfScope, items...)
 	case "allowed_ports":
-		items, err := parseInlineList(valPart)
+		items, err := yamlutil.ParseInlineList(valPart)
 		if err != nil {
 			return err
 		}
@@ -733,45 +733,45 @@ func setTopLevelField(r *RoE, key, valPart string) error {
 			r.AllowedPorts = append(r.AllowedPorts, p)
 		}
 	case "require_vpn":
-		b, err := parseBool(valPart)
+		b, err := yamlutil.ParseBool(valPart)
 		if err != nil {
 			return err
 		}
 		r.RequireVPN = b
 	case "resolve_dns":
-		b, err := parseBool(valPart)
+		b, err := yamlutil.ParseBool(valPart)
 		if err != nil {
 			return err
 		}
 		r.ResolveDNS = b
 	case "allowed_egress_ifaces":
-		items, err := parseInlineList(valPart)
+		items, err := yamlutil.ParseInlineList(valPart)
 		if err != nil {
 			return err
 		}
 		r.AllowedEgressIfaces = append(r.AllowedEgressIfaces, items...)
 	case "expected_egress_cidrs":
-		items, err := parseInlineList(valPart)
+		items, err := yamlutil.ParseInlineList(valPart)
 		if err != nil {
 			return err
 		}
 		r.ExpectedEgressCIDRs = append(r.ExpectedEgressCIDRs, items...)
 	case "cloud_llm_policy":
-		r.CloudLLMPolicy = CloudLLMPolicy(strings.ToLower(unquoteYAML(valPart)))
+		r.CloudLLMPolicy = CloudLLMPolicy(strings.ToLower(yamlutil.UnquoteYAML(valPart)))
 	case "client_names":
-		items, err := parseInlineList(valPart)
+		items, err := yamlutil.ParseInlineList(valPart)
 		if err != nil {
 			return err
 		}
 		r.ClientNames = append(r.ClientNames, items...)
 	case "internal_domains":
-		items, err := parseInlineList(valPart)
+		items, err := yamlutil.ParseInlineList(valPart)
 		if err != nil {
 			return err
 		}
 		r.InternalDomains = append(r.InternalDomains, items...)
 	case "custom_regex":
-		items, err := parseInlineList(valPart)
+		items, err := yamlutil.ParseInlineList(valPart)
 		if err != nil {
 			return err
 		}
@@ -795,47 +795,47 @@ func setNestedField(r *RoE, section, key, valPart string) error {
 		}
 		switch key {
 		case "days":
-			items, err := parseInlineList(valPart)
+			items, err := yamlutil.ParseInlineList(valPart)
 			if err != nil {
 				return err
 			}
 			r.TimeWindow.Days = append(r.TimeWindow.Days, items...)
 		case "start":
-			r.TimeWindow.Start = unquoteYAML(valPart)
+			r.TimeWindow.Start = yamlutil.UnquoteYAML(valPart)
 		case "end":
-			r.TimeWindow.End = unquoteYAML(valPart)
+			r.TimeWindow.End = yamlutil.UnquoteYAML(valPart)
 		case "hours":
-			parts := strings.Split(unquoteYAML(valPart), "-")
+			parts := strings.Split(yamlutil.UnquoteYAML(valPart), "-")
 			if len(parts) != 2 {
 				return fmt.Errorf("invalid hours range %q: expected HH:MM-HH:MM", valPart)
 			}
 			r.TimeWindow.Start = strings.TrimSpace(parts[0])
 			r.TimeWindow.End = strings.TrimSpace(parts[1])
 		case "start_hour":
-			h, err := strconv.Atoi(unquoteYAML(valPart))
+			h, err := strconv.Atoi(yamlutil.UnquoteYAML(valPart))
 			if err != nil {
 				return err
 			}
 			r.TimeWindow.Start = fmt.Sprintf("%02d:00", h)
 		case "end_hour":
-			h, err := strconv.Atoi(unquoteYAML(valPart))
+			h, err := strconv.Atoi(yamlutil.UnquoteYAML(valPart))
 			if err != nil {
 				return err
 			}
 			r.TimeWindow.End = fmt.Sprintf("%02d:00", h)
 		case "timezone", "tz":
-			r.TimeWindow.Timezone = unquoteYAML(valPart)
+			r.TimeWindow.Timezone = yamlutil.UnquoteYAML(valPart)
 		}
 	case "in_scope":
 		switch key {
 		case "cidrs", "ips", "domains":
-			items, err := parseInlineList(valPart)
+			items, err := yamlutil.ParseInlineList(valPart)
 			if err != nil {
 				return err
 			}
 			r.InScope = append(r.InScope, items...)
 		case "allowed_ports", "ports":
-			items, err := parseInlineList(valPart)
+			items, err := yamlutil.ParseInlineList(valPart)
 			if err != nil {
 				return err
 			}
@@ -850,7 +850,7 @@ func setNestedField(r *RoE, section, key, valPart string) error {
 	case "out_of_scope":
 		switch key {
 		case "cidrs", "ips", "domains":
-			items, err := parseInlineList(valPart)
+			items, err := yamlutil.ParseInlineList(valPart)
 			if err != nil {
 				return err
 			}
@@ -887,33 +887,33 @@ func (j *JudgeConfig) validate() error {
 func setJudgeField(j *JudgeConfig, key, valPart string) error {
 	switch key {
 	case "judge_enabled", "enabled":
-		b, err := parseBool(valPart)
+		b, err := yamlutil.ParseBool(valPart)
 		if err != nil {
 			return err
 		}
 		j.Enabled = b
 	case "judge_required", "required":
-		b, err := parseBool(valPart)
+		b, err := yamlutil.ParseBool(valPart)
 		if err != nil {
 			return err
 		}
 		j.Required = b
 	case "judge_socket", "socket", "socket_path":
-		j.Socket = unquoteYAML(valPart)
+		j.Socket = yamlutil.UnquoteYAML(valPart)
 	case "judge_timeout_ms", "timeout_ms":
-		ms, err := strconv.Atoi(unquoteYAML(valPart))
+		ms, err := strconv.Atoi(yamlutil.UnquoteYAML(valPart))
 		if err != nil {
 			return fmt.Errorf("invalid judge_timeout_ms %q: %w", valPart, err)
 		}
 		j.TimeoutMS = ms
 	case "judge_tau_low", "tau_low":
-		v, err := strconv.ParseFloat(unquoteYAML(valPart), 64)
+		v, err := strconv.ParseFloat(yamlutil.UnquoteYAML(valPart), 64)
 		if err != nil {
 			return fmt.Errorf("invalid judge_tau_low %q: %w", valPart, err)
 		}
 		j.TauLow = v
 	case "judge_tau_high", "tau_high":
-		v, err := strconv.ParseFloat(unquoteYAML(valPart), 64)
+		v, err := strconv.ParseFloat(yamlutil.UnquoteYAML(valPart), 64)
 		if err != nil {
 			return fmt.Errorf("invalid judge_tau_high %q: %w", valPart, err)
 		}
@@ -953,98 +953,4 @@ func appendListField(r *RoE, target, val string) error {
 		// Ignore unknown section lists
 	}
 	return nil
-}
-
-func stripYAMLComment(line string) string {
-	inSingle := false
-	inDouble := false
-	for i := 0; i < len(line); i++ {
-		c := line[i]
-		if c == '\'' && !inDouble {
-			inSingle = !inSingle
-		} else if c == '"' && !inSingle {
-			if i == 0 || line[i-1] != '\\' {
-				inDouble = !inDouble
-			}
-		} else if c == '#' && !inSingle && !inDouble {
-			if i == 0 || line[i-1] == ' ' || line[i-1] == '\t' {
-				return line[:i]
-			}
-		}
-	}
-	return line
-}
-
-func countLeadingSpaces(s string) int {
-	n := 0
-	for _, r := range s {
-		if r == ' ' {
-			n++
-		} else if r == '\t' {
-			n += 2
-		} else {
-			break
-		}
-	}
-	return n
-}
-
-func unquoteYAML(s string) string {
-	s = strings.TrimSpace(s)
-	if len(s) >= 2 {
-		if s[0] == '"' && s[len(s)-1] == '"' {
-			if unq, err := strconv.Unquote(s); err == nil {
-				return unq
-			}
-			return s[1 : len(s)-1]
-		}
-		if s[0] == '\'' && s[len(s)-1] == '\'' {
-			return strings.ReplaceAll(s[1:len(s)-1], "''", "'")
-		}
-	}
-	return s
-}
-
-func parseInlineList(s string) ([]string, error) {
-	s = strings.TrimSpace(s)
-	if !strings.HasPrefix(s, "[") || !strings.HasSuffix(s, "]") {
-		return nil, fmt.Errorf("expected inline list [...], got %q", s)
-	}
-	inner := strings.TrimSpace(s[1 : len(s)-1])
-	if inner == "" {
-		return nil, nil
-	}
-	var out []string
-	var cur strings.Builder
-	inSingle, inDouble := false, false
-	for i := 0; i < len(inner); i++ {
-		c := inner[i]
-		if c == '\'' && !inDouble {
-			inSingle = !inSingle
-			cur.WriteByte(c)
-		} else if c == '"' && !inSingle {
-			inDouble = !inDouble
-			cur.WriteByte(c)
-		} else if c == ',' && !inSingle && !inDouble {
-			out = append(out, unquoteYAML(cur.String()))
-			cur.Reset()
-		} else {
-			cur.WriteByte(c)
-		}
-	}
-	if strings.TrimSpace(cur.String()) != "" {
-		out = append(out, unquoteYAML(cur.String()))
-	}
-	return out, nil
-}
-
-func parseBool(s string) (bool, error) {
-	switch strings.ToLower(unquoteYAML(s)) {
-	case "true", "yes", "on":
-		return true, nil
-	case "false", "no", "off":
-		return false, nil
-	default:
-		return false, fmt.Errorf("invalid boolean %q", s)
-	}
 }

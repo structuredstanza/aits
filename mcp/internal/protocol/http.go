@@ -212,22 +212,17 @@ func NewHTTPHandler(cfg HTTPConfig, d *Dispatcher) http.Handler {
 			_ = json.Unmarshal(body, &peek)
 
 			ctx := r.Context()
-			if peek.Method == "initialize" {
-				sid, err := issuedSessions.issue()
-				if err != nil {
-					http.Error(w, `{"error":"failed to issue session"}`, http.StatusInternalServerError)
-					return
+			isInit := peek.Method == "initialize"
+			if !isInit {
+				if sessID := strings.TrimSpace(r.Header.Get("Mcp-Session-Id")); sessID != "" {
+					if !issuedSessions.touch(sessID) {
+						http.Error(w, `{"error":"unknown or expired Mcp-Session-Id"}`, http.StatusNotFound)
+						return
+					}
+					ctx = WithClientSession(ctx, "http-sess:"+sessID)
+				} else {
+					ctx = WithClientSession(ctx, httpFallbackSessionKey(r))
 				}
-				ctx = WithClientSession(ctx, "http-sess:"+sid)
-				w.Header().Set("Mcp-Session-Id", sid)
-			} else if sessID := strings.TrimSpace(r.Header.Get("Mcp-Session-Id")); sessID != "" {
-				if !issuedSessions.touch(sessID) {
-					http.Error(w, `{"error":"unknown or expired Mcp-Session-Id"}`, http.StatusNotFound)
-					return
-				}
-				ctx = WithClientSession(ctx, "http-sess:"+sessID)
-			} else {
-				ctx = WithClientSession(ctx, httpFallbackSessionKey(r))
 			}
 
 			resp := d.HandleRaw(ctx, body)
@@ -235,6 +230,14 @@ func NewHTTPHandler(cfg HTTPConfig, d *Dispatcher) http.Handler {
 				// JSON-RPC notification acknowledged per Streamable HTTP spec.
 				w.WriteHeader(http.StatusAccepted)
 				return
+			}
+			if isInit && resp.Error == nil {
+				sid, err := issuedSessions.issue()
+				if err != nil {
+					http.Error(w, `{"error":"failed to issue session"}`, http.StatusInternalServerError)
+					return
+				}
+				w.Header().Set("Mcp-Session-Id", sid)
 			}
 			writeJSON(w, http.StatusOK, resp)
 		case http.MethodDelete:

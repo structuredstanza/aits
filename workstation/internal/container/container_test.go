@@ -170,7 +170,7 @@ func TestBuildRunSpec_MountsVPNDesktopLogging(t *testing.T) {
 	if len(meta.DesktopPassword) != 16 || spec.Env["AITS_DESKTOP_PASSWORD"] != meta.DesktopPassword {
 		t.Errorf("expected 16-char desktop password in env & meta")
 	}
-	if _, hasPassLabel := spec.Labels[LabelDesktopPass]; hasPassLabel {
+	if _, hasPassLabel := spec.Labels["aits.desktop_password"]; hasPassLabel {
 		t.Errorf("desktop password must never be stored in container labels: %+v", spec.Labels)
 	}
 	if spec.Env["AITS_NOVNC_PORT"] != "6080" || spec.Env["AITS_CONTAINER_NAME"] != "acme-corp" {

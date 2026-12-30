@@ -401,3 +401,52 @@ func TestCollector_SNMPSubSecondBurstsWithEmptySocketTables(t *testing.T) {
 		t.Fatalf("after 60s expiry and counter reset, got score=%d alerts=%v, want 0, []", score, alerts)
 	}
 }
+
+func TestCollector_DomainOnlyRoELiveSocketAndExplicitOOS(t *testing.T) {
+	procRoot := t.TempDir()
+	r, err := roe.Parse([]byte(`
+engagement_name: domain-only
+posture: stealth
+in_scope:
+  - "*.acme.local"
+  - acme.local
+out_of_scope:
+  - 10.10.20.1
+  - 10.10.20.250/31
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	col := NewCollector(Config{
+		ProcRoot: procRoot,
+		RoE:      r,
+		ListContainers: func(context.Context) ([]ContainerTarget, error) {
+			return []ContainerTarget{{Name: "aits-dom", PID: 7001}}, nil
+		},
+	})
+
+	// Normal resolved target IP under domain-only RoE must NOT trigger OOS lockout.
+	writeProcNetFixture(t, procRoot, 7001, []string{
+		makeProcLine(0, ipv4ToProcHex("10.10.20.14"), 443, 0x01),
+	}, nil, nil, 0, 0)
+	col.PollOnce(context.Background())
+
+	score, alerts, oos := col.ContainerNoise("aits-dom")
+	if len(oos) != 0 {
+		t.Fatalf("domain-only RoE falsely flagged live socket as OOS: oos=%v alerts=%v score=%d", oos, alerts, score)
+	}
+
+	// Explicit out_of_scope IP/CIDR MUST still trigger OOS DENY.
+	writeProcNetFixture(t, procRoot, 7001, []string{
+		makeProcLine(0, ipv4ToProcHex("10.10.20.14"), 443, 0x01),
+		makeProcLine(1, ipv4ToProcHex("10.10.20.1"), 443, 0x01),
+		makeProcLine(2, ipv4ToProcHex("10.10.20.250"), 443, 0x01),
+	}, nil, nil, 0, 0)
+	col.PollOnce(context.Background())
+
+	score, alerts, oos = col.ContainerNoise("aits-dom")
+	if score != 95 || len(oos) != 2 || oos[0] != "10.10.20.1" || oos[1] != "10.10.20.250" {
+		t.Fatalf("expected explicit out_of_scope IPs to trigger OOS score=95, got score=%d oos=%v alerts=%v", score, oos, alerts)
+	}
+}

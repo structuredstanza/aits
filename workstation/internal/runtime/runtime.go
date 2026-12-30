@@ -118,11 +118,6 @@ func redactCLIArgsAndSecrets(args []string) ([]string, []string) {
 	return out, secrets
 }
 
-func redactCLIArgs(args []string) []string {
-	out, _ := redactCLIArgsAndSecrets(args)
-	return out
-}
-
 func (e *ExecExecutor) RunInteractive(ctx context.Context, binary string, args ...string) error {
 	cmd := exec.CommandContext(ctx, binary, args...)
 	cmd.Stdin = e.Stdin

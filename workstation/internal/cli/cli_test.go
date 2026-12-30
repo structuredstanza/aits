@@ -258,7 +258,7 @@ func TestCLI_ContainerLifecycleAndFlagsAfterName(t *testing.T) {
 	if !strings.Contains(out.String(), "http://127.0.0.1:6080/vnc.html") {
 		t.Errorf("expected desktop URL in start output:\n%s", out.String())
 	}
-	if _, hasPassLabel := rt.runSpecs[0].Labels[container.LabelDesktopPass]; hasPassLabel {
+	if _, hasPassLabel := rt.runSpecs[0].Labels["aits.desktop_password"]; hasPassLabel {
 		t.Errorf("start must not write plaintext desktop password into container labels")
 	}
 
@@ -1470,4 +1470,44 @@ func TestCLI_ExpandPathOnWorkflowFlags(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(home, "acme-out.tar.gz")); err != nil {
 		t.Fatalf("expected archive expanded into ~/acme-out.tar.gz: %v", err)
 	}
+}
+
+func runUIWithIO(
+	ctx context.Context,
+	mgr *container.Manager,
+	in io.Reader,
+	out io.Writer,
+	th tui.Theme,
+	isTTY bool,
+	cols, rows int,
+	refreshInterval time.Duration,
+	sizeFile *os.File,
+	resizeCh <-chan struct{},
+	restore func(),
+	makeRaw func() (func(), error),
+) error {
+	return runUIWithDeps(ctx, mgr, in, out, th, isTTY, cols, rows, refreshInterval, sizeFile, resizeCh, restore, makeRaw, func(c context.Context, list []runtime.ContainerInfo) UIStatus {
+		return FetchUIStatus(c, mgr.Config, list)
+	})
+}
+
+func buildUILinesWithStatus(
+	list []runtime.ContainerInfo,
+	uiStatus UIStatus,
+	cursor int,
+	offset *int,
+	showInfo bool,
+	statusMsg string,
+	cols, rows int,
+	th tui.Theme,
+) []string {
+	st := uiState{
+		cursor:    cursor,
+		offset:    *offset,
+		showInfo:  showInfo,
+		statusMsg: statusMsg,
+	}
+	lines := buildUILinesWithState(list, uiStatus, &st, cols, rows, th)
+	*offset = st.offset
+	return lines
 }

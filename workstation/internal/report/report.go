@@ -18,6 +18,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/aits/workstation/internal/closeout"
 )
 
 // Options configures engagement report and SOC deconfliction generation.
@@ -417,10 +419,29 @@ func loadSentinelEvents(logPath string) (events []sentinelEvent, valid bool, cha
 			}
 			continue
 		}
+		if err := checkNoDuplicateJSONKeysCI(line); err != nil {
+			valid = false
+			errs = append(errs, fmt.Sprintf("line %d: %v", lineNum, err))
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			continue
+		}
+
 		var ev sentinelEvent
-		if uErr := json.Unmarshal(line, &ev); uErr != nil {
+		dec := json.NewDecoder(bytes.NewReader(line))
+		dec.DisallowUnknownFields()
+		if uErr := dec.Decode(&ev); uErr != nil {
 			valid = false
 			errs = append(errs, fmt.Sprintf("line %d: invalid JSON: %v", lineNum, uErr))
+			if errors.Is(readErr, io.EOF) {
+				break
+			}
+			continue
+		}
+		if _, tErr := dec.Token(); !errors.Is(tErr, io.EOF) {
+			valid = false
+			errs = append(errs, fmt.Sprintf("line %d: trailing JSON data", lineNum))
 			if errors.Is(readErr, io.EOF) {
 				break
 			}
@@ -468,7 +489,69 @@ func loadSentinelEvents(logPath string) (events []sentinelEvent, valid bool, cha
 			break
 		}
 	}
+	if len(events) > 0 && chained == 0 {
+		valid = false
+		errs = append(errs, fmt.Sprintf("log contains %d unchained event(s) and no hash chain", len(events)))
+	}
 	return events, valid, chained, errs, nil
+}
+
+func checkNoDuplicateJSONKeysCI(line []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(line))
+	dec.UseNumber()
+	if err := checkJSONValueCI(dec); err != nil {
+		return err
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		return fmt.Errorf("unexpected trailing JSON data")
+	}
+	return nil
+}
+
+func checkJSONValueCI(dec *json.Decoder) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	d, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch d {
+	case '{':
+		seen := make(map[string]struct{})
+		for dec.More() {
+			kt, err := dec.Token()
+			if err != nil {
+				return err
+			}
+			key, ok := kt.(string)
+			if !ok {
+				return fmt.Errorf("expected object key, got %T", kt)
+			}
+			lk := strings.ToLower(key)
+			if _, dup := seen[lk]; dup {
+				return fmt.Errorf("duplicate JSON key %q", key)
+			}
+			seen[lk] = struct{}{}
+			if err := checkJSONValueCI(dec); err != nil {
+				return err
+			}
+		}
+		if end, err := dec.Token(); err != nil || end != json.Delim('}') {
+			return fmt.Errorf("expected '}'")
+		}
+	case '[':
+		for dec.More() {
+			if err := checkJSONValueCI(dec); err != nil {
+				return err
+			}
+		}
+		if end, err := dec.Token(); err != nil || end != json.Delim(']') {
+			return fmt.Errorf("expected ']'")
+		}
+	}
+	return nil
 }
 
 func computeEventHash(ev sentinelEvent) (string, error) {
@@ -482,38 +565,16 @@ func computeEventHash(ev sentinelEvent) (string, error) {
 }
 
 func loadAuditEntries(auditPath, engagement string) ([]auditEntry, error) {
-	if auditPath == "" {
-		return nil, nil
-	}
-	f, err := os.Open(auditPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("open audit log %s: %w", auditPath, err)
-	}
-	defer f.Close()
-
 	var out []auditEntry
-	sc := bufio.NewScanner(f)
-	sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
-		if len(line) == 0 {
-			continue
-		}
+	if err := closeout.ScanAuditLog(auditPath, engagement, func(line []byte) error {
 		var a auditEntry
 		if err := json.Unmarshal(line, &a); err != nil {
-			continue
+			return nil
 		}
-		if strings.EqualFold(strings.TrimSpace(a.Engagement), engagement) ||
-			strings.EqualFold(strings.TrimSpace(a.Container), engagement) ||
-			strings.EqualFold(strings.TrimSpace(a.Container), "aits-"+engagement) {
-			out = append(out, a)
-		}
-	}
-	if err := sc.Err(); err != nil {
-		return nil, fmt.Errorf("scan audit log %s: %w", auditPath, err)
+		out = append(out, a)
+		return nil
+	}); err != nil {
+		return nil, err
 	}
 	return out, nil
 }
@@ -554,16 +615,19 @@ func SanitizeCSVCell(s string) string {
 }
 
 var (
-	reAuthHeader  = regexp.MustCompile(`(?i)(Authorization:\s*(?:Bearer|Basic|Token)\s+)(\S+)`)
-	reSecretFlag  = regexp.MustCompile(`(?i)((?:^|\s)--?(?:pass(?:word)?|passwd|nt-?hash|hashes|lmhash|nthash|token|secret|api[-_]?key|access[-_]?key|auth[-_]?token)(?:=|\s+))('[^']*'|"[^"]*"|\S+)`)
-	reSlashSecret = regexp.MustCompile(`(?i)((?:^|\s)/(?:p|pass|password|pth):)('[^']*'|"[^"]*"|\S+)`)
-	reEnvSecret   = regexp.MustCompile(`(?i)(\b[A-Z0-9_]*(?:PASSWORD|PASSWD|PASS|NT_HASH|NTHASH|SECRET|TOKEN|API_KEY|APIKEY)=)('[^']*'|"[^"]*"|\S+)`)
-	reShortPass   = regexp.MustCompile(`((?:^|\s)-p\s+)('[^']*'|"[^"]*"|\S+)`)
-	rePortSpec    = regexp.MustCompile(`^[0-9,:-]+$`)
-	reShortHash   = regexp.MustCompile(`((?:^|\s)-H\s+)('?(?:[0-9a-fA-F]{16,32}:)?[0-9a-fA-F]{32}'?)`)
-	reLMNTHash    = regexp.MustCompile(`\b[0-9a-fA-F]{32}:[0-9a-fA-F]{32}\b`)
-	reUserPassAt  = regexp.MustCompile(`((?:^|[\s/])(?:[A-Za-z0-9_.-]+\\)?[A-Za-z0-9_.-]+:)([^@\s/'"]+)@`)
-	reKnownToken  = regexp.MustCompile(`\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})\b`)
+	rePEMKeyBlock  = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----`)
+	rePEMKeyHeader = regexp.MustCompile(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----`)
+	reAuthHeader   = regexp.MustCompile(`(?i)(Authorization:\s*(?:Bearer|Basic|Token)\s+)(\S+)`)
+	reSecretFlag   = regexp.MustCompile(`(?i)((?:^|\s)--?(?:pass(?:word)?|passwd|nt-?hash|hashes|lmhash|nthash|token|secret|api[-_]?key|access[-_]?key|auth[-_]?token)(?:=|\s+))('[^']*'|"[^"]*"|\S+)`)
+	reUserPassFlag = regexp.MustCompile(`((?:^|\s)(?:-u|--user|--proxy-user)(?:=|\s+))('[^']*?:[^']+'|"[^"]*?:[^"]+"|[^\s'":]*:[^\s'"]+)`)
+	reSlashSecret  = regexp.MustCompile(`(?i)((?:^|\s)/(?:p|pass|password|pth):)('[^']*'|"[^"]*"|\S+)`)
+	reEnvSecret    = regexp.MustCompile(`(?i)(\b[A-Z0-9_]*(?:PASSWORD|PASSWD|PASS|NT_HASH|NTHASH|SECRET|TOKEN|API_KEY|APIKEY)=)('[^']*'|"[^"]*"|\S+)`)
+	reShortPass    = regexp.MustCompile(`((?:^|\s)-p\s+)('[^']*'|"[^"]*"|\S+)`)
+	rePortSpec     = regexp.MustCompile(`^[0-9,:-]+$`)
+	reShortHash    = regexp.MustCompile(`((?:^|\s)-H\s+)('?(?:[0-9a-fA-F]{16,32}:)?[0-9a-fA-F]{32}'?)`)
+	reLMNTHash     = regexp.MustCompile(`\b[0-9a-fA-F]{32}:[0-9a-fA-F]{32}\b`)
+	reUserPassAt   = regexp.MustCompile(`((?:^|[\s/])(?:[A-Za-z0-9_.-]+\\)?[A-Za-z0-9_.-]+:)([^@\s/'"]+)@`)
+	reKnownToken   = regexp.MustCompile(`\b(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|A(?:KIA|SIA|IDA|ROA)[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|sk-(?:ant|or|proj)-[A-Za-z0-9_-]{16,}|sk-[A-Za-z0-9_-]{20,}|eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,})`)
 )
 
 // redactCommandSecrets scrubs inline passwords, NT/LM hashes, bearer tokens, and known
@@ -578,8 +642,11 @@ func redactCommandSecrets(cmd string, knownSecrets []string) string {
 			out = strings.ReplaceAll(out, s, "[REDACTED]")
 		}
 	}
+	out = rePEMKeyBlock.ReplaceAllString(out, "[REDACTED]")
+	out = rePEMKeyHeader.ReplaceAllString(out, "[REDACTED]")
 	out = reAuthHeader.ReplaceAllString(out, "${1}[REDACTED]")
 	out = reSecretFlag.ReplaceAllString(out, "${1}[REDACTED]")
+	out = reUserPassFlag.ReplaceAllString(out, "${1}[REDACTED]")
 	out = reSlashSecret.ReplaceAllString(out, "${1}[REDACTED]")
 	out = reEnvSecret.ReplaceAllString(out, "${1}[REDACTED]")
 	out = reShortPass.ReplaceAllStringFunc(out, func(m string) string {

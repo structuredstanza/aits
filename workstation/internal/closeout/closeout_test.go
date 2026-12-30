@@ -255,6 +255,88 @@ func TestArchive_PlainAndEncryptedWithAuditFilter(t *testing.T) {
 	if !foundNotes {
 		t.Errorf("manifest missing expected sha256 for workspace/notes.txt: %+v", mf.Files)
 	}
+
+	// Verify atomic encrypted write left no temporary files in the output directory.
+	entries, err := os.ReadDir(filepath.Dir(res.ArchivePath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".aits-") {
+			t.Errorf("leftover temp file in output dir: %s", e.Name())
+		}
+	}
+}
+
+func TestArchive_HandlesActiveShrinkingFileCleanly(t *testing.T) {
+	tmp := t.TempDir()
+	ws := filepath.Join(tmp, "workspaces", "active")
+	if err := os.MkdirAll(ws, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	activePath := filepath.Join(ws, "active.log")
+	if err := os.WriteFile(activePath, bytes.Repeat([]byte("A"), 4096), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		big := bytes.Repeat([]byte("A"), 4096)
+		small := bytes.Repeat([]byte("B"), 128)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+				if i%2 == 0 {
+					_ = os.WriteFile(activePath, big, 0o600)
+				} else {
+					_ = os.WriteFile(activePath, small, 0o600)
+				}
+			}
+		}
+	}()
+
+	var res *ArchiveResult
+	var err error
+	for i := 0; i < 5; i++ {
+		res, err = Archive(ArchiveOptions{
+			Engagement: "active",
+			BaseDir:    tmp,
+			OutputPath: filepath.Join(tmp, "active.tar.gz"),
+		})
+		if err != nil {
+			break
+		}
+	}
+	close(stop)
+	<-done
+
+	if err != nil {
+		t.Fatalf("Archive failed on active mutating/shrinking file: %v", err)
+	}
+	f, err := os.Open(res.ArchivePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	gr, err := gzip.NewReader(f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer gr.Close()
+	tr := tar.NewReader(gr)
+	for {
+		_, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			t.Fatalf("corrupt tar stream after active file mutation: %v", err)
+		}
+	}
 }
 
 func TestArchive_FailsClosedOnTamperedTraceUnlessForced(t *testing.T) {

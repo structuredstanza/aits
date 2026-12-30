@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"syscall"
 )
 
@@ -31,6 +32,117 @@ func VerifyChain(logPath string) (*VerifyResult, error) {
 	return VerifyChainWithOptions(logPath, VerifyChainOptions{})
 }
 
+// ChainState tracks incremental NDJSON hash-chain verification state across lines.
+type ChainState struct {
+	Valid       bool
+	TotalEvents int
+	HashChained int
+	PrevHash    string
+	SeenChained bool
+	SeenIDs     map[string]int
+	Errors      []string
+	LineNum     int
+}
+
+// NewChainState constructs a fresh ChainState ready for incremental verification.
+func NewChainState() *ChainState {
+	return &ChainState{
+		Valid:   true,
+		SeenIDs: make(map[string]int),
+	}
+}
+
+// FeedLine validates a single NDJSON line (trimmed or untrimmed) and updates cs.
+func (cs *ChainState) FeedLine(rawLine []byte) {
+	if cs.SeenIDs == nil {
+		cs.SeenIDs = make(map[string]int)
+	}
+	cs.LineNum++
+	line := bytes.TrimSpace(rawLine)
+	if len(line) == 0 {
+		return
+	}
+
+	if err := checkNoDuplicateJSONKeys(line); err != nil {
+		cs.Valid = false
+		cs.Errors = append(cs.Errors, fmt.Sprintf("line %d: %v", cs.LineNum, err))
+		return
+	}
+
+	var ev Event
+	dec := json.NewDecoder(bytes.NewReader(line))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&ev); err != nil {
+		cs.Valid = false
+		cs.Errors = append(cs.Errors, fmt.Sprintf("line %d: invalid JSON: %v", cs.LineNum, err))
+		return
+	}
+	if _, err := dec.Token(); !errors.Is(err, io.EOF) {
+		cs.Valid = false
+		cs.Errors = append(cs.Errors, fmt.Sprintf("line %d: trailing JSON data", cs.LineNum))
+		return
+	}
+
+	cs.TotalEvents++
+
+	if ev.EventID == "" {
+		cs.Valid = false
+		cs.Errors = append(cs.Errors, fmt.Sprintf("line %d: missing event_id", cs.LineNum))
+	} else if firstLine, dup := cs.SeenIDs[ev.EventID]; dup {
+		cs.Valid = false
+		cs.Errors = append(cs.Errors, fmt.Sprintf("line %d: duplicate event_id %q (first seen on line %d)", cs.LineNum, ev.EventID, firstLine))
+	} else {
+		cs.SeenIDs[ev.EventID] = cs.LineNum
+	}
+
+	if ev.EventHash != "" {
+		cs.HashChained++
+		if !cs.SeenChained && cs.TotalEvents > 1 {
+			cs.Valid = false
+			cs.Errors = append(cs.Errors, fmt.Sprintf("line %d: unchained prefix precedes hash-chained event", cs.LineNum))
+		} else if ev.PrevEventHash != cs.PrevHash {
+			cs.Valid = false
+			cs.Errors = append(cs.Errors, fmt.Sprintf("line %d: hash chain break (prev_event_hash=%q, expected=%q)", cs.LineNum, ev.PrevEventHash, cs.PrevHash))
+		}
+
+		expected, err := ComputeHash(&ev)
+		if err != nil {
+			cs.Valid = false
+			cs.Errors = append(cs.Errors, fmt.Sprintf("line %d: compute hash failed: %v", cs.LineNum, err))
+		} else if ev.EventHash != expected {
+			cs.Valid = false
+			cs.Errors = append(cs.Errors, fmt.Sprintf("line %d: tampered event_hash (got=%q, expected=%q)", cs.LineNum, ev.EventHash, expected))
+		}
+
+		cs.SeenChained = true
+		cs.PrevHash = ev.EventHash
+	} else {
+		if cs.SeenChained {
+			cs.Valid = false
+			cs.Errors = append(cs.Errors, fmt.Sprintf("line %d: missing event_hash in hash-chained log", cs.LineNum))
+		} else if ev.PrevEventHash != "" {
+			cs.Valid = false
+			cs.Errors = append(cs.Errors, fmt.Sprintf("line %d: prev_event_hash set without event_hash", cs.LineNum))
+		}
+		cs.PrevHash = ""
+	}
+}
+
+// Result returns a VerifyResult snapshot from the current ChainState.
+func (cs *ChainState) Result(opts VerifyChainOptions) *VerifyResult {
+	res := &VerifyResult{
+		TotalEvents: cs.TotalEvents,
+		HashChained: cs.HashChained,
+		Valid:       cs.Valid,
+		Errors:      append([]string(nil), cs.Errors...),
+	}
+	if !opts.AllowUnchained && res.TotalEvents > 0 && res.HashChained == 0 {
+		res.Valid = false
+		res.Errors = append(res.Errors, fmt.Sprintf("log contains %d unchained event(s) and no hash chain", res.TotalEvents))
+	}
+	return res
+}
+
 // VerifyChainWithOptions validates logPath with configurable unchained handling.
 func VerifyChainWithOptions(logPath string, opts VerifyChainOptions) (*VerifyResult, error) {
 	f, err := os.Open(logPath)
@@ -44,14 +156,9 @@ func VerifyChainWithOptions(logPath string, opts VerifyChainOptions) (*VerifyRes
 	}
 	defer syscall.Flock(int(f.Fd()), syscall.LOCK_UN)
 
-	res := &VerifyResult{Valid: true}
-	seenIDs := make(map[string]int)
-	var prevHash string
-	var seenChained bool
-
+	cs := NewChainState()
 	reader := bufio.NewReaderSize(f, 64*1024)
 
-	lineNum := 0
 	for {
 		rawLine, readErr := reader.ReadBytes('\n')
 		if readErr != nil && !errors.Is(readErr, io.EOF) {
@@ -60,98 +167,13 @@ func VerifyChainWithOptions(logPath string, opts VerifyChainOptions) (*VerifyRes
 		if len(rawLine) == 0 && errors.Is(readErr, io.EOF) {
 			break
 		}
-		lineNum++
-		line := bytes.TrimSpace(rawLine)
-		if len(line) == 0 {
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			continue
-		}
-
-		if err := checkNoDuplicateJSONKeys(line); err != nil {
-			res.Valid = false
-			res.Errors = append(res.Errors, fmt.Sprintf("line %d: %v", lineNum, err))
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			continue
-		}
-
-		var ev Event
-		dec := json.NewDecoder(bytes.NewReader(line))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(&ev); err != nil {
-			res.Valid = false
-			res.Errors = append(res.Errors, fmt.Sprintf("line %d: invalid JSON: %v", lineNum, err))
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			continue
-		}
-		if _, err := dec.Token(); !errors.Is(err, io.EOF) {
-			res.Valid = false
-			res.Errors = append(res.Errors, fmt.Sprintf("line %d: trailing JSON data", lineNum))
-			if errors.Is(readErr, io.EOF) {
-				break
-			}
-			continue
-		}
-
-		res.TotalEvents++
-
-		if ev.EventID == "" {
-			res.Valid = false
-			res.Errors = append(res.Errors, fmt.Sprintf("line %d: missing event_id", lineNum))
-		} else if firstLine, dup := seenIDs[ev.EventID]; dup {
-			res.Valid = false
-			res.Errors = append(res.Errors, fmt.Sprintf("line %d: duplicate event_id %q (first seen on line %d)", lineNum, ev.EventID, firstLine))
-		} else {
-			seenIDs[ev.EventID] = lineNum
-		}
-
-		if ev.EventHash != "" {
-			res.HashChained++
-			if !seenChained && res.TotalEvents > 1 {
-				res.Valid = false
-				res.Errors = append(res.Errors, fmt.Sprintf("line %d: unchained prefix precedes hash-chained event", lineNum))
-			} else if ev.PrevEventHash != prevHash {
-				res.Valid = false
-				res.Errors = append(res.Errors, fmt.Sprintf("line %d: hash chain break (prev_event_hash=%q, expected=%q)", lineNum, ev.PrevEventHash, prevHash))
-			}
-
-			expected, err := ComputeHash(&ev)
-			if err != nil {
-				res.Valid = false
-				res.Errors = append(res.Errors, fmt.Sprintf("line %d: compute hash failed: %v", lineNum, err))
-			} else if ev.EventHash != expected {
-				res.Valid = false
-				res.Errors = append(res.Errors, fmt.Sprintf("line %d: tampered event_hash (got=%q, expected=%q)", lineNum, ev.EventHash, expected))
-			}
-
-			seenChained = true
-			prevHash = ev.EventHash
-		} else {
-			if seenChained {
-				res.Valid = false
-				res.Errors = append(res.Errors, fmt.Sprintf("line %d: missing event_hash in hash-chained log", lineNum))
-			} else if ev.PrevEventHash != "" {
-				res.Valid = false
-				res.Errors = append(res.Errors, fmt.Sprintf("line %d: prev_event_hash set without event_hash", lineNum))
-			}
-			prevHash = ""
-		}
+		cs.FeedLine(rawLine)
 		if errors.Is(readErr, io.EOF) {
 			break
 		}
 	}
 
-	if !opts.AllowUnchained && res.TotalEvents > 0 && res.HashChained == 0 {
-		res.Valid = false
-		res.Errors = append(res.Errors, fmt.Sprintf("log contains %d unchained event(s) and no hash chain", res.TotalEvents))
-	}
-
-	return res, nil
+	return cs.Result(opts), nil
 }
 
 func checkNoDuplicateJSONKeys(line []byte) error {
@@ -187,10 +209,11 @@ func checkJSONValue(dec *json.Decoder) error {
 			if !ok {
 				return fmt.Errorf("expected object key, got %T", kt)
 			}
-			if _, dup := seen[key]; dup {
+			normKey := strings.ToLower(key)
+			if _, dup := seen[normKey]; dup {
 				return fmt.Errorf("duplicate JSON key %q", key)
 			}
-			seen[key] = struct{}{}
+			seen[normKey] = struct{}{}
 			if err := checkJSONValue(dec); err != nil {
 				return err
 			}

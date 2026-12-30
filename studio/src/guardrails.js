@@ -73,6 +73,31 @@ const HARD_SAFETY_FLOOR = [
     id: 'destructive-redirect-raw-disk',
     pattern: />\s*\/dev\/(?:sd|nvme|vd|hd|xvd|mmcblk|dm-|mapper\/)\S*/i,
     reason: 'Blocked by hard safety floor: redirecting output to raw block device is prohibited.'
+  },
+  {
+    id: 'host-escape-unshare',
+    pattern: /\bunshare\b/i,
+    reason: 'Blocked by hard safety floor: unshare namespace manipulation is prohibited.'
+  },
+  {
+    id: 'host-escape-chroot-host',
+    pattern: /\bchroot\s+\/host(?:\/|\b)/i,
+    reason: 'Blocked by hard safety floor: chroot /host container escape is prohibited.'
+  },
+  {
+    id: 'destructive-sysrq-trigger',
+    pattern: /\/proc\/sysrq-trigger\b/i,
+    reason: 'Blocked by hard safety floor: writing to /proc/sysrq-trigger is prohibited.'
+  },
+  {
+    id: 'host-escape-cgroups-release-agent',
+    pattern: /\b(?:release_agent|notify_on_release)\b/i,
+    reason: 'Blocked by hard safety floor: cgroup release_agent/notify_on_release escape is prohibited.'
+  },
+  {
+    id: 'destructive-wipefs-shred',
+    pattern: /\b(?:wipefs|shred)\b/i,
+    reason: 'Blocked by hard safety floor: wipefs/shred destructive wipe is prohibited.'
   }
 ];
 
@@ -567,7 +592,7 @@ async function evaluateCommandWithOracle({
   mode = MODES.ASK,
   scope = {},
   container = '',
-  tool = '',
+  tool = 'exec_command',
   targetHosts,
   agentId,
   taintIds,
@@ -611,7 +636,7 @@ async function evaluateCommandWithOracle({
       caller: 'aits-bench',
       container: container || '',
       command: String(command).trim(),
-      tool: tool || '',
+      tool: tool || 'exec_command',
       target_hosts: Array.isArray(targetHosts) ? targetHosts : extractTargets(String(command)),
       mode
     };
@@ -705,7 +730,6 @@ async function evaluateCommandWithOracle({
 
 module.exports = {
   MODES,
-  extractTargets,
   evaluateCommand,
   evaluateCommandWithOracle
 };

@@ -11,6 +11,7 @@ import (
 
 	"github.com/aits/opsec/internal/kb"
 	"github.com/aits/opsec/internal/roe"
+	"github.com/aits/opsec/internal/yamlutil"
 )
 
 // LintFinding represents a single static OPSEC/safety finding in a script or workflow.
@@ -294,7 +295,7 @@ func extractYAMLCommands(content string) []extractedCommand {
 			continue
 		}
 
-		indent := countLeadingSpaces(raw)
+		indent := yamlutil.CountLeadingSpaces(raw)
 		if inBlock {
 			if indent > blockIndent {
 				if cmd, ok := lc.feed(lineNum, trimmed); ok {
@@ -330,7 +331,7 @@ func extractYAMLCommands(content string) []extractedCommand {
 			continue
 		}
 
-		cmd := unquoteYAMLLine(rest)
+		cmd := yamlutil.UnquoteYAML(rest)
 		if cmd != "" {
 			out = append(out, extractedCommand{line: lineNum, cmd: cmd})
 		}
@@ -361,30 +362,6 @@ func isYAMLBlockScalarHeader(s string) bool {
 		}
 	}
 	return true
-}
-
-func countLeadingSpaces(s string) int {
-	n := 0
-	for _, ch := range s {
-		if ch == ' ' {
-			n++
-		} else if ch == '\t' {
-			n += 2
-		} else {
-			break
-		}
-	}
-	return n
-}
-
-func unquoteYAMLLine(s string) string {
-	s = strings.TrimSpace(s)
-	if len(s) >= 2 {
-		if (s[0] == '"' && s[len(s)-1] == '"') || (s[0] == '\'' && s[len(s)-1] == '\'') {
-			return s[1 : len(s)-1]
-		}
-	}
-	return s
 }
 
 // ToSARIF converts a LintReport into a valid SARIF v2.1.0 document.

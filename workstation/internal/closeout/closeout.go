@@ -411,10 +411,14 @@ func Archive(opts ArchiveOptions) (*ArchiveResult, error) {
 		return hex.EncodeToString(sum[:]), nil
 	}
 
+	const maxBufferedFileSize = 32 << 20
 	for _, s := range sources {
 		if s.hostPath != "" {
 			f, err := os.Open(s.hostPath)
 			if err != nil {
+				if os.IsNotExist(err) {
+					continue
+				}
 				_ = tw.Close()
 				_ = gw.Close()
 				_ = tmpFile.Close()
@@ -432,15 +436,39 @@ func Archive(opts ArchiveOptions) (*ArchiveResult, error) {
 				_ = f.Close()
 				continue
 			}
-			mode := s.mode
+			mode := int64(fi.Mode().Perm())
 			if mode == 0 {
 				mode = 0o600
+			}
+			modTime := fi.ModTime().UTC()
+			if fi.Size() <= maxBufferedFileSize {
+				data, readErr := io.ReadAll(f)
+				_ = f.Close()
+				if readErr != nil {
+					_ = tw.Close()
+					_ = gw.Close()
+					_ = tmpFile.Close()
+					return nil, fmt.Errorf("read %s: %w", s.hostPath, readErr)
+				}
+				hashHex, err := writeBytesEntry(s.tarPath, data, mode, modTime)
+				if err != nil {
+					_ = tw.Close()
+					_ = gw.Close()
+					_ = tmpFile.Close()
+					return nil, fmt.Errorf("write tar entry %s: %w", s.tarPath, err)
+				}
+				manifest.Files = append(manifest.Files, ManifestFile{
+					Path:   s.tarPath,
+					Size:   int64(len(data)),
+					SHA256: hashHex,
+				})
+				continue
 			}
 			hdr := &tar.Header{
 				Name:    s.tarPath,
 				Mode:    mode,
 				Size:    fi.Size(),
-				ModTime: fi.ModTime().UTC(),
+				ModTime: modTime,
 			}
 			if err := tw.WriteHeader(hdr); err != nil {
 				_ = f.Close()
@@ -450,13 +478,34 @@ func Archive(opts ArchiveOptions) (*ArchiveResult, error) {
 				return nil, fmt.Errorf("write tar header %s: %w", s.tarPath, err)
 			}
 			h := sha256.New()
-			written, copyErr := io.CopyN(io.MultiWriter(tw, h), f, fi.Size())
+			mw := io.MultiWriter(tw, h)
+			written, copyErr := io.CopyN(mw, f, fi.Size())
 			_ = f.Close()
 			if copyErr != nil {
-				_ = tw.Close()
-				_ = gw.Close()
-				_ = tmpFile.Close()
-				return nil, fmt.Errorf("stream tar entry %s: %w", s.tarPath, copyErr)
+				if errors.Is(copyErr, io.EOF) && written < fi.Size() {
+					// File shrank during read; zero-pad remaining header bytes so the tar archive stays valid.
+					var zeroBuf [32 * 1024]byte
+					rem := fi.Size() - written
+					for rem > 0 {
+						n := int64(len(zeroBuf))
+						if rem < n {
+							n = rem
+						}
+						if _, wErr := mw.Write(zeroBuf[:n]); wErr != nil {
+							_ = tw.Close()
+							_ = gw.Close()
+							_ = tmpFile.Close()
+							return nil, fmt.Errorf("pad tar entry %s: %w", s.tarPath, wErr)
+						}
+						written += n
+						rem -= n
+					}
+				} else {
+					_ = tw.Close()
+					_ = gw.Close()
+					_ = tmpFile.Close()
+					return nil, fmt.Errorf("stream tar entry %s: %w", s.tarPath, copyErr)
+				}
 			}
 			manifest.Files = append(manifest.Files, ManifestFile{
 				Path:   s.tarPath,
@@ -519,9 +568,36 @@ func Archive(opts ArchiveOptions) (*ArchiveResult, error) {
 		if err != nil {
 			return nil, fmt.Errorf("encrypt archive: %w", err)
 		}
-		if err := os.WriteFile(outPath, enc, 0o600); err != nil {
-			return nil, fmt.Errorf("write archive %s: %w", outPath, err)
+		encTmp, err := os.CreateTemp(filepath.Dir(outPath), ".aits-closeout-*.tmp")
+		if err != nil {
+			return nil, fmt.Errorf("create temp encrypted archive: %w", err)
 		}
+		encTmpPath := encTmp.Name()
+		keepEncTmp := false
+		defer func() {
+			if !keepEncTmp {
+				_ = os.Remove(encTmpPath)
+			}
+		}()
+		if err := encTmp.Chmod(0o600); err != nil {
+			_ = encTmp.Close()
+			return nil, fmt.Errorf("chmod temp encrypted archive: %w", err)
+		}
+		if _, err := encTmp.Write(enc); err != nil {
+			_ = encTmp.Close()
+			return nil, fmt.Errorf("write temp encrypted archive: %w", err)
+		}
+		if err := encTmp.Sync(); err != nil {
+			_ = encTmp.Close()
+			return nil, fmt.Errorf("sync temp encrypted archive: %w", err)
+		}
+		if err := encTmp.Close(); err != nil {
+			return nil, fmt.Errorf("close temp encrypted archive: %w", err)
+		}
+		if err := os.Rename(encTmpPath, outPath); err != nil {
+			return nil, fmt.Errorf("finalize archive %s: %w", outPath, err)
+		}
+		keepEncTmp = true
 	} else {
 		if err := os.Rename(tmpPath, outPath); err != nil {
 			return nil, fmt.Errorf("finalize archive %s: %w", outPath, err)
@@ -575,16 +651,32 @@ func verifySentinelTrace(sentEngDir, traceBin string, force bool) (status, errMs
 }
 
 func filterAuditLog(auditPath, engagement string) ([]byte, error) {
+	var out bytes.Buffer
+	if err := ScanAuditLog(auditPath, engagement, func(line []byte) error {
+		out.Write(line)
+		out.WriteByte('\n')
+		return nil
+	}); err != nil {
+		return nil, err
+	}
+	return out.Bytes(), nil
+}
+
+// ScanAuditLog streams an opsec-audit.ndjson file and invokes fn for each valid
+// JSON line belonging to engagement.
+func ScanAuditLog(auditPath, engagement string, fn func(line []byte) error) error {
+	if auditPath == "" {
+		return nil
+	}
 	f, err := os.Open(auditPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil
+			return nil
 		}
-		return nil, fmt.Errorf("open audit log %s: %w", auditPath, err)
+		return fmt.Errorf("open audit log %s: %w", auditPath, err)
 	}
 	defer f.Close()
 
-	var out bytes.Buffer
 	sc := bufio.NewScanner(f)
 	sc.Buffer(make([]byte, 0, 64*1024), 4<<20)
 	for sc.Scan() {
@@ -599,18 +691,21 @@ func filterAuditLog(auditPath, engagement string) ([]byte, error) {
 		if err := json.Unmarshal(line, &meta); err != nil {
 			continue
 		}
-		if matchesEngagement(meta.Container, meta.Engagement, engagement) {
-			out.Write(line)
-			out.WriteByte('\n')
+		if MatchesEngagement(meta.Container, meta.Engagement, engagement) {
+			if err := fn(line); err != nil {
+				return err
+			}
 		}
 	}
 	if err := sc.Err(); err != nil {
-		return nil, fmt.Errorf("scan audit log %s: %w", auditPath, err)
+		return fmt.Errorf("scan audit log %s: %w", auditPath, err)
 	}
-	return out.Bytes(), nil
+	return nil
 }
 
-func matchesEngagement(containerName, engField, engagement string) bool {
+// MatchesEngagement reports whether an audit record's container or engagement
+// metadata belongs to the named engagement.
+func MatchesEngagement(containerName, engField, engagement string) bool {
 	if strings.EqualFold(strings.TrimSpace(engField), engagement) {
 		return true
 	}

@@ -1202,6 +1202,7 @@ require_vpn: false
 		"nmap -sT -p 80,443 10.10.20.14",
 		"curl https://10.10.20.14:443/health",
 		"ps -p 1234",
+		`sh -c "nmap -sT -p 80 10.10.20.14"`,
 	}
 	for _, cmd := range allowed {
 		if resp := ev.Evaluate(Request{Caller: "cli", Command: cmd}); resp.Verdict != VerdictAllow {
@@ -1212,7 +1213,14 @@ require_vpn: false
 	denied := []string{
 		"nmap -sT -p 22 10.10.20.14",
 		"nmap -sT -p- 10.10.20.14",
+		"nmap -sT -p - 10.10.20.14",
+		"nmap -sT -p 0-65535 10.10.20.14",
+		"nmap -sT -p 80- 10.10.20.14",
+		"nmap -sT -p -100 10.10.20.14",
 		"nmap -sT -p 80-443 10.10.20.14",
+		`sh -c "nmap -p 4444 10.10.20.14"`,
+		`bash -lc 'nmap -p 4444 10.10.20.14'`,
+		`echo $(nmap -p 4444 10.10.20.14)`,
 		"curl http://10.10.20.14:8443/api",
 	}
 	for _, cmd := range denied {
@@ -1279,5 +1287,28 @@ steps:
 	if !sawSH || !sawRM || !sawNXC || !sawSecrets || !sawWMI {
 		t.Fatalf("missing expected findings: sh=%v rm=%v nxc=%v secrets=%v wmi=%v; findings=%+v",
 			sawSH, sawRM, sawNXC, sawSecrets, sawWMI, report.Findings)
+	}
+}
+
+func TestEvaluate_HardSafetyFloorParityAndNormalization(t *testing.T) {
+	ev := testEvaluator(t, true)
+	dangerous := []string{
+		"unshare -r",
+		"chroot /host",
+		`> "/dev/sda"`,
+		"rm \\\n -rf /",
+		"cat /proc/1/root/etc/shadow",
+		"ls /proc/1/ns/mnt",
+		"echo c > /proc/sysrq-trigger",
+		"echo /tmp/x > /sys/fs/cgroup/rdma/release_agent",
+		"echo 1 > /sys/fs/cgroup/notify_on_release",
+		"wipefs -a /dev/xvda",
+		"shred -n 1 /dev/mmcblk0",
+	}
+	for _, cmd := range dangerous {
+		resp := ev.Evaluate(Request{Caller: "agent", Command: cmd})
+		if resp.Verdict != VerdictDeny || !strings.Contains(resp.Reason, "hard safety floor") {
+			t.Errorf("expected hard safety floor DENY for %q, got %s (%s)", cmd, resp.Verdict, resp.Reason)
+		}
 	}
 }

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1113,5 +1114,139 @@ _aits_sentinel_prompt_command
 	}
 	if strings.Contains(string(captured), "--triggers") {
 		t.Fatalf("expected AITS_SENTINEL_TRIGGERS=none to disable --triggers, got:\n%s", string(captured))
+	}
+}
+
+func TestTUIIncrementalTailVerificationTruncateAndInMemoryFilter(t *testing.T) {
+	tmp := t.TempDir()
+	logPath := filepath.Join(tmp, "logs.json")
+
+	appendCmd := func(rawCmd string, exitCode int) {
+		var out, errBuf bytes.Buffer
+		if code := run([]string{
+			"record",
+			"--raw", rawCmd,
+			"--exit-code", fmt.Sprintf("%d", exitCode),
+			"--container", "box-tail",
+			"--log-file", logPath,
+			"--hash-chain",
+		}, &out, &errBuf); code != 0 {
+			t.Fatalf("record %q failed: code=%d err=%s", rawCmd, code, errBuf.String())
+		}
+	}
+
+	// 1. Initial load of 2 events.
+	appendCmd("nmap 10.0.0.1", 0)
+	appendCmd("id", 0)
+
+	st := &tuiState{logFile: logPath, followTail: true}
+	st.reload(true)
+	if len(st.allEvents) != 2 || len(st.events) != 2 {
+		t.Fatalf("expected 2 initial events, got all=%d visible=%d", len(st.allEvents), len(st.events))
+	}
+	if !st.chainValid || st.chainTotal != 2 || st.chainHashed != 2 || st.verifyRes == nil || !st.verifyRes.Valid {
+		t.Fatalf("expected valid 2-event incremental chain, got valid=%v total=%d hashed=%d res=%+v", st.chainValid, st.chainTotal, st.chainHashed, st.verifyRes)
+	}
+	initialOffset := st.lastOffset
+	if initialOffset <= 0 {
+		t.Fatalf("expected positive lastOffset after initial load, got %d", initialOffset)
+	}
+
+	// Unchanged file -> reloadIfChanged returns false.
+	if st.reloadIfChanged() {
+		t.Fatal("expected reloadIfChanged=false when file is unchanged")
+	}
+
+	// 2. Append 2 more events to the same file -> incremental tail-read & verification.
+	appendCmd("curl http://10.0.0.1/fail", 22)
+	appendCmd("whoami", 0)
+
+	if !st.reloadIfChanged() {
+		t.Fatal("expected reloadIfChanged=true after append")
+	}
+	if len(st.allEvents) != 4 || len(st.events) != 4 {
+		t.Fatalf("expected 4 events after incremental append, got all=%d visible=%d", len(st.allEvents), len(st.events))
+	}
+	if st.lastOffset <= initialOffset {
+		t.Fatalf("expected lastOffset to advance past %d, got %d", initialOffset, st.lastOffset)
+	}
+	if !st.chainValid || st.chainTotal != 4 || st.chainHashed != 4 || st.verifyRes == nil || !st.verifyRes.Valid {
+		t.Fatalf("expected valid 4-event chain after incremental tail, got valid=%v total=%d hashed=%d res=%+v", st.chainValid, st.chainTotal, st.chainHashed, st.verifyRes)
+	}
+
+	// 3. In-memory filtering ('e', '/', 'c') must NOT re-read disk (prove by removing logPath temporarily).
+	savedBytes, err := os.ReadFile(logPath)
+	if err != nil {
+		t.Fatalf("read logPath: %v", err)
+	}
+	if err := os.Remove(logPath); err != nil {
+		t.Fatalf("remove logPath: %v", err)
+	}
+
+	// Toggle 'e' (nonZeroOnly) -> 1 event ("curl http://10.0.0.1/fail").
+	st.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'e'}, 10)
+	if len(st.events) != 1 || st.events[0].ExitCode != 22 {
+		t.Fatalf("expected 1 non-zero event from in-memory 'e' toggle, got %+v", st.events)
+	}
+
+	// Clear with 'c' -> restores all 4 events without touching disk.
+	st.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'c'}, 10)
+	if len(st.events) != 4 {
+		t.Fatalf("expected 4 events restored from in-memory 'c', got %d", len(st.events))
+	}
+
+	// Filter with '/' -> "whoami" -> 1 event without touching disk.
+	st.handleKey(tui.Key{Kind: tui.KeyRune, Rune: '/'}, 10)
+	for _, r := range "whoami" {
+		st.handleKey(tui.Key{Kind: tui.KeyRune, Rune: r}, 10)
+	}
+	st.handleKey(tui.Key{Kind: tui.KeyEnter}, 10)
+	if len(st.events) != 1 || st.events[0].RawCommand != "whoami" {
+		t.Fatalf("expected 1 event matching 'whoami' in memory, got %+v", st.events)
+	}
+
+	// Clear with Esc (since filter active and detail closed? wait: Esc quits if no detail; 'c' clears).
+	st.handleKey(tui.Key{Kind: tui.KeyRune, Rune: 'c'}, 10)
+	if len(st.events) != 4 {
+		t.Fatalf("expected 4 events after clearing '/' filter, got %d", len(st.events))
+	}
+
+	// 4. Incremental detection of tampered/duplicate-key line appended to same file.
+	if err := os.WriteFile(logPath, savedBytes, 0o640); err != nil {
+		t.Fatalf("restore logPath: %v", err)
+	}
+	// Reset stat to restored file and reload once, then append a case-insensitive duplicate-key tampered event.
+	st.reload(true)
+	lines := strings.Split(strings.TrimSpace(string(savedBytes)), "\n")
+	tamperedLine := strings.TrimSuffix(lines[0], "}") + `,"RAW_COMMAND":"evil"}` + "\n"
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o640)
+	if err != nil {
+		t.Fatalf("open for append: %v", err)
+	}
+	if _, err := f.WriteString(tamperedLine); err != nil {
+		t.Fatalf("append tampered line: %v", err)
+	}
+	_ = f.Close()
+
+	if !st.reloadIfChanged() {
+		t.Fatal("expected reloadIfChanged=true after appending tampered line")
+	}
+	if st.chainValid || st.verifyRes == nil || st.verifyRes.Valid {
+		t.Fatalf("expected incremental chain verification to fail on appended duplicate-key line, got valid=%v res=%+v", st.chainValid, st.verifyRes)
+	}
+
+	// 5. Truncation / replacement recovery: truncate file to a smaller valid 1-event log.
+	if err := os.Truncate(logPath, 0); err != nil {
+		t.Fatalf("truncate logPath: %v", err)
+	}
+	appendCmd("post-truncate-cmd", 0)
+	if !st.reloadIfChanged() {
+		t.Fatal("expected reloadIfChanged=true after truncation")
+	}
+	if len(st.allEvents) != 1 || st.allEvents[0].RawCommand != "post-truncate-cmd" {
+		t.Fatalf("expected truncation recovery to 1 event, got %+v", st.allEvents)
+	}
+	if !st.chainValid || st.chainTotal != 1 || st.chainHashed != 1 || st.verifyRes == nil || !st.verifyRes.Valid {
+		t.Fatalf("expected valid 1-event chain after truncation recovery, got valid=%v total=%d hashed=%d res=%+v", st.chainValid, st.chainTotal, st.chainHashed, st.verifyRes)
 	}
 }

@@ -16,6 +16,7 @@ import (
 const (
 	maxTaintRecordsPerAgent = 64
 	maxTrackedAgents        = 64
+	maxTrackedSessions      = 256
 
 	// DefaultTaintTTL is the maximum age of persisted taint records retained across restarts.
 	DefaultTaintTTL = 24 * time.Hour
@@ -50,13 +51,16 @@ func ComputeTaintID(container, tool, output string) string {
 type TaintTracker struct {
 	mu              sync.RWMutex
 	persistPath     string
+	lastPersistErr  error
 	records         map[string][]TaintRecord
 	agentOrder      []string
 	sessionRecords  []TaintRecord
 	overflowRecords []TaintRecord
+	evictedAgents   map[string]bool
 	sessions        map[string][]TaintRecord
 	sessionOrder    []string
 	sessionOverflow []TaintRecord
+	evictedSessions map[string]bool
 }
 
 type persistedTaintState struct {
@@ -64,16 +68,20 @@ type persistedTaintState struct {
 	AgentOrder      []string                 `json:"agent_order,omitempty"`
 	SessionRecords  []TaintRecord            `json:"session_records,omitempty"`
 	OverflowRecords []TaintRecord            `json:"overflow_records,omitempty"`
+	EvictedAgents   map[string]bool          `json:"evicted_agents,omitempty"`
 	Sessions        map[string][]TaintRecord `json:"sessions,omitempty"`
 	SessionOrder    []string                 `json:"session_order,omitempty"`
 	SessionOverflow []TaintRecord            `json:"session_overflow,omitempty"`
+	EvictedSessions map[string]bool          `json:"evicted_sessions,omitempty"`
 }
 
 // NewTaintTracker constructs an empty session taint tracker.
 func NewTaintTracker() *TaintTracker {
 	return &TaintTracker{
-		records:  make(map[string][]TaintRecord),
-		sessions: make(map[string][]TaintRecord),
+		records:         make(map[string][]TaintRecord),
+		evictedAgents:   make(map[string]bool),
+		sessions:        make(map[string][]TaintRecord),
+		evictedSessions: make(map[string]bool),
 	}
 }
 
@@ -87,9 +95,11 @@ func NewPersistentTaintTracker(path string) (*TaintTracker, error) {
 	path = ExpandHomePath(path)
 
 	t := &TaintTracker{
-		persistPath: path,
-		records:     make(map[string][]TaintRecord),
-		sessions:    make(map[string][]TaintRecord),
+		persistPath:     path,
+		records:         make(map[string][]TaintRecord),
+		evictedAgents:   make(map[string]bool),
+		sessions:        make(map[string][]TaintRecord),
+		evictedSessions: make(map[string]bool),
 	}
 
 	data, err := os.ReadFile(path)
@@ -111,6 +121,20 @@ func NewPersistentTaintTracker(path string) (*TaintTracker, error) {
 	t.sessionRecords = pruneRecords(state.SessionRecords, cutoff)
 	t.overflowRecords = pruneRecords(state.OverflowRecords, cutoff)
 	t.sessionOverflow = pruneRecords(state.SessionOverflow, cutoff)
+	if len(t.overflowRecords) > 0 {
+		for k, v := range state.EvictedAgents {
+			if v {
+				t.evictedAgents[k] = true
+			}
+		}
+	}
+	if len(t.sessionOverflow) > 0 {
+		for k, v := range state.EvictedSessions {
+			if v {
+				t.evictedSessions[k] = true
+			}
+		}
+	}
 	return t, nil
 }
 
@@ -165,9 +189,11 @@ func (t *TaintTracker) persistLocked() error {
 		AgentOrder:      t.agentOrder,
 		SessionRecords:  t.sessionRecords,
 		OverflowRecords: t.overflowRecords,
+		EvictedAgents:   t.evictedAgents,
 		Sessions:        t.sessions,
 		SessionOrder:    t.sessionOrder,
 		SessionOverflow: t.sessionOverflow,
+		EvictedSessions: t.evictedSessions,
 	}
 	data, err := json.Marshal(state)
 	if err != nil {
@@ -214,11 +240,11 @@ func (t *TaintTracker) persistLocked() error {
 	return nil
 }
 
-func recordBoundedLRU(m map[string][]TaintRecord, order *[]string, overflow *[]TaintRecord, key string, rec TaintRecord) {
+func recordBoundedLRU(m map[string][]TaintRecord, order *[]string, overflow *[]TaintRecord, evictedSet map[string]bool, maxKeys int, key string, rec TaintRecord) {
 	if _, exists := m[key]; exists {
 		*order = touchLRU(*order, key)
 	} else {
-		for len(m) >= maxTrackedAgents && len(*order) > 0 {
+		for len(m) >= maxKeys && len(*order) > 0 {
 			evictIdx := 0
 			for i, candidate := range *order {
 				if len(m[candidate]) == 0 {
@@ -231,6 +257,9 @@ func recordBoundedLRU(m map[string][]TaintRecord, order *[]string, overflow *[]T
 			if evicted := m[victim]; len(evicted) > 0 {
 				for _, er := range evicted {
 					*overflow = appendCapped(*overflow, er, maxTaintRecordsPerAgent)
+				}
+				if evictedSet != nil {
+					evictedSet[victim] = true
 				}
 			}
 			delete(m, victim)
@@ -251,9 +280,33 @@ func touchLRU(order []string, key string) []string {
 	return append(order, key)
 }
 
-// Record stores a taint observation for agentID, evicting the oldest record if over the per-agent cap
-// and evicting the least-recently-used agent if over the distinct-agent cap.
-func (t *TaintTracker) Record(agentID, container, tool, output, screenStatus string) TaintRecord {
+func (t *TaintTracker) recordLocked(norm string, rec TaintRecord) {
+	if t.records == nil {
+		t.records = make(map[string][]TaintRecord)
+	}
+	if t.evictedAgents == nil {
+		t.evictedAgents = make(map[string]bool)
+	}
+	recordBoundedLRU(t.records, &t.agentOrder, &t.overflowRecords, t.evictedAgents, maxTrackedAgents, norm, rec)
+	t.sessionRecords = appendCapped(t.sessionRecords, rec, maxTaintRecordsPerAgent)
+}
+
+func (t *TaintTracker) recordSessionLocked(sessionKey string, rec TaintRecord) {
+	if strings.TrimSpace(sessionKey) == "" {
+		return
+	}
+	if t.sessions == nil {
+		t.sessions = make(map[string][]TaintRecord)
+	}
+	if t.evictedSessions == nil {
+		t.evictedSessions = make(map[string]bool)
+	}
+	recordBoundedLRU(t.sessions, &t.sessionOrder, &t.sessionOverflow, t.evictedSessions, maxTrackedSessions, sessionKey, rec)
+}
+
+// RecordWithSession stores a taint observation for agentID and optionally binds it to sessionKey
+// under a single lock, persisting once and returning any persistence error.
+func (t *TaintTracker) RecordWithSession(agentID, sessionKey, container, tool, output, screenStatus string) (TaintRecord, error) {
 	norm := NormalizeAgentID(agentID)
 	rec := TaintRecord{
 		TaintID:      ComputeTaintID(container, tool, output),
@@ -264,15 +317,23 @@ func (t *TaintTracker) Record(agentID, container, tool, output, screenStatus str
 		Timestamp:    time.Now().UTC().Format(time.RFC3339),
 	}
 	if t == nil {
-		return rec
+		return rec, nil
 	}
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	recordBoundedLRU(t.records, &t.agentOrder, &t.overflowRecords, norm, rec)
-	t.sessionRecords = appendCapped(t.sessionRecords, rec, maxTaintRecordsPerAgent)
-	_ = t.persistLocked()
+	t.recordLocked(norm, rec)
+	t.recordSessionLocked(sessionKey, rec)
+	err := t.persistLocked()
+	t.lastPersistErr = err
+	return rec, err
+}
+
+// Record stores a taint observation for agentID, evicting the oldest record if over the per-agent cap
+// and evicting the least-recently-used agent if over the distinct-agent cap.
+func (t *TaintTracker) Record(agentID, container, tool, output, screenStatus string) TaintRecord {
+	rec, _ := t.RecordWithSession(agentID, "", container, tool, output, screenStatus)
 	return rec
 }
 
@@ -284,14 +345,21 @@ func (t *TaintTracker) RecordSession(sessionKey string, rec TaintRecord) {
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.sessions == nil {
-		t.sessions = make(map[string][]TaintRecord)
-	}
-	recordBoundedLRU(t.sessions, &t.sessionOrder, &t.sessionOverflow, sessionKey, rec)
-	_ = t.persistLocked()
+	t.recordSessionLocked(sessionKey, rec)
+	t.lastPersistErr = t.persistLocked()
 }
 
-// SessionKeyTaintIDs returns active taint IDs bound to sessionKey (or overflow if evicted).
+// LastPersistErr returns the error from the most recent persistence attempt, if any.
+func (t *TaintTracker) LastPersistErr() error {
+	if t == nil {
+		return nil
+	}
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.lastPersistErr
+}
+
+// SessionKeyTaintIDs returns active taint IDs bound to sessionKey (or overflow only if sessionKey was evicted).
 func (t *TaintTracker) SessionKeyTaintIDs(sessionKey string) []string {
 	if t == nil || strings.TrimSpace(sessionKey) == "" {
 		return []string{}
@@ -301,10 +369,13 @@ func (t *TaintTracker) SessionKeyTaintIDs(sessionKey string) []string {
 	if list, ok := t.sessions[sessionKey]; ok {
 		return extractTaintIDs(list)
 	}
-	return extractTaintIDs(t.sessionOverflow)
+	if t.evictedSessions[sessionKey] {
+		return extractTaintIDs(t.sessionOverflow)
+	}
+	return []string{}
 }
 
-// SessionKeyRecords returns active taint records bound to sessionKey (or overflow if evicted).
+// SessionKeyRecords returns active taint records bound to sessionKey (or overflow only if sessionKey was evicted).
 func (t *TaintTracker) SessionKeyRecords(sessionKey string) []TaintRecord {
 	if t == nil || strings.TrimSpace(sessionKey) == "" {
 		return []TaintRecord{}
@@ -313,6 +384,9 @@ func (t *TaintTracker) SessionKeyRecords(sessionKey string) []TaintRecord {
 	defer t.mu.RUnlock()
 	list, ok := t.sessions[sessionKey]
 	if !ok {
+		if !t.evictedSessions[sessionKey] {
+			return []TaintRecord{}
+		}
 		list = t.sessionOverflow
 	}
 	out := make([]TaintRecord, len(list))
@@ -330,7 +404,7 @@ func appendCapped(list []TaintRecord, rec TaintRecord, limit int) []TaintRecord 
 }
 
 // TaintIDs returns a copy of active taint IDs for agentID.
-// If agentID was evicted or is unknown after a tainted eviction overflow, returns sticky overflow taint IDs.
+// If agentID was evicted after a tainted eviction overflow, returns sticky overflow taint IDs.
 func (t *TaintTracker) TaintIDs(agentID string) []string {
 	if t == nil {
 		return []string{}
@@ -341,7 +415,10 @@ func (t *TaintTracker) TaintIDs(agentID string) []string {
 	if list, ok := t.records[norm]; ok {
 		return extractTaintIDs(list)
 	}
-	return extractTaintIDs(t.overflowRecords)
+	if t.evictedAgents[norm] {
+		return extractTaintIDs(t.overflowRecords)
+	}
+	return []string{}
 }
 
 // SessionTaintIDs returns a copy of active taint IDs recorded across the entire MCP server session.
@@ -354,7 +431,7 @@ func (t *TaintTracker) SessionTaintIDs() []string {
 	return extractTaintIDs(t.sessionRecords)
 }
 
-// Records returns a copy of taint records for agentID (falling back to sticky overflow records if evicted/unknown).
+// Records returns a copy of taint records for agentID (falling back to sticky overflow records only if evicted).
 func (t *TaintTracker) Records(agentID string) []TaintRecord {
 	if t == nil {
 		return []TaintRecord{}
@@ -364,6 +441,9 @@ func (t *TaintTracker) Records(agentID string) []TaintRecord {
 	defer t.mu.RUnlock()
 	list, ok := t.records[norm]
 	if !ok {
+		if !t.evictedAgents[norm] {
+			return []TaintRecord{}
+		}
 		list = t.overflowRecords
 	}
 	out := make([]TaintRecord, len(list))
@@ -383,7 +463,7 @@ func (t *TaintTracker) SessionRecords() []TaintRecord {
 	return out
 }
 
-// IsTainted reports whether agentID has any recorded (or sticky overflow) taint observations.
+// IsTainted reports whether agentID has any recorded (or evicted sticky overflow) taint observations.
 func (t *TaintTracker) IsTainted(agentID string) bool {
 	if t == nil {
 		return false
@@ -394,7 +474,7 @@ func (t *TaintTracker) IsTainted(agentID string) bool {
 	if list, ok := t.records[norm]; ok {
 		return len(list) > 0
 	}
-	return len(t.overflowRecords) > 0
+	return t.evictedAgents[norm] && len(t.overflowRecords) > 0
 }
 
 // IsSessionTainted reports whether any caller in this server session has recorded taint observations.

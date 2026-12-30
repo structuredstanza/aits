@@ -52,6 +52,9 @@ var hardSafetyPatterns = []struct {
 	{"sysrq_trigger", `(?i)/proc/sysrq-trigger`},
 	{"raw_disk_dd", `(?i)\bdd\b[^\n]*\bof=/dev/(sd[a-z]|nvme[0-9]|vd[a-z]|hd[a-z]|xvd[a-z])`},
 	{"mkfs_disk", `(?i)\bmkfs(\.[a-z0-9]+)?\s+[^\n]*/dev/`},
+	{"wipe_disk", `(?i)\b(wipefs|shred)\b`},
+	{"dev_redirect", `(?i)>\s*/dev/(sd|nvme|vd|hd|xvd|mmcblk|disk)`},
+	{"proc_pid1_escape", `(?i)/proc/1/(ns|root)`},
 	{"unshare_escape", `(?i)\bunshare\s+[^\n]*(-r|--map-root-user|--mount|--pid)`},
 }
 

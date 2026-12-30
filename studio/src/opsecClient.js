@@ -2,25 +2,9 @@
 'use strict';
 
 const http = require('node:http');
-const os = require('node:os');
-const path = require('node:path');
+const { expandTilde } = require('./atlas');
 
 const DEFAULT_TIMEOUT_MS = 5000;
-
-/**
- * Expands a leading `~/` to the current user's home directory.
- * @param {string} rawPath
- * @returns {string}
- */
-function expandSocketPath(rawPath) {
-  const trimmed = typeof rawPath === 'string' ? rawPath.trim() : '';
-  if (!trimmed) return '';
-  if (trimmed === '~') return os.homedir();
-  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
-    return path.join(os.homedir(), trimmed.slice(2));
-  }
-  return trimmed;
-}
 
 /**
  * Local-only Unix Domain Socket HTTP/JSON client for the AITS Oracle (`aits-oracle`).
@@ -38,7 +22,7 @@ class OpsecClient {
    */
   constructor(opts = {}) {
     this.rawSocketPath = typeof opts.socketPath === 'string' ? opts.socketPath.trim() : '';
-    this.socketPath = expandSocketPath(this.rawSocketPath);
+    this.socketPath = expandTilde(this.rawSocketPath);
     this.timeoutMs = typeof opts.timeoutMs === 'number' && opts.timeoutMs > 0
       ? opts.timeoutMs
       : DEFAULT_TIMEOUT_MS;
@@ -58,7 +42,7 @@ class OpsecClient {
    */
   setSocketPath(socketPath) {
     this.rawSocketPath = typeof socketPath === 'string' ? socketPath.trim() : '';
-    this.socketPath = expandSocketPath(this.rawSocketPath);
+    this.socketPath = expandTilde(this.rawSocketPath);
   }
 
   /**
@@ -170,7 +154,8 @@ class OpsecClient {
    * @returns {Promise<any>}
    */
   async evaluate(payload) {
-    const reqBody = Object.assign({ caller: 'aits-bench' }, payload || {});
+    const reqBody = Object.assign({ caller: 'aits-bench', tool: 'exec_command' }, payload || {});
+    if (payload && payload.tool !== undefined) reqBody.tool = String(payload.tool);
     if (payload && payload.agent_id !== undefined) reqBody.agent_id = payload.agent_id;
     if (payload && Array.isArray(payload.taint_ids)) reqBody.taint_ids = payload.taint_ids;
     if (payload && payload.approval_id !== undefined) reqBody.approval_id = payload.approval_id;
@@ -330,5 +315,5 @@ class OpsecClient {
 
 module.exports = {
   OpsecClient,
-  expandSocketPath
+  expandSocketPath: expandTilde
 };

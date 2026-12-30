@@ -303,9 +303,10 @@ class MCPBridge extends EventEmitter {
    * @param {string} container
    * @param {string} command
    * @param {number} [timeoutSec]
+   * @param {{ agentId?: string, approvalId?: string }} [opts]
    * @returns {Promise<any>}
    */
-  async execCommand(container, command, timeoutSec) {
+  async execCommand(container, command, timeoutSec, opts = {}) {
     if (!container || typeof container !== 'string') {
       throw new Error('container name is required');
     }
@@ -319,6 +320,12 @@ class MCPBridge extends EventEmitter {
     };
     if (typeof timeoutSec === 'number' && timeoutSec > 0) {
       args.timeout_sec = Math.floor(timeoutSec);
+    }
+    if (opts && opts.agentId) {
+      args.agent_id = String(opts.agentId);
+    }
+    if (opts && opts.approvalId) {
+      args.approval_id = String(opts.approvalId);
     }
     const rpcTimeoutMs = typeof timeoutSec === 'number' && timeoutSec > 0
       ? Math.max(this.timeoutMs, (timeoutSec + 10) * 1000)

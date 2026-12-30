@@ -11,6 +11,7 @@ set -u
 MODE="right"
 PLAIN=0
 WIDTH=0
+AITS_UID="${AITS_UID:-$(id -u)}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -197,7 +198,7 @@ detect_net_segment() {
   rx="$(cat "/sys/class/net/${iface}/statistics/rx_bytes" 2>/dev/null || echo 0)"
   tx="$(cat "/sys/class/net/${iface}/statistics/tx_bytes" 2>/dev/null || echo 0)"
   now_ms="$(date +%s%3N 2>/dev/null || echo $(( $(date +%s) * 1000 )))"
-  state_file="/tmp/aits-topbar-net-$(id -u).state"
+  state_file="/tmp/aits-topbar-net-${AITS_UID}.state"
 
   if [[ -r "$state_file" ]]; then
     local prev_iface prev_ms prev_rx prev_tx
@@ -278,24 +279,49 @@ render_noise_meter() {
   printf '#[fg=%s]%s %d/%d#[default]' "$color" "$bar" "$score" "$thresh"
 }
 
-detect_roe_window_segment() {
+SLOW_CACHE_LOADED=0
+SLOW_REQ_VPN=""
+SLOW_ROE_TIME_SEG=""
+SLOW_ROE_POSTURE=""
+SLOW_ROE_CLOUD_POL=""
+SLOW_ARTIFACTS=0
+
+load_slow_cache() {
+  (( SLOW_CACHE_LOADED )) && return 0
   local roe_file=""
   for cand in "${AITS_ROE_FILE:-}" "/workspace/roe.yml" "/etc/aits/roe.yml" "${HOME}/.aits/roe.yml"; do
     [[ -n "$cand" && -r "$cand" ]] && { roe_file="$cand"; break; }
   done
-  local vpn_ok_status="${1:-}"
-  local seg=""
+
+  local now_s="" cache_file="/tmp/aits-topbar-slow-${AITS_UID}.cache"
+  printf -v now_s '%(%s)T' -1 2>/dev/null || now_s="$(date +%s)"
+
+  if [[ -r "$cache_file" ]]; then
+    local c_ts="" c_roe_file="" c_req_vpn="" c_roe_seg="" c_posture="" c_cloud="" c_art=""
+    IFS='|' read -r c_ts c_roe_file c_req_vpn c_roe_seg c_posture c_cloud c_art _ < "$cache_file" 2>/dev/null || true
+    if [[ "${c_ts:-}" =~ ^[0-9]+$ && "$now_s" =~ ^[0-9]+$ && "$c_roe_file" == "$roe_file" ]] && (( now_s - c_ts >= 0 && now_s - c_ts < 20 )); then
+      SLOW_REQ_VPN="$c_req_vpn"
+      SLOW_ROE_TIME_SEG="$c_roe_seg"
+      SLOW_ROE_POSTURE="$c_posture"
+      SLOW_ROE_CLOUD_POL="$c_cloud"
+      [[ "${c_art:-}" =~ ^[0-9]+$ ]] && SLOW_ARTIFACTS="$c_art" || SLOW_ARTIFACTS=0
+      SLOW_CACHE_LOADED=1
+      return 0
+    fi
+  fi
 
   if [[ -r "$roe_file" ]]; then
-    local req_vpn="" start_hhmm="" end_hhmm="" tz=""
-    IFS='|' read -r req_vpn start_hhmm end_hhmm tz < <(
+    local start_hhmm="" end_hhmm="" tz=""
+    IFS='|' read -r SLOW_REQ_VPN start_hhmm end_hhmm tz SLOW_ROE_POSTURE SLOW_ROE_CLOUD_POL < <(
       awk '
         { sub(/#.*/, "") }
-        !rv && /^[[:space:]]*require_vpn:[[:space:]]*/ { gsub(/[\"\047]/, "", $2); rv = tolower($2) }
-        !st && /^[[:space:]]*start:[[:space:]]*/       { gsub(/[\"\047]/, "", $2); st = $2 }
-        !en && /^[[:space:]]*end:[[:space:]]*/         { gsub(/[\"\047]/, "", $2); en = $2 }
-        !tz && /^[[:space:]]*timezone:[[:space:]]*/    { gsub(/[\"\047]/, "", $2); tz = $2 }
-        END { printf "%s|%s|%s|%s\n", rv, st, en, tz }
+        !rv && /^[[:space:]]*require_vpn:[[:space:]]*/      { gsub(/[\"\047]/, "", $2); rv = tolower($2) }
+        !st && /^[[:space:]]*start:[[:space:]]*/            { gsub(/[\"\047]/, "", $2); st = $2 }
+        !en && /^[[:space:]]*end:[[:space:]]*/              { gsub(/[\"\047]/, "", $2); en = $2 }
+        !tz && /^[[:space:]]*timezone:[[:space:]]*/         { gsub(/[\"\047]/, "", $2); tz = $2 }
+        !p  && /^[[:space:]]*posture:[[:space:]]*/          { gsub(/[\"\047]/, "", $2); p = $2 }
+        !c  && /^[[:space:]]*cloud_llm_policy:[[:space:]]*/ { gsub(/[\"\047]/, "", $2); c = $2 }
+        END { printf "%s|%s|%s|%s|%s|%s\n", rv, st, en, tz, p, c }
       ' "$roe_file" 2>/dev/null || true
     )
 
@@ -314,17 +340,39 @@ detect_roe_window_segment() {
         local rem=$(( (e_min + 1440 - now_min) % 1440 ))
         local rh=$(( rem / 60 ))
         local rm=$(( rem % 60 ))
-        seg+="#[fg=#9ec5a8]RoE:${rh}h$(printf '%02d' "$rm")m#[default]"
+        local rm_pad=""
+        printf -v rm_pad '%02d' "$rm"
+        SLOW_ROE_TIME_SEG="#[fg=#9ec5a8]RoE:${rh}h${rm_pad}m#[default]"
       else
-        seg+="#[fg=#d48a8a,bold]RoE:CLOSED#[nobold]#[default]"
+        SLOW_ROE_TIME_SEG="#[fg=#d48a8a,bold]RoE:CLOSED#[nobold]#[default]"
       fi
     fi
+  fi
 
-    if [[ "$req_vpn" == "true" ]]; then
-      if [[ "$vpn_ok_status" == "false" ]] || { [[ -z "$vpn_ok_status" ]] && ! has_active_vpn_iface; }; then
-        [[ -n "$seg" ]] && seg+=" "
-        seg+="#[fg=#d48a8a,bold]VPN:MISSING!#[nobold]#[default]"
-      fi
+  if [[ -d /var/log/aits/sentinel/artifacts ]]; then
+    SLOW_ARTIFACTS="$(find /var/log/aits/sentinel/artifacts -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ' || echo 0)"
+    [[ "$SLOW_ARTIFACTS" =~ ^[0-9]+$ ]] || SLOW_ARTIFACTS=0
+  fi
+
+  local tmp_slow=""
+  tmp_slow="$(mktemp "${cache_file}.XXXXXX" 2>/dev/null || true)"
+  if [[ -n "$tmp_slow" ]]; then
+    printf '%s|%s|%s|%s|%s|%s|%s|\n' \
+      "$now_s" "$roe_file" "$SLOW_REQ_VPN" "$SLOW_ROE_TIME_SEG" "$SLOW_ROE_POSTURE" "$SLOW_ROE_CLOUD_POL" "$SLOW_ARTIFACTS" \
+      > "$tmp_slow" 2>/dev/null && mv -f "$tmp_slow" "$cache_file" 2>/dev/null || rm -f "$tmp_slow" 2>/dev/null
+  fi
+  SLOW_CACHE_LOADED=1
+}
+
+detect_roe_window_segment() {
+  load_slow_cache
+  local vpn_ok_status="${1:-}"
+  local seg="$SLOW_ROE_TIME_SEG"
+
+  if [[ "$SLOW_REQ_VPN" == "true" ]]; then
+    if [[ "$vpn_ok_status" == "false" ]] || { [[ -z "$vpn_ok_status" ]] && ! has_active_vpn_iface; }; then
+      [[ -n "$seg" ]] && seg+=" "
+      seg+="#[fg=#d48a8a,bold]VPN:MISSING!#[nobold]#[default]"
     fi
   fi
 
@@ -344,10 +392,8 @@ detect_oracle_segment() {
     [[ -n "$cand" && -S "$cand" ]] && { sock="$cand"; break; }
   done
 
-  local enabled="" posture="" judge="" judge_ms="" burst=0 cloud_pol="" roe_file="" rt_noise=0 rt_alerts=0 pending_approvals=0 halted="false"
-  for cand in "${AITS_ROE_FILE:-}" "/workspace/roe.yml" "/etc/aits/roe.yml" "${HOME}/.aits/roe.yml"; do
-    [[ -n "$cand" && -r "$cand" ]] && { roe_file="$cand"; break; }
-  done
+  load_slow_cache
+  local enabled="" posture="" judge="" judge_ms="" burst=0 cloud_pol="" rt_noise=0 rt_alerts=0 pending_approvals=0 halted="false"
 
   if [[ -n "$sock" ]]; then
     local raw=""
@@ -388,18 +434,11 @@ detect_oracle_segment() {
     fi
   fi
 
-  if [[ ( -z "$posture" || -z "$cloud_pol" ) && -r "$roe_file" ]]; then
-    local _r_pos="" _r_pol=""
-    IFS='|' read -r _r_pos _r_pol < <(
-      awk '
-        { sub(/#.*/, "") }
-        !p && /^[[:space:]]*posture:[[:space:]]*/          { gsub(/[\"\047]/, "", $2); p = $2 }
-        !c && /^[[:space:]]*cloud_llm_policy:[[:space:]]*/ { gsub(/[\"\047]/, "", $2); c = $2 }
-        END { printf "%s|%s\n", p, c }
-      ' "$roe_file" 2>/dev/null || true
-    )
-    [[ -z "$posture" ]] && posture="$_r_pos"
-    [[ -z "$cloud_pol" ]] && cloud_pol="$_r_pol"
+  if [[ -z "$posture" ]]; then
+    posture="$SLOW_ROE_POSTURE"
+  fi
+  if [[ -z "$cloud_pol" ]]; then
+    cloud_pol="$SLOW_ROE_CLOUD_POL"
   fi
 
   local score=0 has_score=0
@@ -505,8 +544,51 @@ detect_pivot_segment() {
   printf '%s' "$seg"
 }
 
+LOG_LINE_COUNT=0
+
+count_log_lines() {
+  local log_file="$1"
+  local state_file="/tmp/aits-topbar-log-${AITS_UID}.state"
+  local cur_size=""
+  cur_size="$(stat -c '%s' "$log_file" 2>/dev/null || wc -c < "$log_file" 2>/dev/null | tr -d ' ' || echo 0)"
+  [[ "$cur_size" =~ ^[0-9]+$ ]] || cur_size=0
+
+  local prev_file="" prev_size="" prev_lines=""
+  if [[ -r "$state_file" ]]; then
+    read -r prev_file prev_size prev_lines < "$state_file" 2>/dev/null || true
+  fi
+
+  local events=0
+  if [[ "$prev_file" == "$log_file" && "${prev_size:-}" =~ ^[0-9]+$ && "${prev_lines:-}" =~ ^[0-9]+$ ]]; then
+    if (( cur_size == prev_size )); then
+      LOG_LINE_COUNT="$prev_lines"
+      return 0
+    elif (( cur_size > prev_size )); then
+      local delta=""
+      delta="$(tail -c +$((prev_size + 1)) "$log_file" 2>/dev/null | wc -l | tr -d ' ' || echo 0)"
+      [[ "$delta" =~ ^[0-9]+$ ]] || delta=0
+      events=$(( prev_lines + delta ))
+    else
+      events="$(wc -l < "$log_file" 2>/dev/null | tr -d ' ' || echo 0)"
+      [[ "$events" =~ ^[0-9]+$ ]] || events=0
+    fi
+  else
+    events="$(wc -l < "$log_file" 2>/dev/null | tr -d ' ' || echo 0)"
+    [[ "$events" =~ ^[0-9]+$ ]] || events=0
+  fi
+
+  local tmp_state=""
+  tmp_state="$(mktemp "${state_file}.XXXXXX" 2>/dev/null || true)"
+  if [[ -n "$tmp_state" ]]; then
+    printf '%s %s %s\n' "$log_file" "$cur_size" "$events" > "$tmp_state" 2>/dev/null \
+      && mv -f "$tmp_state" "$state_file" 2>/dev/null || rm -f "$tmp_state" 2>/dev/null
+  fi
+  LOG_LINE_COUNT="$events"
+}
+
 detect_trace_segment() {
-  local rec=0 events=0 artifacts=0 log_file=""
+  load_slow_cache
+  local rec=0 events=0 artifacts="$SLOW_ARTIFACTS" log_file=""
   for lf in "${AITS_SENTINEL_LOG:-}" "/var/log/aits/sentinel/logs.json" "${HOME}/.aits/sentinel/logs.json"; do
     [[ -n "$lf" && -r "$lf" && -s "$lf" ]] && { log_file="$lf"; break; }
   done
@@ -514,16 +596,19 @@ detect_trace_segment() {
   if [[ "${AITS_SENTINEL:-0}" == "1" || "${AITS_LOG:-0}" == "1" || "${AITS_LOG_ACTIVE:-0}" == "1" || -f /tmp/aits-trace.active ]]; then
     rec=1
   elif [[ -n "$log_file" ]]; then
-    if [[ -n "$(find "$log_file" -mmin -5 2>/dev/null)" ]]; then
+    local mtime="" now_s=""
+    mtime="$(stat -c '%Y' "$log_file" 2>/dev/null || true)"
+    printf -v now_s '%(%s)T' -1 2>/dev/null || now_s="$(date +%s)"
+    if [[ "$mtime" =~ ^[0-9]+$ && "$now_s" =~ ^[0-9]+$ ]]; then
+      (( now_s - mtime < 300 )) && rec=1
+    elif [[ -n "$(find "$log_file" -mmin -5 2>/dev/null)" ]]; then
       rec=1
     fi
   fi
 
   if [[ -n "$log_file" ]]; then
-    events="$(wc -l < "$log_file" 2>/dev/null | tr -d ' ' || echo 0)"
-  fi
-  if [[ -d /var/log/aits/sentinel/artifacts ]]; then
-    artifacts="$(find /var/log/aits/sentinel/artifacts -maxdepth 1 -type f 2>/dev/null | wc -l | tr -d ' ' || echo 0)"
+    count_log_lines "$log_file"
+    events="$LOG_LINE_COUNT"
   fi
 
   local seg=""

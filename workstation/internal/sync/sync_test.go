@@ -285,3 +285,23 @@ func TestSync_RejectsTraversalAndRemoteOptionInjection(t *testing.T) {
 		t.Errorf("remote = %q, want literal --upload-pack=evil", res.Remote)
 	}
 }
+
+func TestSync_InitForcesMainBranch(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("GIT_CONFIG_PARAMETERS", "'init.defaultBranch=master'")
+
+	res, err := Init(Options{
+		Engagement: "branch-test",
+		BaseDir:    tmp,
+	})
+	if err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	headRef, err := runGit(res.RepoDir, "symbolic-ref", "HEAD")
+	if err != nil {
+		t.Fatalf("git symbolic-ref HEAD: %v", err)
+	}
+	if strings.TrimSpace(headRef) != "refs/heads/main" {
+		t.Errorf("HEAD symbolic-ref = %q, want refs/heads/main", strings.TrimSpace(headRef))
+	}
+}

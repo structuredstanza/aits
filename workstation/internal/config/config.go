@@ -30,7 +30,6 @@ type Config struct {
 	Log           bool
 	LogMethod     string
 	LogCompress   bool
-	AutoUpdate    bool
 	Paths         PathsConfig
 	DefaultMounts []string
 	DefaultEnv    map[string]string
@@ -76,7 +75,6 @@ func DefaultConfig() (*Config, error) {
 		Log:          false,
 		LogMethod:    "asciinema",
 		LogCompress:  false,
-		AutoUpdate:   false,
 		Paths: PathsConfig{
 			BaseDir:     base,
 			Workspaces:  filepath.Join(base, "workspaces"),
@@ -185,11 +183,6 @@ func applyConfigMap(cfg *Config, m map[string]any) error {
 	} else if ok {
 		cfg.LogCompress = v
 	}
-	if v, ok, err := GetBool(m, "auto_update"); err != nil {
-		return err
-	} else if ok {
-		cfg.AutoUpdate = v
-	}
 	if v, ok, err := GetStringSlice(m, "default_mounts"); err != nil {
 		return err
 	} else if ok {
@@ -247,8 +240,7 @@ func (c *Config) MarshalYAML() string {
 	fmt.Fprintf(&b, "timezone: %s\n", QuoteYAMLString(c.Timezone))
 	fmt.Fprintf(&b, "log: %t\n", c.Log)
 	fmt.Fprintf(&b, "log_method: %s\n", QuoteYAMLString(c.LogMethod))
-	fmt.Fprintf(&b, "log_compress: %t\n", c.LogCompress)
-	fmt.Fprintf(&b, "auto_update: %t\n\n", c.AutoUpdate)
+	fmt.Fprintf(&b, "log_compress: %t\n\n", c.LogCompress)
 
 	b.WriteString("paths:\n")
 	fmt.Fprintf(&b, "  workspaces: %s\n", QuoteYAMLString(c.Paths.Workspaces))

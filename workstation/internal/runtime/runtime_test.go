@@ -217,7 +217,7 @@ func TestCLIRuntime_ListAndImagesParsing(t *testing.T) {
 }
 
 func TestExecExecutor_RedactsSecretsInErrors(t *testing.T) {
-	got := redactCLIArgs([]string{
+	got, secrets := redactCLIArgsAndSecrets([]string{
 		"run", "-d",
 		"-e", "AITS_DESKTOP_PASSWORD=SuperSecretVNC!",
 		"-e", "API_TOKEN=tok_12345",
@@ -231,6 +231,16 @@ func TestExecExecutor_RedactsSecretsInErrors(t *testing.T) {
 	for _, secret := range []string{"SuperSecretVNC!", "tok_12345", "mysecret", "leakpass", "privkey"} {
 		if strings.Contains(joined, secret) {
 			t.Errorf("secret %q leaked in redacted args: %s", secret, joined)
+		}
+		found := false
+		for _, s := range secrets {
+			if s == secret {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("expected extracted secret %q in secrets slice: %v", secret, secrets)
 		}
 	}
 	for _, want := range []string{

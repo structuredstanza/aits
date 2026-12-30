@@ -29,7 +29,6 @@ const (
 	LabelGUI         = "aits.gui"
 	LabelDesktop     = "aits.desktop"
 	LabelDesktopPort = "aits.desktop_port"
-	LabelDesktopPass = "aits.desktop_password"
 	LabelLog         = "aits.log"
 	LabelLogMethod   = "aits.log_method"
 	LabelShell       = "aits.shell"

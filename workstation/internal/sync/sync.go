@@ -119,8 +119,13 @@ func Init(opts Options) (*InitResult, error) {
 		return nil, fmt.Errorf("create sync repo dir: %w", err)
 	}
 	if _, err := os.Stat(filepath.Join(repoDir, ".git")); os.IsNotExist(err) {
-		if _, err := runGit(repoDir, "init"); err != nil {
-			return nil, err
+		if _, err := runGit(repoDir, "init", "-b", "main"); err != nil {
+			if _, initErr := runGit(repoDir, "init"); initErr != nil {
+				return nil, initErr
+			}
+			if _, symErr := runGit(repoDir, "symbolic-ref", "HEAD", "refs/heads/main"); symErr != nil {
+				return nil, symErr
+			}
 		}
 	}
 	// Ensure repo-local git identity exists so automated sync commits work on fresh hosts.

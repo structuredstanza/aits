@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -407,5 +409,118 @@ func TestHTTPServerIssuedSessionLifecycle(t *testing.T) {
 	}
 	if len(gotSessions) != 3 || !strings.HasPrefix(gotSessions[1], "http-auth:") || gotSessions[2] != "http-default" {
 		t.Fatalf("unexpected fallback sessions: %v", gotSessions)
+	}
+}
+
+func TestHTTPInitializeValidationLRUEvictionAndConcurrency(t *testing.T) {
+	d := newTestDispatcher()
+	h := NewHTTPHandler(HTTPConfig{Listen: "127.0.0.1:8787"}, d)
+
+	post := func(body, sessID string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/mcp", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if sessID != "" {
+			req.Header.Set("Mcp-Session-Id", sessID)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	validInit := `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`
+	pingBody := `{"jsonrpc":"2.0","id":2,"method":"ping"}`
+
+	// 1. Mint session 0 via valid initialize.
+	s0Rec := post(validInit, "")
+	if s0Rec.Code != http.StatusOK {
+		t.Fatalf("valid initialize failed: %d", s0Rec.Code)
+	}
+	s0 := s0Rec.Header().Get("Mcp-Session-Id")
+	if s0 == "" {
+		t.Fatal("expected Mcp-Session-Id for valid initialize")
+	}
+
+	// 2. Flood malformed initialize payloads; none may mint a session or evict s0.
+	malformedInits := []string{
+		`{"method":"initialize"}`,
+		`{"jsonrpc":"1.0","id":1,"method":"initialize"}`,
+		`{"jsonrpc":"2.0","method":"initialize"}`,
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":"bad-params"}`,
+	}
+	for i := 0; i < maxIssuedSessions+50; i++ {
+		rec := post(malformedInits[i%len(malformedInits)], "")
+		if got := rec.Header().Get("Mcp-Session-Id"); got != "" {
+			t.Fatalf("malformed initialize must not mint Mcp-Session-Id, got %q", got)
+		}
+	}
+	if check := post(pingBody, s0); check.Code != http.StatusOK {
+		t.Fatalf("expected s0 to survive malformed initialize flood, got %d", check.Code)
+	}
+
+	// 3. Fill remaining 255 slots so registry has 256 sessions (s0, s1..s255).
+	sids := make([]string, maxIssuedSessions)
+	sids[0] = s0
+	for i := 1; i < maxIssuedSessions; i++ {
+		r := post(validInit, "")
+		sid := r.Header().Get("Mcp-Session-Id")
+		if sid == "" {
+			t.Fatalf("initialize %d did not mint session", i)
+		}
+		sids[i] = sid
+	}
+
+	// Touch s0 so s1 becomes the LRU victim.
+	if check := post(pingBody, sids[0]); check.Code != http.StatusOK {
+		t.Fatalf("touch s0 failed: %d", check.Code)
+	}
+
+	// Mint 257th session -> s1 should be evicted, while s0 and s256 remain valid.
+	rNew := post(validInit, "")
+	sNew := rNew.Header().Get("Mcp-Session-Id")
+	if sNew == "" {
+		t.Fatal("expected new session on 257th valid initialize")
+	}
+	if evictCheck := post(pingBody, sids[1]); evictCheck.Code != http.StatusNotFound {
+		t.Fatalf("expected LRU session s1 to be evicted (404), got %d", evictCheck.Code)
+	}
+	if keepCheck := post(pingBody, sids[0]); keepCheck.Code != http.StatusOK {
+		t.Fatalf("expected MRU-touched s0 to remain valid (200), got %d", keepCheck.Code)
+	}
+	if newCheck := post(pingBody, sNew); newCheck.Code != http.StatusOK {
+		t.Fatalf("expected newly minted session to work (200), got %d", newCheck.Code)
+	}
+
+	// 4. Concurrent HTTP session initialize/use/DELETE stress under -race.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 32)
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			ir := post(validInit, "")
+			sid := ir.Header().Get("Mcp-Session-Id")
+			if ir.Code != http.StatusOK || sid == "" {
+				errCh <- fmt.Errorf("goroutine %d init failed: code=%d sid=%q", id, ir.Code, sid)
+				return
+			}
+			pr := post(pingBody, sid)
+			if pr.Code != http.StatusOK {
+				errCh <- fmt.Errorf("goroutine %d ping failed: code=%d", id, pr.Code)
+				return
+			}
+			delReq := httptest.NewRequest(http.MethodDelete, "http://127.0.0.1:8787/mcp", nil)
+			delReq.Header.Set("Mcp-Session-Id", sid)
+			delRec := httptest.NewRecorder()
+			h.ServeHTTP(delRec, delReq)
+			if delRec.Code != http.StatusNoContent {
+				errCh <- fmt.Errorf("goroutine %d delete failed: code=%d", id, delRec.Code)
+				return
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
 	}
 }

@@ -25,6 +25,7 @@ function parseArgs(argv) {
     host: '127.0.0.1',
     port: 8788,
     allowRemote: false,
+    publicHost: '',
     workspaceDir: process.cwd(),
     aitsHome: path.join(os.homedir(), '.aits'),
     opsecSocket: '',
@@ -42,6 +43,8 @@ function parseArgs(argv) {
       out.host = String(argv[++i]);
     } else if (a === '--allow-remote') {
       out.allowRemote = true;
+    } else if (a === '--public-host' && argv[i + 1]) {
+      out.publicHost = String(argv[++i]);
     } else if (a === '--workspace' && argv[i + 1]) {
       out.workspaceDir = path.resolve(argv[++i]);
     } else if (a === '--opsec-socket' && argv[i + 1]) {
@@ -188,6 +191,29 @@ function buildAllowedHosts(configuredHost, port) {
 }
 
 /**
+ * Parses a Host header (or host[:port] value) into normalized hostname and optional port.
+ * @param {string} rawHost
+ * @returns {{ raw: string, host: string, port: string } | null}
+ */
+function parseHostHeader(rawHost) {
+  const raw = String(rawHost || '').trim().toLowerCase();
+  if (!raw) return null;
+  try {
+    const u = new URL(`http://${raw}`);
+    if (u.username || u.password || u.pathname !== '/' || u.search || u.hash) {
+      return null;
+    }
+    return {
+      raw,
+      host: normalizeHost(u.hostname),
+      port: u.port || ''
+    };
+  } catch (_) {
+    return null;
+  }
+}
+
+/**
  * @param {http.ServerResponse} res
  * @param {number} status
  * @param {any} payload
@@ -224,7 +250,11 @@ function verifySessionToken(expected, provided) {
 function createStandaloneServer(opts) {
   const bindHost = String((opts && opts.host) || '127.0.0.1').trim();
   const isLoopback = isLoopbackHost(bindHost);
-  if (!isLoopback && !(opts && opts.allowRemote)) {
+  const allowRemote = Boolean(opts && opts.allowRemote);
+  const normBind = normalizeHost(bindHost);
+  const isWildcardBind = normBind === '0.0.0.0' || normBind === '::';
+  const publicTarget = opts && opts.publicHost ? parseHostHeader(String(opts.publicHost)) : null;
+  if (!isLoopback && !allowRemote) {
     throw new Error(`Refusing to bind non-loopback host "${bindHost}" without --allow-remote`);
   }
   const envToken = typeof process.env.AITS_BENCH_TOKEN === 'string' ? process.env.AITS_BENCH_TOKEN.trim() : '';
@@ -257,7 +287,24 @@ function createStandaloneServer(opts) {
     const allowedHosts = buildAllowedHosts(bindHost, activePort);
     const reqHost = String(req.headers.host || '').trim().toLowerCase();
 
-    if (!allowedHosts.has(reqHost)) {
+    const isAllowedHost = (candidateHost) => {
+      if (allowedHosts.has(candidateHost)) return true;
+      const parsed = parseHostHeader(candidateHost);
+      if (!parsed) return false;
+      if (publicTarget) {
+        if (publicTarget.port) {
+          if (parsed.host === publicTarget.host && parsed.port === publicTarget.port) return true;
+        } else if (parsed.host === publicTarget.host && (!parsed.port || parsed.port === String(activePort))) {
+          return true;
+        }
+      }
+      if (allowRemote && isWildcardBind && parsed.port === String(activePort)) {
+        return true;
+      }
+      return false;
+    };
+
+    if (!isAllowedHost(reqHost)) {
       sendJson(res, 403, { error: 'Forbidden host' });
       return;
     }
@@ -325,7 +372,21 @@ function createStandaloneServer(opts) {
       if (req.headers.origin !== undefined) {
         const origin = String(req.headers.origin).trim().toLowerCase();
         const allowedOrigins = new Set(Array.from(allowedHosts, (h) => `http://${h}`));
-        if (!allowedOrigins.has(origin)) {
+        let originOk = allowedOrigins.has(origin);
+        if (!originOk && ((allowRemote && isWildcardBind) || publicTarget)) {
+          try {
+            const originUrl = new URL(origin);
+            if (originUrl.protocol === 'http:' || originUrl.protocol === 'https:') {
+              const originHostPort = originUrl.host.toLowerCase();
+              if (originHostPort === reqHost && isAllowedHost(originHostPort)) {
+                originOk = true;
+              }
+            }
+          } catch (_) {
+            originOk = false;
+          }
+        }
+        if (!originOk) {
           sendJson(res, 403, { error: 'Forbidden origin' });
           return;
         }

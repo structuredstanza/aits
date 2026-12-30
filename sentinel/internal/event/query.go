@@ -22,6 +22,41 @@ type Filter struct {
 	ArtifactsOnly bool
 }
 
+// FilterMatcher is a precompiled Filter for matching events in memory or while streaming.
+type FilterMatcher struct {
+	filter         Filter
+	queryRe        *regexp.Regexp
+	queryLower     string
+	containerLower string
+	agentID        string
+}
+
+// NewFilterMatcher precompiles f for repeated event matching.
+func NewFilterMatcher(f Filter) *FilterMatcher {
+	var queryRe *regexp.Regexp
+	if f.Query != "" {
+		if re, err := regexp.Compile("(?i)" + f.Query); err == nil {
+			queryRe = re
+		}
+	}
+	return &FilterMatcher{
+		filter:         f,
+		queryRe:        queryRe,
+		queryLower:     strings.ToLower(f.Query),
+		containerLower: strings.ToLower(f.Container),
+		agentID:        strings.TrimSpace(f.AgentID),
+	}
+}
+
+// Match reports whether ev satisfies the compiled Filter.
+func (m *FilterMatcher) Match(ev *Event) bool {
+	return (!m.filter.ArtifactsOnly || ev.ArtifactID != "") &&
+		(m.filter.ExitCode == nil || ev.ExitCode == *m.filter.ExitCode) &&
+		(m.containerLower == "" || strings.Contains(strings.ToLower(ev.ContainerName), m.containerLower)) &&
+		(m.agentID == "" || strings.EqualFold(ev.AgentID, m.agentID)) &&
+		(m.filter.Query == "" || matchesQuery(ev, m.queryRe, m.queryLower))
+}
+
 // Query reads logPath under a shared flock and returns all valid events matching f,
 // skipping corrupt lines gracefully with a warning.
 func Query(logPath string, f Filter) ([]Event, error) {
@@ -36,15 +71,7 @@ func Query(logPath string, f Filter) ([]Event, error) {
 	}
 	defer syscall.Flock(int(file.Fd()), syscall.LOCK_UN)
 
-	var queryRe *regexp.Regexp
-	queryLower := strings.ToLower(f.Query)
-	if f.Query != "" {
-		if re, err := regexp.Compile("(?i)" + f.Query); err == nil {
-			queryRe = re
-		}
-	}
-	containerLower := strings.ToLower(f.Container)
-	agentID := strings.TrimSpace(f.AgentID)
+	matcher := NewFilterMatcher(f)
 
 	var results []Event
 	reader := bufio.NewReaderSize(file, 64*1024)
@@ -70,11 +97,7 @@ func Query(logPath string, f Filter) ([]Event, error) {
 				continue
 			}
 
-			if (!f.ArtifactsOnly || ev.ArtifactID != "") &&
-				(f.ExitCode == nil || ev.ExitCode == *f.ExitCode) &&
-				(containerLower == "" || strings.Contains(strings.ToLower(ev.ContainerName), containerLower)) &&
-				(agentID == "" || strings.EqualFold(ev.AgentID, agentID)) &&
-				(f.Query == "" || matchesQuery(&ev, queryRe, queryLower)) {
+			if matcher.Match(&ev) {
 				results = append(results, ev)
 			}
 		}

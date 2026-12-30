@@ -73,25 +73,6 @@ type uiKeyEvent struct {
 	err error
 }
 
-func runUIWithIO(
-	ctx context.Context,
-	mgr *container.Manager,
-	in io.Reader,
-	out io.Writer,
-	th tui.Theme,
-	isTTY bool,
-	cols, rows int,
-	refreshInterval time.Duration,
-	sizeFile *os.File,
-	resizeCh <-chan struct{},
-	restore func(),
-	makeRaw func() (func(), error),
-) error {
-	return runUIWithDeps(ctx, mgr, in, out, th, isTTY, cols, rows, refreshInterval, sizeFile, resizeCh, restore, makeRaw, func(c context.Context, list []runtime.ContainerInfo) UIStatus {
-		return FetchUIStatus(c, mgr.Config, list)
-	})
-}
-
 type uiMode int
 
 const (
@@ -674,27 +655,6 @@ func engagementName(c runtime.ContainerInfo) string {
 		return eng
 	}
 	return container.EngagementName(c.Name)
-}
-
-func buildUILinesWithStatus(
-	list []runtime.ContainerInfo,
-	uiStatus UIStatus,
-	cursor int,
-	offset *int,
-	showInfo bool,
-	statusMsg string,
-	cols, rows int,
-	th tui.Theme,
-) []string {
-	st := uiState{
-		cursor:    cursor,
-		offset:    *offset,
-		showInfo:  showInfo,
-		statusMsg: statusMsg,
-	}
-	lines := buildUILinesWithState(list, uiStatus, &st, cols, rows, th)
-	*offset = st.offset
-	return lines
 }
 
 func buildUILinesWithState(

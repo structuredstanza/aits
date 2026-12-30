@@ -66,6 +66,12 @@ func TestCommandSafetyFloorAndDenylist(t *testing.T) {
 		":(){ :|:& };:",
 		"echo 1 > /proc/sysrq-trigger",
 		"dd if=/dev/zero of=/dev/sda bs=1M",
+		"wipefs -a /dev/sda",
+		"shred -n 3 -z /workspace/loot.txt",
+		"cat zero > /dev/nvme0n1",
+		"echo evil >/dev/sda1",
+		"ls -la /proc/1/root/etc",
+		"cat /proc/1/ns/mnt",
 		"shutdown -h now",
 	}
 	for _, cmd := range blocked {
@@ -79,6 +85,7 @@ func TestCommandSafetyFloorAndDenylist(t *testing.T) {
 		"ffuf -u http://target/FUZZ -w /usr/share/wordlists/common.txt -of json",
 		"rm -rf /workspace/tmp-results",
 		"ls -la /workspace",
+		"nmap 10.10.10.5 > /dev/null 2>&1",
 	}
 	for _, cmd := range allowed {
 		if err := p.ValidateCommand(cmd); err != nil {
@@ -128,11 +135,43 @@ func TestRedactor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRedactor: %v", err)
 	}
-	sample := "AWS=AKIA1234567890ABCDEF password=SuperSecret123 hash=aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0 host=INTERNAL-9876"
+	sample := strings.Join([]string{
+		"AWS=AKIA1234567890ABCDEF",
+		"TEMP=ASIA1234567890ABCDEF",
+		"GCP=AIzaSyDummyKey1234567890abcdefghijklmno",
+		"ANT=sk-ant-1234567890abcdef",
+		"OR=sk-or-1234567890abcdef",
+		"PROJ=sk-proj-1234567890abcdef",
+		"GHPAT=github_pat_1234567890abcdefghij12345",
+		"password=SuperSecret123",
+		"hash=aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0",
+		"host=INTERNAL-9876",
+		"curl -u alice:BasicSecret99 https://target.local",
+		"curl --user=bob:UserFlagSecret --proxy-user 'proxyu:ProxySecret1!' https://target.local",
+	}, " ")
 	redacted := r.Redact(sample)
-	for _, leak := range []string{"AKIA1234567890ABCDEF", "SuperSecret123", "31d6cfe0d16ae931b73c59d7e0c089c0", "INTERNAL-9876"} {
+	for _, leak := range []string{
+		"AKIA1234567890ABCDEF",
+		"ASIA1234567890ABCDEF",
+		"AIzaSyDummyKey1234567890abcdefghijklmno",
+		"sk-ant-1234567890abcdef",
+		"sk-or-1234567890abcdef",
+		"sk-proj-1234567890abcdef",
+		"github_pat_1234567890abcdefghij12345",
+		"SuperSecret123",
+		"31d6cfe0d16ae931b73c59d7e0c089c0",
+		"INTERNAL-9876",
+		"BasicSecret99",
+		"UserFlagSecret",
+		"ProxySecret1!",
+	} {
 		if strings.Contains(redacted, leak) {
 			t.Errorf("redaction leaked %q in: %s", leak, redacted)
+		}
+	}
+	for _, keep := range []string{"-u alice:[REDACTED]", "--user=bob:[REDACTED]", "--proxy-user 'proxyu:[REDACTED]'"} {
+		if !strings.Contains(redacted, keep) {
+			t.Errorf("expected %q in redacted output: %s", keep, redacted)
 		}
 	}
 

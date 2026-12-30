@@ -41,7 +41,7 @@
   let selectedTargetId = null;
   /** @type {Map<string, string>} */
   const revealedSecrets = new Map();
-  /** @type {Map<string, number>} */
+  /** @type {Map<string, { prevLastKey: string, prevLen: number, prompt: string, submittedAt: number }>} */
   const optimisticBusy = new Map();
   /** @type {(() => void) | null} */
   let pendingConfirmAction = null;
@@ -634,325 +634,524 @@
     return /** @type {Array<{ name: string, status: string, running: boolean }>} */ (list);
   }
 
-  function renderSessionGrid() {
-    /** @type {Map<string, { value: string, selStart: number | null, selEnd: number | null, focused: boolean, scrollTop: number, atBottom: boolean }>} */
-    const prevPanes = new Map();
-    for (const oldPane of Array.from(els.sessionGrid.querySelectorAll('.session-pane'))) {
-      const sid = oldPane.getAttribute('data-session-id');
-      if (!sid) continue;
-      const ta = /** @type {HTMLTextAreaElement | null} */ (oldPane.querySelector('textarea.session-input'));
-      const oldFeed = /** @type {HTMLElement | null} */ (oldPane.querySelector('.session-messages'));
-      const atBottom = oldFeed
-        ? (oldFeed.scrollHeight - oldFeed.scrollTop - oldFeed.clientHeight) <= 24
-        : true;
-      prevPanes.set(sid, {
-        value: ta ? ta.value : '',
-        selStart: ta ? ta.selectionStart : null,
-        selEnd: ta ? ta.selectionEnd : null,
-        focused: Boolean(ta && document.activeElement === ta),
-        scrollTop: oldFeed ? oldFeed.scrollTop : 0,
-        atBottom
-      });
+  /**
+   * Synchronizes a `<select>` element's options and selected value only when changed,
+   * preserving open dropdown state when identical.
+   * @param {HTMLSelectElement} sel
+   * @param {Array<{ value: string, label: string, title?: string }>} options
+   * @param {string} selectedValue
+   */
+  function syncSelectOptions(sel, options, selectedValue) {
+    const optsKey = options.map((o) => `${o.value}\0${o.label}\0${o.title || ''}`).join('\n');
+    if (sel.dataset.optsKey !== optsKey) {
+      clearEl(sel);
+      for (const o of options) {
+        const opt = createEl('option', '', o.label);
+        opt.setAttribute('value', o.value);
+        if (o.title) opt.setAttribute('title', o.title);
+        if (o.value === selectedValue) opt.setAttribute('selected', 'selected');
+        sel.appendChild(opt);
+      }
+      sel.dataset.optsKey = optsKey;
     }
+    if (sel.value !== selectedValue && document.activeElement !== sel) {
+      sel.value = selectedValue;
+    }
+  }
 
-    clearEl(els.sessionGrid);
-    const room = getActiveRoom();
-    const sessions = room && Array.isArray(room.sessions) ? room.sessions : [];
+  /**
+   * Builds a stable comparison key for a session message.
+   * @param {any} msg
+   * @returns {string}
+   */
+  function getMessageKey(msg) {
+    if (!msg || typeof msg !== 'object') return '';
+    return `${msg.timestamp || ''}|${msg.role || ''}|${String(msg.content || '').slice(0, 40)}`;
+  }
 
-    els.sessionGrid.className = 'session-grid';
-    if (sessions.length >= 5) {
-      els.sessionGrid.classList.add('cols-many');
+  /**
+   * Builds a `.msg-card` DOM node for a single session message.
+   * @param {any} msg
+   * @param {string} sessionId
+   * @returns {HTMLElement}
+   */
+  function createMessageCard(msg, sessionId) {
+    const role = msg.role || 'assistant';
+    const card = createEl('article', `msg-card role-${role}`);
+    const meta = createEl('div', 'msg-meta');
+    meta.appendChild(createEl('span', '', role));
+    if (msg.timestamp) {
+      meta.appendChild(createEl('span', '', String(msg.timestamp).slice(11, 19)));
+    }
+    card.appendChild(meta);
+    card.appendChild(renderMessageBody(msg.content || '', sessionId, role));
+    /** @type {any} */ (card)._msgFullKey = `${msg.timestamp || ''}\0${role}\0${msg.content || ''}`;
+    return card;
+  }
+
+  /**
+   * Creates the keyed DOM shell for a `.session-pane` once; subsequent updates mutate only changed parts.
+   * @param {any} session
+   * @returns {HTMLElement}
+   */
+  function createSessionPane(session) {
+    const pane = createEl('section', 'session-pane');
+    pane.setAttribute('data-session-id', session.id);
+
+    const header = createEl('header', 'session-header');
+    const topRow = createEl('div', 'session-header-row');
+    const titleGroup = createEl('div', 'session-controls');
+    const titleEl = createEl('span', 'session-title');
+    const containerPill = createEl('span', 'status-pill mono hidden');
+    titleGroup.appendChild(titleEl);
+    titleGroup.appendChild(containerPill);
+    topRow.appendChild(titleGroup);
+
+    const badgeGroup = createEl('div', 'session-controls');
+    const opsecBadge = createEl('span', 'opsec-badge');
+    const taintPill = createEl('span', 'opsec-badge taint-badge hidden');
+    const modeBadge = createEl('span', 'mode-badge');
+    const closeSessBtn = createEl('button', 'btn-icon', '×');
+    closeSessBtn.setAttribute('type', 'button');
+    closeSessBtn.addEventListener('click', () => {
+      const cur = /** @type {any} */ (pane)._session;
+      if (!cur) return;
+      const hasHistory = Array.isArray(cur.messages) && cur.messages.length > 0;
+      const doDelete = () => {
+        vscode.postMessage({ type: 'deleteSession', sessionId: cur.id });
+      };
+      if (hasHistory) {
+        requestConfirm(
+          'CLOSE SESSION',
+          `Close session "${cur.title || cur.id}" and discard ${cur.messages.length} message(s)?`,
+          doDelete
+        );
+      } else {
+        doDelete();
+      }
+    });
+    badgeGroup.appendChild(opsecBadge);
+    badgeGroup.appendChild(taintPill);
+    badgeGroup.appendChild(modeBadge);
+    badgeGroup.appendChild(closeSessBtn);
+    topRow.appendChild(badgeGroup);
+    header.appendChild(topRow);
+
+    const controlsRow = createEl('div', 'session-controls');
+
+    const containerSel = /** @type {HTMLSelectElement} */ (createEl('select', 'session-select'));
+    containerSel.setAttribute('aria-label', 'Container');
+    containerSel.setAttribute('title', 'Target AITS execution container for this session');
+    containerSel.addEventListener('change', () => {
+      const cur = /** @type {any} */ (pane)._session;
+      if (!cur) return;
+      vscode.postMessage({
+        type: 'updateSessionSettings',
+        sessionId: cur.id,
+        patch: { container: containerSel.value }
+      });
+    });
+    controlsRow.appendChild(containerSel);
+
+    const providerSel = /** @type {HTMLSelectElement} */ (createEl('select', 'session-select'));
+    providerSel.setAttribute('aria-label', 'LLM Provider');
+    providerSel.addEventListener('change', () => {
+      const cur = /** @type {any} */ (pane)._session;
+      if (!cur) return;
+      const nextProvider = providerSel.value;
+      const probe = appState.probedModels && appState.probedModels[nextProvider];
+      const pInfo = appState.providers[nextProvider];
+      const firstProbed = probe && Array.isArray(probe.models) && probe.models[0];
+      const defaultModel = firstProbed || (pInfo && pInfo.defaultModel) || cur.model || '';
+      vscode.postMessage({
+        type: 'updateSessionSettings',
+        sessionId: cur.id,
+        patch: { provider: nextProvider, model: defaultModel }
+      });
+      vscode.postMessage({ type: 'probeModels', provider: nextProvider, sessionId: cur.id });
+    });
+    controlsRow.appendChild(providerSel);
+
+    const modelSel = /** @type {HTMLSelectElement} */ (createEl('select', 'session-select'));
+    modelSel.setAttribute('aria-label', 'Model');
+    modelSel.addEventListener('change', () => {
+      const cur = /** @type {any} */ (pane)._session;
+      if (!cur) return;
+      vscode.postMessage({
+        type: 'updateSessionSettings',
+        sessionId: cur.id,
+        patch: { model: modelSel.value }
+      });
+    });
+    controlsRow.appendChild(modelSel);
+
+    const probeBtn = createEl('button', 'btn-probe', '↻');
+    probeBtn.setAttribute('type', 'button');
+    probeBtn.addEventListener('click', () => {
+      const cur = /** @type {any} */ (pane)._session;
+      if (!cur) return;
+      vscode.postMessage({ type: 'probeModels', provider: cur.provider, sessionId: cur.id });
+    });
+    controlsRow.appendChild(probeBtn);
+
+    const modeSel = /** @type {HTMLSelectElement} */ (createEl('select', 'session-select'));
+    modeSel.setAttribute('aria-label', 'Execution Mode');
+    modeSel.setAttribute('title', 'Execution guardrail mode: PLAN (read-only), ASK (approve each command), AUTO (in-scope auto-exec), BYPASS (skip approval except hard safety floor & Oracle)');
+    modeSel.addEventListener('change', () => {
+      const cur = /** @type {any} */ (pane)._session;
+      if (!cur) return;
+      vscode.postMessage({
+        type: 'updateSessionSettings',
+        sessionId: cur.id,
+        patch: { mode: modeSel.value }
+      });
+    });
+    controlsRow.appendChild(modeSel);
+
+    const personaSel = /** @type {HTMLSelectElement} */ (createEl('select', 'session-select'));
+    personaSel.setAttribute('aria-label', 'Persona');
+    personaSel.addEventListener('change', () => {
+      const cur = /** @type {any} */ (pane)._session;
+      if (!cur) return;
+      vscode.postMessage({
+        type: 'updateSessionSettings',
+        sessionId: cur.id,
+        patch: { persona: personaSel.value }
+      });
+    });
+    controlsRow.appendChild(personaSel);
+
+    header.appendChild(controlsRow);
+    const personaHint = createEl('div', 'persona-hint hidden');
+    header.appendChild(personaHint);
+    pane.appendChild(header);
+
+    const feed = createEl('div', 'session-messages');
+    pane.appendChild(feed);
+
+    const approvalsStack = createEl('div', 'session-approvals-stack hidden');
+    pane.appendChild(approvalsStack);
+
+    const composer = createEl('form', 'session-composer');
+    const input = /** @type {HTMLTextAreaElement} */ (createEl('textarea', 'session-input'));
+    const sendBtn = createEl('button', 'btn-accent btn-compact', 'Send');
+    sendBtn.setAttribute('type', 'submit');
+
+    composer.addEventListener('submit', (ev) => {
+      ev.preventDefault();
+      const cur = /** @type {any} */ (pane)._session;
+      if (!cur) return;
+      const prompt = input.value.trim();
+      if (!prompt) return;
+      input.value = '';
+      if (!Array.isArray(cur.messages)) cur.messages = [];
+      const prevLen = cur.messages.length;
+      const prevLastMsg = prevLen > 0 ? cur.messages[prevLen - 1] : null;
+      const prevLastKey = getMessageKey(prevLastMsg);
+      cur.messages.push({
+        role: 'user',
+        content: prompt,
+        timestamp: new Date().toISOString()
+      });
+      optimisticBusy.set(cur.id, {
+        prevLastKey,
+        prevLen: prevLen + 1,
+        prompt,
+        submittedAt: Date.now()
+      });
+      renderSessionGrid();
+      vscode.postMessage({ type: 'sendPrompt', sessionId: cur.id, prompt });
+    });
+
+    input.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter' && !ev.shiftKey) {
+        ev.preventDefault();
+        composer.requestSubmit();
+      }
+    });
+
+    composer.appendChild(input);
+    composer.appendChild(sendBtn);
+    pane.appendChild(composer);
+
+    /** @type {any} */ (pane)._refs = {
+      titleEl,
+      containerPill,
+      opsecBadge,
+      taintPill,
+      modeBadge,
+      closeSessBtn,
+      containerSel,
+      providerSel,
+      modelSel,
+      probeBtn,
+      modeSel,
+      personaSel,
+      personaHint,
+      feed,
+      approvalsStack,
+      input,
+      busyEl: null
+    };
+    return pane;
+  }
+
+  /**
+   * Incrementally patches an existing `.session-pane` DOM node without recreating `<select>` or `<textarea>` elements.
+   * @param {HTMLElement} pane
+   * @param {any} session
+   * @param {{ providerKeys: string[], modes: string[], personaKeys: string[], sortedContainers: Array<{ name: string, status: string, running: boolean }> }} ctx
+   * @param {boolean} isNewPane
+   */
+  function updateSessionPane(pane, session, ctx, isNewPane) {
+    /** @type {any} */ (pane)._session = session;
+    const r = /** @type {any} */ (pane)._refs;
+
+    // 1. Title, container pill, OPSEC/taint/mode badges
+    const titleText = session.title || session.name || session.id;
+    if (r.titleEl.textContent !== titleText) r.titleEl.textContent = titleText;
+
+    if (session.container) {
+      if (r.containerPill.textContent !== session.container) r.containerPill.textContent = session.container;
+      r.containerPill.classList.remove('hidden');
     } else {
-      const cols = Math.min(Math.max(sessions.length, 1), 4);
-      els.sessionGrid.classList.add(`cols-${cols}`);
+      r.containerPill.classList.add('hidden');
     }
 
-    if (sessions.length === 0) {
-      els.sessionGrid.appendChild(createEl('div', 'empty-state', 'No active sessions in this room. Click + SESSION to spawn a parallel operator pane.'));
-      return;
+    const local = isLocalProvider(session.provider);
+    let opsecLabel;
+    let opsecClass;
+    if (local) {
+      const loopbackMap = appState.localProviderLoopback || {};
+      const isLoopback = loopbackMap[session.provider] !== false;
+      opsecLabel = isLoopback ? 'LOCAL · AIR-GAP' : 'REMOTE · SELF-HOSTED';
+      opsecClass = isLoopback ? 'badge-local' : 'badge-cloud';
+    } else {
+      const isRedacted = appState.redactCloud !== false;
+      opsecLabel = isRedacted ? 'CLOUD · REDACTED' : 'CLOUD · UNREDACTED';
+      opsecClass = isRedacted ? 'badge-cloud' : 'badge-danger';
+    }
+    const nextOpsecClass = `opsec-badge ${opsecClass}`;
+    if (r.opsecBadge.className !== nextOpsecClass) r.opsecBadge.className = nextOpsecClass;
+    if (r.opsecBadge.textContent !== opsecLabel) r.opsecBadge.textContent = opsecLabel;
+
+    const taintInfo = appState.sessionTaints && appState.sessionTaints[session.id];
+    if (taintInfo && Number(taintInfo.count || 0) > 0) {
+      const taintLabel = `TAINTED:${taintInfo.count}`;
+      const idsPreview = Array.isArray(taintInfo.ids) ? taintInfo.ids.slice(-5).join(', ') : '';
+      const taintTitle = `CaMeL untrusted tool outputs tracked (${taintInfo.count}): ${idsPreview}`;
+      if (r.taintPill.textContent !== taintLabel) r.taintPill.textContent = taintLabel;
+      if (r.taintPill.getAttribute('title') !== taintTitle) r.taintPill.setAttribute('title', taintTitle);
+      r.taintPill.classList.remove('hidden');
+    } else {
+      r.taintPill.classList.add('hidden');
     }
 
-    const providerKeys = Object.keys(appState.providers || {});
-    const modes = Array.isArray(appState.modes) ? appState.modes : ['plan', 'ask', 'auto', 'bypass'];
-    const personaKeys = Object.keys(appState.personas || { operator: {}, mentor: {}, stealth: {} });
-    const sortedContainers = getSortedContainers();
+    const modeLabel = (session.mode || 'ask').toUpperCase();
+    if (r.modeBadge.textContent !== modeLabel) r.modeBadge.textContent = modeLabel;
 
-    for (const session of sessions) {
-      const pane = createEl('section', 'session-pane');
-      pane.setAttribute('data-session-id', session.id);
+    const closeTitle = `Close session "${session.title || session.id}"`;
+    if (r.closeSessBtn.getAttribute('title') !== closeTitle) {
+      r.closeSessBtn.setAttribute('title', closeTitle);
+      r.closeSessBtn.setAttribute('aria-label', `Close session ${session.title || session.id}`);
+    }
 
-      // Header
-      const header = createEl('header', 'session-header');
-      const topRow = createEl('div', 'session-header-row');
-      const titleGroup = createEl('div', 'session-controls');
-      titleGroup.appendChild(createEl('span', 'session-title', session.title || session.name || session.id));
-      if (session.container) {
-        titleGroup.appendChild(createEl('span', 'status-pill mono', session.container));
+    // 2. Selectors (options updated only when list actually changes)
+    const { providerKeys, modes, personaKeys, sortedContainers } = ctx;
+    const knownNames = new Set(sortedContainers.map((c) => c.name));
+    /** @type {Array<{ value: string, label: string, title?: string }>} */
+    const containerOpts = [];
+    if (sortedContainers.length === 0 && !session.container) {
+      containerOpts.push({ value: '', label: '(no container)' });
+    } else {
+      if (!session.container) {
+        const defaultRunning = sortedContainers.find((c) => c.running) || sortedContainers[0];
+        containerOpts.push({ value: '', label: defaultRunning ? `auto (${defaultRunning.name})` : '(no container)' });
       }
-      topRow.appendChild(titleGroup);
-
-      const badgeGroup = createEl('div', 'session-controls');
-      const local = isLocalProvider(session.provider);
-      let opsecLabel;
-      let opsecClass;
-      if (local) {
-        const loopbackMap = appState.localProviderLoopback || {};
-        const isLoopback = loopbackMap[session.provider] !== false;
-        opsecLabel = isLoopback ? 'LOCAL · AIR-GAP' : 'REMOTE · SELF-HOSTED';
-        opsecClass = isLoopback ? 'badge-local' : 'badge-cloud';
-      } else {
-        const isRedacted = appState.redactCloud !== false;
-        opsecLabel = isRedacted ? 'CLOUD · REDACTED' : 'CLOUD · UNREDACTED';
-        opsecClass = isRedacted ? 'badge-cloud' : 'badge-danger';
+      if (session.container && !knownNames.has(session.container)) {
+        containerOpts.push({ value: session.container, label: session.container });
       }
-      const opsecBadge = createEl('span', `opsec-badge ${opsecClass}`, opsecLabel);
-      badgeGroup.appendChild(opsecBadge);
+      for (const c of sortedContainers) {
+        containerOpts.push({
+          value: c.name,
+          label: c.running || !c.status ? c.name : `${c.name} (${c.status})`
+        });
+      }
+    }
+    syncSelectOptions(r.containerSel, containerOpts, session.container || '');
 
-      const taintInfo = appState.sessionTaints && appState.sessionTaints[session.id];
-      if (taintInfo && Number(taintInfo.count || 0) > 0) {
-        const taintPill = createEl('span', 'opsec-badge taint-badge', `TAINTED:${taintInfo.count}`);
-        const idsPreview = Array.isArray(taintInfo.ids) ? taintInfo.ids.slice(-5).join(', ') : '';
-        taintPill.setAttribute('title', `CaMeL untrusted tool outputs tracked (${taintInfo.count}): ${idsPreview}`);
-        badgeGroup.appendChild(taintPill);
+    const providerOpts = providerKeys.map((pk) => {
+      const pInfo = appState.providers[pk];
+      return {
+        value: pk,
+        label: (pInfo && (pInfo.name || pInfo.label)) ? (pInfo.name || pInfo.label) : pk
+      };
+    });
+    syncSelectOptions(r.providerSel, providerOpts, session.provider || '');
+
+    const probeEntry = (appState.probedModels && appState.probedModels[session.provider]) || null;
+    const pInfo = appState.providers && appState.providers[session.provider];
+    /** @type {string[]} */
+    const modelOptions = [];
+    if (probeEntry && Array.isArray(probeEntry.models)) {
+      for (const m of probeEntry.models) {
+        if (m && !modelOptions.includes(m)) modelOptions.push(m);
+      }
+    }
+    if (session.model && !modelOptions.includes(session.model)) {
+      modelOptions.unshift(session.model);
+    }
+    if (modelOptions.length === 0 && pInfo && pInfo.defaultModel) {
+      modelOptions.push(pInfo.defaultModel);
+    }
+    const modelTitle = probeEntry && probeEntry.live
+      ? `Live models probed from ${session.provider}`
+      : (probeEntry && probeEntry.error
+        ? `Probe note: ${probeEntry.error}`
+        : 'Click ↻ to probe live models from this provider');
+    if (r.modelSel.getAttribute('title') !== modelTitle) r.modelSel.setAttribute('title', modelTitle);
+    syncSelectOptions(r.modelSel, modelOptions.map((m) => ({ value: m, label: m })), session.model || '');
+
+    const probeTitle = probeEntry && probeEntry.error
+      ? `Probe models (${probeEntry.error})`
+      : `Probe live available models from ${session.provider}`;
+    if (r.probeBtn.getAttribute('title') !== probeTitle) r.probeBtn.setAttribute('title', probeTitle);
+
+    syncSelectOptions(r.modeSel, modes.map((m) => ({ value: m, label: m.toUpperCase() })), session.mode || 'ask');
+
+    const activePersonaObj = (appState.personas && appState.personas[session.persona]) || null;
+    const personaTooltip = activePersonaObj && activePersonaObj.description
+      ? `${activePersonaObj.name || session.persona}: ${activePersonaObj.description}`
+      : 'Select AI assistant persona (Operator = direct execution, Mentor = guided explanations, Stealth = OPSEC-first low noise)';
+    if (r.personaSel.getAttribute('title') !== personaTooltip) r.personaSel.setAttribute('title', personaTooltip);
+    const personaOpts = personaKeys.map((pe) => {
+      const peObj = appState.personas && appState.personas[pe];
+      return {
+        value: pe,
+        label: (peObj && peObj.name ? peObj.name : pe).toUpperCase(),
+        title: peObj && peObj.description ? peObj.description : ''
+      };
+    });
+    syncSelectOptions(r.personaSel, personaOpts, session.persona || 'operator');
+
+    const hintParts = [];
+    if (activePersonaObj && activePersonaObj.description) {
+      hintParts.push(`${(activePersonaObj.name || session.persona).toUpperCase()}: ${activePersonaObj.description}`);
+    }
+    if (probeEntry && probeEntry.live) {
+      hintParts.push(`MODELS: ${probeEntry.models.length} LIVE`);
+    } else if (probeEntry && probeEntry.error) {
+      hintParts.push(`MODELS: ${probeEntry.error}`);
+    }
+    if (hintParts.length > 0) {
+      const hintText = hintParts.join(' · ');
+      if (r.personaHint.textContent !== hintText) r.personaHint.textContent = hintText;
+      r.personaHint.classList.remove('hidden');
+    } else {
+      r.personaHint.classList.add('hidden');
+    }
+
+    // 3. Keyed incremental message feed patching
+    const feed = r.feed;
+    const atBottom = isNewPane || (feed.scrollHeight - feed.scrollTop - feed.clientHeight) <= 24;
+    const messages = Array.isArray(session.messages) ? session.messages : [];
+    const serverBusy = Array.isArray(appState.busySessions) && appState.busySessions.includes(session.id);
+    const isBusy = serverBusy || optimisticBusy.has(session.id);
+    let feedChanged = false;
+
+    const existingEmpty = feed.querySelector(':scope > .empty-state');
+    const existingCards = Array.from(feed.querySelectorAll(':scope > .msg-card'));
+
+    if (messages.length === 0) {
+      for (const card of existingCards) {
+        feed.removeChild(card);
+        feedChanged = true;
+      }
+      if (!existingEmpty) {
+        feed.insertBefore(
+          createEl('div', 'empty-state', 'Session ready. Enter an engagement objective, command request, or /oracle status below.'),
+          r.busyEl && r.busyEl.parentNode === feed ? r.busyEl : null
+        );
+        feedChanged = true;
+      }
+    } else {
+      if (existingEmpty) {
+        feed.removeChild(existingEmpty);
+        feedChanged = true;
+      }
+      /** @type {Map<string, HTMLElement[]>} */
+      const pool = new Map();
+      for (const card of existingCards) {
+        const k = /** @type {any} */ (card)._msgFullKey || '';
+        let queue = pool.get(k);
+        if (!queue) {
+          queue = [];
+          pool.set(k, queue);
+        }
+        queue.push(/** @type {HTMLElement} */ (card));
       }
 
-      badgeGroup.appendChild(createEl('span', 'mode-badge', (session.mode || 'ask').toUpperCase()));
-
-      const closeSessBtn = createEl('button', 'btn-icon', '×');
-      closeSessBtn.setAttribute('type', 'button');
-      closeSessBtn.setAttribute('title', `Close session "${session.title || session.id}"`);
-      closeSessBtn.setAttribute('aria-label', `Close session ${session.title || session.id}`);
-      closeSessBtn.addEventListener('click', () => {
-        const hasHistory = Array.isArray(session.messages) && session.messages.length > 0;
-        const doDelete = () => {
-          vscode.postMessage({ type: 'deleteSession', sessionId: session.id });
-        };
-        if (hasHistory) {
-          requestConfirm(
-            'CLOSE SESSION',
-            `Close session "${session.title || session.id}" and discard ${session.messages.length} message(s)?`,
-            doDelete
-          );
+      /** @type {HTMLElement[]} */
+      const nextCards = [];
+      for (const msg of messages) {
+        const role = msg.role || 'assistant';
+        const fullKey = `${msg.timestamp || ''}\0${role}\0${msg.content || ''}`;
+        const queue = pool.get(fullKey);
+        if (queue && queue.length > 0) {
+          nextCards.push(/** @type {HTMLElement} */ (queue.shift()));
         } else {
-          doDelete();
-        }
-      });
-      badgeGroup.appendChild(closeSessBtn);
-
-      topRow.appendChild(badgeGroup);
-      header.appendChild(topRow);
-
-      // Per-session selectors row
-      const controlsRow = createEl('div', 'session-controls');
-
-      // Per-session Container picker (running containers listed first)
-      const containerSel = /** @type {HTMLSelectElement} */ (createEl('select', 'session-select'));
-      containerSel.setAttribute('aria-label', 'Container');
-      containerSel.setAttribute('title', 'Target AITS execution container for this session');
-      const knownNames = new Set(sortedContainers.map((c) => c.name));
-      if (sortedContainers.length === 0 && !session.container) {
-        const emptyOpt = createEl('option', '', '(no container)');
-        emptyOpt.setAttribute('value', '');
-        containerSel.appendChild(emptyOpt);
-      } else {
-        if (!session.container) {
-          const defaultRunning = sortedContainers.find((c) => c.running) || sortedContainers[0];
-          const autoOpt = createEl('option', '', defaultRunning ? `auto (${defaultRunning.name})` : '(no container)');
-          autoOpt.setAttribute('value', '');
-          autoOpt.setAttribute('selected', 'selected');
-          containerSel.appendChild(autoOpt);
-        }
-        if (session.container && !knownNames.has(session.container)) {
-          const curOpt = createEl('option', '', session.container);
-          curOpt.setAttribute('value', session.container);
-          curOpt.setAttribute('selected', 'selected');
-          containerSel.appendChild(curOpt);
-        }
-        for (const c of sortedContainers) {
-          const label = c.running || !c.status ? c.name : `${c.name} (${c.status})`;
-          const opt = createEl('option', '', label);
-          opt.setAttribute('value', c.name);
-          if (c.name === session.container) opt.setAttribute('selected', 'selected');
-          containerSel.appendChild(opt);
+          nextCards.push(createMessageCard(msg, session.id));
+          feedChanged = true;
         }
       }
-      containerSel.addEventListener('change', () => {
-        vscode.postMessage({
-          type: 'updateSessionSettings',
-          sessionId: session.id,
-          patch: { container: containerSel.value }
-        });
-      });
-      controlsRow.appendChild(containerSel);
 
-      const providerSel = /** @type {HTMLSelectElement} */ (createEl('select', 'session-select'));
-      providerSel.setAttribute('aria-label', 'LLM Provider');
-      for (const pk of providerKeys) {
-        const pInfo = appState.providers[pk];
-        const opt = createEl('option', '', (pInfo && (pInfo.name || pInfo.label)) ? (pInfo.name || pInfo.label) : pk);
-        opt.setAttribute('value', pk);
-        if (pk === session.provider) opt.setAttribute('selected', 'selected');
-        providerSel.appendChild(opt);
-      }
-      providerSel.addEventListener('change', () => {
-        const nextProvider = providerSel.value;
-        const probe = appState.probedModels && appState.probedModels[nextProvider];
-        const pInfo = appState.providers[nextProvider];
-        const firstProbed = probe && Array.isArray(probe.models) && probe.models[0];
-        const defaultModel = firstProbed || (pInfo && pInfo.defaultModel) || session.model || '';
-        vscode.postMessage({
-          type: 'updateSessionSettings',
-          sessionId: session.id,
-          patch: { provider: nextProvider, model: defaultModel }
-        });
-        vscode.postMessage({ type: 'probeModels', provider: nextProvider, sessionId: session.id });
-      });
-      controlsRow.appendChild(providerSel);
-
-      // Live-probed Model dropdown + refresh probe button
-      const probeEntry = (appState.probedModels && appState.probedModels[session.provider]) || null;
-      const pInfo = appState.providers && appState.providers[session.provider];
-      /** @type {string[]} */
-      const modelOptions = [];
-      if (probeEntry && Array.isArray(probeEntry.models)) {
-        for (const m of probeEntry.models) {
-          if (m && !modelOptions.includes(m)) modelOptions.push(m);
-        }
-      }
-      if (session.model && !modelOptions.includes(session.model)) {
-        modelOptions.unshift(session.model);
-      }
-      if (modelOptions.length === 0 && pInfo && pInfo.defaultModel) {
-        modelOptions.push(pInfo.defaultModel);
-      }
-
-      const modelSel = /** @type {HTMLSelectElement} */ (createEl('select', 'session-select'));
-      modelSel.setAttribute('aria-label', 'Model');
-      if (probeEntry && probeEntry.live) {
-        modelSel.setAttribute('title', `Live models probed from ${session.provider}`);
-      } else if (probeEntry && probeEntry.error) {
-        modelSel.setAttribute('title', `Probe note: ${probeEntry.error}`);
-      } else {
-        modelSel.setAttribute('title', 'Click ↻ to probe live models from this provider');
-      }
-      for (const m of modelOptions) {
-        const opt = createEl('option', '', m);
-        opt.setAttribute('value', m);
-        if (m === session.model) opt.setAttribute('selected', 'selected');
-        modelSel.appendChild(opt);
-      }
-      modelSel.addEventListener('change', () => {
-        vscode.postMessage({
-          type: 'updateSessionSettings',
-          sessionId: session.id,
-          patch: { model: modelSel.value }
-        });
-      });
-      controlsRow.appendChild(modelSel);
-
-      const probeBtn = createEl('button', 'btn-probe', '↻');
-      probeBtn.setAttribute('type', 'button');
-      probeBtn.setAttribute(
-        'title',
-        probeEntry && probeEntry.error
-          ? `Probe models (${probeEntry.error})`
-          : `Probe live available models from ${session.provider}`
-      );
-      probeBtn.addEventListener('click', () => {
-        vscode.postMessage({ type: 'probeModels', provider: session.provider, sessionId: session.id });
-      });
-      controlsRow.appendChild(probeBtn);
-
-      const modeSel = /** @type {HTMLSelectElement} */ (createEl('select', 'session-select'));
-      modeSel.setAttribute('aria-label', 'Execution Mode');
-      modeSel.setAttribute('title', 'Execution guardrail mode: PLAN (read-only), ASK (approve each command), AUTO (in-scope auto-exec), BYPASS (skip approval except hard safety floor & Oracle)');
-      for (const m of modes) {
-        const opt = createEl('option', '', m.toUpperCase());
-        opt.setAttribute('value', m);
-        if (m === session.mode) opt.setAttribute('selected', 'selected');
-        modeSel.appendChild(opt);
-      }
-      modeSel.addEventListener('change', () => {
-        vscode.postMessage({
-          type: 'updateSessionSettings',
-          sessionId: session.id,
-          patch: { mode: modeSel.value }
-        });
-      });
-      controlsRow.appendChild(modeSel);
-
-      const personaSel = /** @type {HTMLSelectElement} */ (createEl('select', 'session-select'));
-      personaSel.setAttribute('aria-label', 'Persona');
-      const activePersonaObj = (appState.personas && appState.personas[session.persona]) || null;
-      const personaTooltip = activePersonaObj && activePersonaObj.description
-        ? `${activePersonaObj.name || session.persona}: ${activePersonaObj.description}`
-        : 'Select AI assistant persona (Operator = direct execution, Mentor = guided explanations, Stealth = OPSEC-first low noise)';
-      personaSel.setAttribute('title', personaTooltip);
-      for (const pe of personaKeys) {
-        const peObj = appState.personas && appState.personas[pe];
-        const opt = createEl('option', '', (peObj && peObj.name ? peObj.name : pe).toUpperCase());
-        opt.setAttribute('value', pe);
-        if (peObj && peObj.description) opt.setAttribute('title', peObj.description);
-        if (pe === session.persona) opt.setAttribute('selected', 'selected');
-        personaSel.appendChild(opt);
-      }
-      personaSel.addEventListener('change', () => {
-        vscode.postMessage({
-          type: 'updateSessionSettings',
-          sessionId: session.id,
-          patch: { persona: personaSel.value }
-        });
-      });
-      controlsRow.appendChild(personaSel);
-
-      header.appendChild(controlsRow);
-
-      // Compact 1-line Persona + Probe status hint
-      const hintParts = [];
-      if (activePersonaObj && activePersonaObj.description) {
-        hintParts.push(`${(activePersonaObj.name || session.persona).toUpperCase()}: ${activePersonaObj.description}`);
-      }
-      if (probeEntry && probeEntry.live) {
-        hintParts.push(`MODELS: ${probeEntry.models.length} LIVE`);
-      } else if (probeEntry && probeEntry.error) {
-        hintParts.push(`MODELS: ${probeEntry.error}`);
-      }
-      if (hintParts.length > 0) {
-        header.appendChild(createEl('div', 'persona-hint', hintParts.join(' · ')));
-      }
-
-      pane.appendChild(header);
-
-      // Messages
-      const feed = createEl('div', 'session-messages');
-      const messages = Array.isArray(session.messages) ? session.messages : [];
-      if (messages.length === 0) {
-        feed.appendChild(createEl('div', 'empty-state', 'Session ready. Enter an engagement objective, command request, or /oracle status below.'));
-      } else {
-        for (const msg of messages) {
-          const role = msg.role || 'assistant';
-          const card = createEl('article', `msg-card role-${role}`);
-          const meta = createEl('div', 'msg-meta');
-          meta.appendChild(createEl('span', '', role));
-          if (msg.timestamp) {
-            meta.appendChild(createEl('span', '', String(msg.timestamp).slice(11, 19)));
+      for (const queue of pool.values()) {
+        for (const leftover of queue) {
+          if (leftover.parentNode === feed) {
+            feed.removeChild(leftover);
+            feedChanged = true;
           }
-          card.appendChild(meta);
-          card.appendChild(renderMessageBody(msg.content || '', session.id, role));
-          feed.appendChild(card);
         }
       }
-      const serverBusy = Array.isArray(appState.busySessions) && appState.busySessions.includes(session.id);
-      if (serverBusy || optimisticBusy.has(session.id)) {
-        feed.appendChild(createEl('div', 'session-busy', 'PROCESSING...'));
-      }
-      pane.appendChild(feed);
 
-      // Pending approval queue for this session (supports multiple queued commands)
-      const rawPending = appState.pendingApprovals && appState.pendingApprovals[session.id];
-      const pendingList = Array.isArray(rawPending) ? rawPending : (rawPending ? [rawPending] : []);
-      if (pendingList.length > 0) {
-        const stack = createEl('div', 'session-approvals-stack');
+      for (let i = 0; i < nextCards.length; i += 1) {
+        const desired = nextCards[i];
+        const currentAtSlot = feed.children[i];
+        if (currentAtSlot !== desired) {
+          feed.insertBefore(desired, currentAtSlot || null);
+          feedChanged = true;
+        }
+      }
+    }
+
+    if (isBusy) {
+      if (!r.busyEl) {
+        r.busyEl = createEl('div', 'session-busy', 'PROCESSING...');
+      }
+      if (r.busyEl.parentNode !== feed || feed.lastElementChild !== r.busyEl) {
+        feed.appendChild(r.busyEl);
+        feedChanged = true;
+      }
+    } else if (r.busyEl && r.busyEl.parentNode === feed) {
+      feed.removeChild(r.busyEl);
+      feedChanged = true;
+    }
+
+    if (isNewPane || (atBottom && feedChanged)) {
+      feed.scrollTop = feed.scrollHeight;
+    }
+
+    // 4. Approval banner stack (rebuild only when pending list changes)
+    const rawPending = appState.pendingApprovals && appState.pendingApprovals[session.id];
+    const pendingList = Array.isArray(rawPending) ? rawPending : (rawPending ? [rawPending] : []);
+    const apprKey = pendingList.map((p) => `${p.id}|${p.oracleDecisionId || ''}|${p.oracleAsk ? 1 : 0}|${p.outOfScope ? 1 : 0}|${p.command || ''}|${p.reason || ''}`).join('\n');
+    if (r.approvalsStack.dataset.apprKey !== apprKey) {
+      r.approvalsStack.dataset.apprKey = apprKey;
+      clearEl(r.approvalsStack);
+      if (pendingList.length === 0) {
+        r.approvalsStack.classList.add('hidden');
+      } else {
+        r.approvalsStack.classList.remove('hidden');
         for (const pending of pendingList) {
           const bar = createEl('div', 'approval-bar');
           const barHead = createEl('div', 'approval-header');
@@ -988,64 +1187,78 @@
           actions.appendChild(approveBtn);
           actions.appendChild(denyBtn);
           bar.appendChild(actions);
-          stack.appendChild(bar);
+          r.approvalsStack.appendChild(bar);
         }
-        pane.appendChild(stack);
       }
+    }
 
-      // Prompt Composer
-      const composer = createEl('form', 'session-composer');
-      const input = /** @type {HTMLTextAreaElement} */ (createEl('textarea', 'session-input'));
-      input.setAttribute('placeholder', `Prompt ${session.title || session.name || 'session'}...`);
-      const sendBtn = createEl('button', 'btn-accent btn-compact', 'Send');
-      sendBtn.setAttribute('type', 'submit');
+    // 5. Composer placeholder (never recreates <textarea>)
+    const placeholder = `Prompt ${session.title || session.name || 'session'}...`;
+    if (r.input.getAttribute('placeholder') !== placeholder) {
+      r.input.setAttribute('placeholder', placeholder);
+    }
+  }
 
-      composer.addEventListener('submit', (ev) => {
-        ev.preventDefault();
-        const prompt = input.value.trim();
-        if (!prompt) return;
-        input.value = '';
-        // Optimistic user message render so standalone HTTP mode shows prompt immediately
-        if (!Array.isArray(session.messages)) session.messages = [];
-        const prevLen = session.messages.length;
-        session.messages.push({
-          role: 'user',
-          content: prompt,
-          timestamp: new Date().toISOString()
-        });
-        optimisticBusy.set(session.id, prevLen + 1);
-        renderSessionGrid();
-        vscode.postMessage({ type: 'sendPrompt', sessionId: session.id, prompt });
-      });
+  function renderSessionGrid() {
+    const room = getActiveRoom();
+    const sessions = room && Array.isArray(room.sessions) ? room.sessions : [];
 
-      input.addEventListener('keydown', (ev) => {
-        if (ev.key === 'Enter' && !ev.shiftKey) {
-          ev.preventDefault();
-          composer.requestSubmit();
-        }
-      });
+    els.sessionGrid.className = 'session-grid';
+    if (sessions.length >= 5) {
+      els.sessionGrid.classList.add('cols-many');
+    } else {
+      const cols = Math.min(Math.max(sessions.length, 1), 4);
+      els.sessionGrid.classList.add(`cols-${cols}`);
+    }
 
-      composer.appendChild(input);
-      composer.appendChild(sendBtn);
-      pane.appendChild(composer);
+    /** @type {Map<string, HTMLElement>} */
+    const existingById = new Map();
+    for (const oldPane of Array.from(els.sessionGrid.querySelectorAll(':scope > .session-pane'))) {
+      const sid = oldPane.getAttribute('data-session-id');
+      if (sid) existingById.set(sid, /** @type {HTMLElement} */ (oldPane));
+    }
 
-      els.sessionGrid.appendChild(pane);
-      const prev = prevPanes.get(session.id);
-      if (prev) {
-        input.value = prev.value;
-        if (prev.focused) {
-          input.focus();
-          if (typeof prev.selStart === 'number' && typeof prev.selEnd === 'number') {
-            try {
-              input.setSelectionRange(prev.selStart, prev.selEnd);
-            } catch (_) {
-              // ignore selection errors
-            }
-          }
-        }
-        feed.scrollTop = prev.atBottom ? feed.scrollHeight : prev.scrollTop;
-      } else {
-        feed.scrollTop = feed.scrollHeight;
+    if (sessions.length === 0) {
+      for (const oldPane of existingById.values()) {
+        els.sessionGrid.removeChild(oldPane);
+      }
+      if (!els.sessionGrid.querySelector(':scope > .empty-state')) {
+        els.sessionGrid.appendChild(createEl('div', 'empty-state', 'No active sessions in this room. Click + SESSION to spawn a parallel operator pane.'));
+      }
+      return;
+    }
+
+    const emptyNode = els.sessionGrid.querySelector(':scope > .empty-state');
+    if (emptyNode) {
+      els.sessionGrid.removeChild(emptyNode);
+    }
+
+    const desiredIds = new Set(sessions.map((s) => s.id));
+    for (const [sid, oldPane] of existingById.entries()) {
+      if (!desiredIds.has(sid)) {
+        els.sessionGrid.removeChild(oldPane);
+        existingById.delete(sid);
+      }
+    }
+
+    const ctx = {
+      providerKeys: Object.keys(appState.providers || {}),
+      modes: Array.isArray(appState.modes) ? appState.modes : ['plan', 'ask', 'auto', 'bypass'],
+      personaKeys: Object.keys(appState.personas || { operator: {}, mentor: {}, stealth: {} }),
+      sortedContainers: getSortedContainers()
+    };
+
+    for (let i = 0; i < sessions.length; i += 1) {
+      const session = sessions[i];
+      let pane = existingById.get(session.id);
+      const isNewPane = !pane;
+      if (!pane) {
+        pane = createSessionPane(session);
+      }
+      updateSessionPane(pane, session, ctx, isNewPane);
+      const currentChild = els.sessionGrid.children[i];
+      if (currentChild !== pane) {
+        els.sessionGrid.insertBefore(pane, currentChild || null);
       }
     }
   }
@@ -1715,14 +1928,19 @@
         }
       }
     }
-    for (const [sid, minLen] of optimisticBusy.entries()) {
+    const now = Date.now();
+    for (const [sid, entry] of optimisticBusy.entries()) {
       const sess = sessionById.get(sid);
       if (!sess || serverBusySet.has(sid)) {
         optimisticBusy.delete(sid);
         continue;
       }
       const msgs = Array.isArray(sess.messages) ? sess.messages : [];
-      if (msgs.length > minLen || (msgs.length === minLen && msgs[minLen - 1] && msgs[minLen - 1].role !== 'user')) {
+      const lastMsg = msgs.length > 0 ? msgs[msgs.length - 1] : null;
+      const curLastKey = getMessageKey(lastMsg);
+      const elapsed = now - entry.submittedAt;
+      const waitingForReply = Boolean(lastMsg && lastMsg.role === 'user' && lastMsg.content === entry.prompt);
+      if (elapsed > 120000 || (!waitingForReply && (curLastKey !== entry.prevLastKey || msgs.length > entry.prevLen))) {
         optimisticBusy.delete(sid);
       }
     }

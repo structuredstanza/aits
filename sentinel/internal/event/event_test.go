@@ -614,6 +614,15 @@ func TestVerifyChainStrictC10RejectsStrippingPrefixUnknownAndDupKeys(t *testing.
 	if err != nil || vr.Valid {
 		t.Fatalf("C10: expected duplicate nested JSON key to fail VerifyChain, got vr=%+v err=%v", vr, err)
 	}
+
+	// 5. Case-insensitive duplicate JSON key rejected ("raw_command" + "RAW_COMMAND").
+	dupCasePath := filepath.Join(tmp, "dup_case.json")
+	dupCaseLine := strings.TrimSuffix(validLine, "}") + `,"RAW_COMMAND":"evil"}` + "\n"
+	_ = os.WriteFile(dupCasePath, []byte(dupCaseLine), 0o640)
+	vr, err = VerifyChain(dupCasePath)
+	if err != nil || vr.Valid {
+		t.Fatalf("expected case-insensitive duplicate JSON key to fail VerifyChain, got vr=%+v err=%v", vr, err)
+	}
 }
 
 func TestRedactCommandC11(t *testing.T) {
@@ -643,9 +652,15 @@ func TestRedactCommandC11(t *testing.T) {
 		},
 		{
 			name:    "exports_and_cloud_tokens",
-			in:      `export AWS_SECRET=mysecretval API_TOKEN="tok_123" && echo AKIAIOSFODNN7EXAMPLE ghp_1234567890abcdefghijklmnopqrstuvwxyz sk-proj-abcdefghijklmnop123456`,
-			absent:  []string{"mysecretval", "tok_123", "AKIAIOSFODNN7EXAMPLE", "ghp_1234567890abcdefghijklmnopqrstuvwxyz", "sk-proj-abcdefghijklmnop123456"},
-			present: []string{"export AWS_SECRET=[REDACTED]", "API_TOKEN=[REDACTED]", "[REDACTED:AWS_ACCESS_KEY]", "[REDACTED:GITHUB_TOKEN]", "[REDACTED:API_KEY]"},
+			in:      `export AWS_SECRET=mysecretval API_TOKEN="tok_123" && echo AKIAIOSFODNN7EXAMPLE ASIA1234567890ABCDEF AIDA1234567890ABCDEF AROA1234567890ABCDEF AIzaSyDummyKey1234567890abcdefghijklmno ghp_1234567890abcdefghijklmnopqrstuvwxyz github_pat_1234567890abcdefghij12345 sk-ant-1234567890abcdef sk-or-1234567890abcdef sk-proj-abcdefghijklmnop123456`,
+			absent:  []string{"mysecretval", "tok_123", "AKIAIOSFODNN7EXAMPLE", "ASIA1234567890ABCDEF", "AIDA1234567890ABCDEF", "AROA1234567890ABCDEF", "AIzaSyDummyKey1234567890abcdefghijklmno", "ghp_1234567890abcdefghijklmnopqrstuvwxyz", "github_pat_1234567890abcdefghij12345", "sk-ant-1234567890abcdef", "sk-or-1234567890abcdef", "sk-proj-abcdefghijklmnop123456"},
+			present: []string{"export AWS_SECRET=[REDACTED]", "API_TOKEN=[REDACTED]", "[REDACTED:AWS_ACCESS_KEY]", "[REDACTED:GCP_API_KEY]", "[REDACTED:GITHUB_TOKEN]", "[REDACTED:API_KEY]"},
+		},
+		{
+			name:    "curl_basic_auth_user_flags",
+			in:      `curl -u alice:BasicSecret99 --user=bob:UserFlagPass --proxy-user 'px:ProxyPass1!' https://target.local && nxc smb 10.10.10.5 -u admin -p $PASS && curl -u carol:$CAROL_PASS https://target.local`,
+			absent:  []string{"BasicSecret99", "UserFlagPass", "ProxyPass1!"},
+			present: []string{"-u alice:[REDACTED]", "--user=bob:[REDACTED]", "--proxy-user 'px:[REDACTED]'", "-u admin", "-u carol:$CAROL_PASS"},
 		},
 		{
 			name:    "preserves_env_var_refs",

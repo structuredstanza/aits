@@ -10,9 +10,11 @@ const path = require('node:path');
 const Module = require('node:module');
 
 const { OpsecClient, expandSocketPath } = require('../src/opsecClient');
-const { MODES, evaluateCommandWithOracle } = require('../src/guardrails');
+const { MODES, evaluateCommand, evaluateCommandWithOracle } = require('../src/guardrails');
+const { MCPBridge } = require('../src/mcpBridge');
 const { LLMRouter } = require('../src/providers');
 const { BenchCore, handleOracleSlashCommand: coreHandleOracleSlashCommand } = require('../src/benchCore');
+const { handleOracleSlashCommand: directHandleOracleSlashCommand } = require('../src/oracleCommands');
 
 /**
  * Starts a real Node HTTP server listening on a temporary Unix Domain Socket.
@@ -641,13 +643,17 @@ test('BenchCore syncs oracleApprovals/pendingApprovals, tracks session taints, a
     assert.match(slashRes.text || '', / \| ASK: 1$/);
 
     const emitted = [];
+    const mcpExecCalls = [];
     const core = new BenchCore({
       aitsHome: tmpDir,
       storageDir: tmpDir,
       opsecClient: client,
       listContainers: async () => [{ name: 'aits-kali', status: 'running' }],
       mcpBridge: {
-        execCommand: async (_ctr, cmd) => (cmd === 'whoami' ? 'root\n' : { stdout: 'ok', taint_id: 'tnt-mcp-999' })
+        execCommand: async (ctr, cmd, timeoutSec, opts) => {
+          mcpExecCalls.push({ ctr, cmd, timeoutSec, opts });
+          return cmd === 'whoami' ? 'root\n' : { stdout: 'ok', taint_id: 'tnt-mcp-999' };
+        }
       },
       llmRouter: {
         chat: async () => ({ content: '```bash\nid\n```' })
@@ -678,18 +684,22 @@ test('BenchCore syncs oracleApprovals/pendingApprovals, tracks session taints, a
     assert.equal(snap2.oracle.pendingApprovals, 0);
     assert.equal(snap2.oracleApprovals.length, 0);
 
-    // Session taint tracking + ASK mode approval forwarding oracleDecisionId
+    // Session taint tracking + ASK mode approval forwarding oracleDecisionId once to mcpBridge
     const sess = core.getActiveRoom().sessions[0];
     await core._executeInContainer(sess.id, 'aits-kali', 'whoami');
+    assert.deepEqual(mcpExecCalls[0].opts, { agentId: sess.id });
     const taints = Array.from(core.sessionTaints.get(sess.id) || []);
     assert.equal(taints.length, 1);
     assert.match(taints[0], /^tnt-[0-9a-f]{12}$/);
 
     await core._executeInContainer(sess.id, 'aits-kali', 'env');
+    assert.deepEqual(mcpExecCalls[1].opts, { agentId: sess.id });
     const taintsAfterMcp = Array.from(core.sessionTaints.get(sess.id) || []);
     assert.ok(taintsAfterMcp.includes('tnt-mcp-999'));
 
     await core.handleMessage({ type: 'sendPrompt', sessionId: sess.id, prompt: 'run id' });
+    assert.equal(evalCalls.length, 1);
+    assert.equal(evalCalls[0].tool, 'exec_command');
     assert.equal(evalCalls[0].agent_id, sess.id);
     assert.deepEqual(evalCalls[0].taint_ids, taintsAfterMcp);
 
@@ -699,8 +709,10 @@ test('BenchCore syncs oracleApprovals/pendingApprovals, tracks session taints, a
     assert.equal(decideCalls.length, 2);
     assert.equal(decideCalls[1].decision_id, 'dec-bench-1');
     assert.equal(decideCalls[1].decision, 'approve');
-    assert.equal(evalCalls[1].approval_id, 'dec-bench-1');
-    assert.equal(evalCalls[1].agent_id, sess.id);
+    assert.equal(evalCalls.length, 1, 'decideApproval must NOT trigger a second /v1/evaluate before aits-mcp consumes approval_id');
+    assert.equal(mcpExecCalls.length, 3);
+    assert.equal(mcpExecCalls[2].cmd, 'id');
+    assert.deepEqual(mcpExecCalls[2].opts, { agentId: sess.id, approvalId: 'dec-bench-1' });
   } finally {
     await srv.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -1134,5 +1146,137 @@ test('H5.3: OpsecClient.screen() fails closed (blocked: true) on ASK and lowerca
     assert.equal(allowRes.verdict, 'ALLOW');
   } finally {
     await srv.close();
+  }
+});
+
+test('Fix #1: MCPBridge forwards agent_id/approval_id, approveCommand fails closed when decideApproval throws, and local approval still evaluates Oracle', async () => {
+  assert.equal(coreHandleOracleSlashCommand, directHandleOracleSlashCommand);
+
+  // 1. MCPBridge.execCommand passes agent_id and approval_id
+  const sentArgs = [];
+  const bridge = new MCPBridge({
+    transport: {
+      async send(req) {
+        if (req.method === 'initialize') return { jsonrpc: '2.0', id: req.id, result: { ok: true } };
+        if (req.method === 'notifications/initialized') return null;
+        if (req.method === 'tools/call') {
+          sentArgs.push(req.params.arguments);
+          return { jsonrpc: '2.0', id: req.id, result: { content: [{ type: 'text', text: '{"exit_code":0,"stdout":"ok"}' }] } };
+        }
+        return { jsonrpc: '2.0', id: req.id, result: {} };
+      }
+    }
+  });
+  await bridge.start();
+  await bridge.execCommand('aits-kali', 'id', 60, { agentId: 'sess-123', approvalId: 'dec-appr-1' });
+  assert.deepEqual(sentArgs[0], {
+    container_name: 'aits-kali',
+    command: 'id',
+    timeout_sec: 60,
+    agent_id: 'sess-123',
+    approval_id: 'dec-appr-1'
+  });
+  await bridge.stop();
+
+  // 2. Fail-closed when decideApproval throws + !oracleDecisionId fallback still evaluates Oracle
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'aits-bench-fix1-'));
+  let failDecide = true;
+  let nextEval = { verdict: 'ASK', decision_id: 'dec-ask-only', reason: 'needs approval' };
+  const evalSeen = [];
+
+  const srv = await startMockUdsServer((req, body, res) => {
+    if (req.url === '/v1/approvals/decide' && req.method === 'POST') {
+      if (failDecide) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'oracle database locked' }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ approval: { decision_id: body.decision_id, status: 'approved' } }));
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    if (req.url === '/v1/evaluate' && req.method === 'POST') {
+      evalSeen.push(body);
+      res.end(JSON.stringify(nextEval));
+      return;
+    }
+    if (req.url === '/v1/screen' && req.method === 'POST') {
+      res.end(JSON.stringify({ blocked: false, verdict: 'ALLOW' }));
+      return;
+    }
+    if (req.url === '/v1/status') {
+      res.end(JSON.stringify({ status: 'ok', oracle_enabled: true, posture: 'stealth', roe_loaded: true }));
+      return;
+    }
+    res.end('{}');
+  });
+
+  try {
+    const client = new OpsecClient({ socketPath: srv.socketPath });
+    const execCalls = [];
+    const core = new BenchCore({
+      aitsHome: tmpDir,
+      storageDir: tmpDir,
+      opsecClient: client,
+      listContainers: async () => [{ name: 'aits-kali', status: 'running' }],
+      mcpBridge: {
+        execCommand: async (ctr, cmd, _t, opts) => {
+          execCalls.push({ ctr, cmd, opts });
+          return { stdout: 'executed', exit_code: 0 };
+        }
+      }
+    });
+
+    const sess = core.getActiveRoom().sessions[0];
+    core.store.updateSessionSettings(sess.id, { mode: 'ask', container: 'aits-kali' });
+
+    // Queue command with Oracle ASK decision_id
+    await core.handleMessage({ type: 'runCommand', sessionId: sess.id, command: 'nmap -sV 10.10.10.5' });
+    const apprId = Array.from(core.pendingApprovals.keys())[0];
+    assert.ok(apprId);
+    assert.equal(evalSeen.length, 1);
+    assert.equal(evalSeen[0].tool, 'exec_command');
+
+    // Approve while decideApproval throws HTTP 500 -> MUST fail closed and NOT execute
+    await core.handleMessage({ type: 'approveCommand', approvalId: apprId });
+    assert.equal(execCalls.length, 0, 'Must NOT execute when decideApproval throws');
+    assert.equal(evalSeen.length, 1, 'Must NOT re-evaluate when decideApproval throws');
+    const lastMsg = core.findSessionById(sess.id).session.messages.at(-1);
+    assert.equal(lastMsg.role, 'guardrail');
+    assert.match(lastMsg.content, /FAIL-CLOSED/i);
+
+    // Local Bench-only approval (!oracleDecisionId): queues with /oracle off, then /oracle on, then approve -> evaluates Oracle DENY
+    await core.handleMessage({ type: 'sendPrompt', sessionId: sess.id, prompt: '/oracle off' });
+    await core.handleMessage({ type: 'runCommand', sessionId: sess.id, command: 'masscan 10.10.10.5' });
+    const localApprId = Array.from(core.pendingApprovals.keys())[0];
+    assert.equal(core.pendingApprovals.get(localApprId).oracleDecisionId, '');
+
+    await core.handleMessage({ type: 'sendPrompt', sessionId: sess.id, prompt: '/oracle on' });
+    nextEval = { verdict: 'DENY', decision_id: 'dec-deny-local', reason: 'blocked by policy' };
+    await core.handleMessage({ type: 'approveCommand', approvalId: localApprId });
+    assert.equal(execCalls.length, 0, 'Local approval without oracleDecisionId must still gate via Oracle DENY');
+    assert.equal(evalSeen.length, 2);
+    assert.equal(evalSeen[1].tool, 'exec_command');
+  } finally {
+    await srv.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('Fix #13: HARD_SAFETY_FLOOR blocks unshare, chroot /host, /proc/sysrq-trigger, release_agent/notify_on_release, and wipefs/shred', () => {
+  const newDangerous = [
+    'unshare -Ur /bin/sh',
+    'chroot /host /bin/bash',
+    'echo b > /proc/sysrq-trigger',
+    'echo /tmp/p > /sys/fs/cgroup/rdma/release_agent',
+    'echo 1 > /sys/fs/cgroup/rdma/x/notify_on_release',
+    'wipefs -a /dev/sda',
+    'shred -vfz -n 3 /dev/nvme0n1'
+  ];
+  for (const cmd of newDangerous) {
+    const res = evaluateCommand({ command: cmd, mode: MODES.BYPASS });
+    assert.equal(res.allowed, false, `Expected blocked for "${cmd}"`);
+    assert.equal(res.blockedBySafetyFloor, true, `Expected blockedBySafetyFloor for "${cmd}"`);
   }
 });

@@ -167,8 +167,10 @@ var commandRedactRules = func() []cmdRedactRule {
 		replacement string
 	}{
 		{`-----BEGIN [A-Z0-9 ]+ PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]+ PRIVATE KEY-----`, "[REDACTED:PRIVATE_KEY]"},
-		{`\bAKIA[0-9A-Z]{16}\b`, "[REDACTED:AWS_ACCESS_KEY]"},
-		{`\bgh[pousr]_[A-Za-z0-9]{36,}\b`, "[REDACTED:GITHUB_TOKEN]"},
+		{`\bA(?:KIA|SIA|IDA|ROA)[0-9A-Z]{16}\b`, "[REDACTED:AWS_ACCESS_KEY]"},
+		{`\b(?:gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{20,})\b`, "[REDACTED:GITHUB_TOKEN]"},
+		{`\bAIza[0-9A-Za-z_-]{35}\b`, "[REDACTED:GCP_API_KEY]"},
+		{`\bsk-(?:ant|or|proj)-[A-Za-z0-9_-]{16,}\b`, "[REDACTED:API_KEY]"},
 		{`\bsk-[A-Za-z0-9_-]{20,}\b`, "[REDACTED:API_KEY]"},
 		{`\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b`, "[REDACTED:JWT]"},
 		{`\b[a-fA-F0-9]{32}:[a-fA-F0-9]{32}\b`, "[REDACTED:NTLM_HASH]"},
@@ -176,6 +178,9 @@ var commandRedactRules = func() []cmdRedactRule {
 		{`(?i)((?:^|\s)(?:export\s+)?[A-Za-z0-9_]*(?:PASS(?:WORD|WD)?|TOKEN|SECRET|KEY|HASH)[A-Za-z0-9_]*=)(?:'[^']*'|"[^"]*"|[^$\s'"][^\s'"]*)`, "${1}" + RedactedPlaceholder},
 		{`(?i)((?:^|\s)--(?:password|passwd|pass)(?:=|\s+))(?:'[^']*'|"[^"]*"|[^$\s'"-][^\s'"]*)`, "${1}" + RedactedPlaceholder},
 		{`((?:^|\s)-p(?:=|\s+))(?:'[^']*'|"[^"]*"|[^$\s'"-][^\s'"]*)`, "${1}" + RedactedPlaceholder},
+		{`((?:^|\s)(?:--(?:proxy-)?user(?:=|\s+)|-u(?:=|\s+))'[^:\s']*:)(?:[^$'][^']*)'`, "${1}" + RedactedPlaceholder + "'"},
+		{`((?:^|\s)(?:--(?:proxy-)?user(?:=|\s+)|-u(?:=|\s+))"[^:\s"]*:)(?:[^$"][^"]*)"`, "${1}" + RedactedPlaceholder + `"`},
+		{`((?:^|\s)(?:--(?:proxy-)?user(?:=|\s+)|-u(?:=|\s+))[^:\s'"]*:)(?:'[^']*'|"[^"]*"|[^$\s'"]+)`, "${1}" + RedactedPlaceholder},
 		{`(?i)(authorization\s*:\s*(?:bearer|basic|token)\s+)[^\s'"]+`, "${1}" + RedactedPlaceholder},
 		{`((?:^|[\s'"/]|://)[^:\s/@'"]+:)(?:[^$\s/@'"][^\s/@'"]*)@`, "${1}" + RedactedPlaceholder + "@"},
 		{`((?:^|\s|['"])[A-Za-z0-9._-]+[/\\][A-Za-z0-9._-]+:)(?:'[^']*'|"[^"]*"|[^$\s'"@][^\s'"@]*)`, "${1}" + RedactedPlaceholder},

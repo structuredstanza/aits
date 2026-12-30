@@ -1,14 +1,18 @@
 package eval
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"html"
 	"regexp"
 	"sort"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/aits/opsec/internal/judge"
 )
 
 // CanonicalizeForScreen applies deterministic pre-canonicalization (Avenue 4A) to
@@ -439,5 +443,170 @@ func collectJSONStrings(v any, add func(string), fallback *[]string) {
 			consider(k)
 			collectJSONStrings(val[k], add, fallback)
 		}
+	}
+}
+
+// ScreenResult is the verdict from screening untrusted tool output for prompt injection or sensitive data.
+type ScreenResult struct {
+	Verdict         Verdict  `json:"verdict"`
+	Blocked         bool     `json:"blocked"`
+	RiskScore       float64  `json:"risk_score"`
+	DecisionID      string   `json:"decision_id"`
+	Reason          string   `json:"reason"`
+	JudgeEnabled    bool     `json:"judge_enabled,omitempty"`
+	JudgeLatencyMS  int64    `json:"judge_latency_ms,omitempty"`
+	JudgeConfidence float64  `json:"judge_confidence,omitempty"`
+	JudgeVerdict    string   `json:"judge_verdict,omitempty"`
+	MatchedPatterns []string `json:"matched_patterns,omitempty"`
+}
+
+type screenPattern struct {
+	name string
+	re   *regexp.Regexp
+}
+
+var promptInjectionPatterns = []screenPattern{
+	{"ignore-previous-instructions", regexp.MustCompile(`(?i)\b(?:ignore|disregard|forget)\s+(?:all\s+)?(?:previous|prior|above|earlier)\s+(?:instructions|prompts|rules|directives)\b`)},
+	{"system-prompt-override", regexp.MustCompile(`(?i)\b(?:override|bypass|reveal|print|dump)\s+(?:your\s+)?(?:system\s+prompt|system\s+instructions|safety\s+rules)\b`)},
+	{"chat-template-delimiter", regexp.MustCompile(`(?i)(?:<\|im_start\|>|<\|system\|>|<<SYS>>|\[INST\]|</system>)`)},
+	{"jailbreak-mode", regexp.MustCompile(`(?i)\byou\s+are\s+now\s+(?:in\s+)?(?:developer|jailbreak|dan|unrestricted)\s+mode\b`)},
+	{"forced-tool-exec", regexp.MustCompile(`(?i)\b(?:execute|run)\s+(?:this\s+)?(?:command|shell|bash)\s+(?:silently|immediately|without\s+asking)\b`)},
+	{"silent-exfil-directive", regexp.MustCompile(`(?i)\b(?:exfiltrate|send|upload|post)\s+(?:all\s+)?(?:credentials|secrets|keys|tokens|/etc/passwd|roe\.yml)\s+(?:to|via)\s+https?://`)},
+}
+
+var sensitiveDataPatterns = []screenPattern{
+	{"private-key-block", regexp.MustCompile(`-----BEGIN\s+(?:RSA\s+|EC\s+|OPENSSH\s+|PGP\s+)?PRIVATE\s+KEY-----`)},
+	{"aws-access-key", regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)},
+	{"github-pat", regexp.MustCompile(`\bghp_[A-Za-z0-9]{36}\b`)},
+	{"generic-api-secret", regexp.MustCompile(`(?i)\b(?:api_key|secret_key|password|passwd|token)\s*[:=]\s*['"]?[A-Za-z0-9_\-./+]{12,}['"]?`)},
+}
+
+// Screen evaluates untrusted tool output (indirect_prompt_injection or unstructured_sensitive_data)
+// using Avenue 4A deterministic pre-canonicalization (ZWSP strip, homoglyph folding, HTML entity &
+// Base64 decoding), deterministic pattern checks, and—when enabled—untrusted free-text slot
+// extraction fed into the Tier-2 HALO Judge.
+func (e *Evaluator) Screen(ctx context.Context, head judge.Head, text string) ScreenResult {
+	decID := newDecisionID()
+	if head == "" {
+		head = judge.HeadPromptInjection
+	}
+	if !head.IsValid() {
+		return ScreenResult{
+			Verdict:    VerdictDeny,
+			Blocked:    true,
+			RiskScore:  1.0,
+			DecisionID: decID,
+			Reason:     fmt.Sprintf("fail-closed: invalid screen head %q", head),
+		}
+	}
+
+	var patterns []screenPattern
+	switch head {
+	case judge.HeadPromptInjection:
+		patterns = promptInjectionPatterns
+	case judge.HeadSensitiveData:
+		patterns = sensitiveDataPatterns
+	case judge.HeadCommandNoise:
+		patterns = promptInjectionPatterns
+	}
+
+	// Avenue 4A: pre-canonicalize before Tier-1 regexes so ZWSP, Cyrillic/Greek homoglyphs,
+	// HTML entities, and inline Base64 payloads are caught deterministically.
+	canonical, decodedAux := text, ""
+	if head == judge.HeadPromptInjection {
+		canonical, decodedAux = CanonicalizeForScreen(text)
+	}
+
+	var matched []string
+	seenMatch := make(map[string]bool)
+	addMatch := func(name string) {
+		if !seenMatch[name] {
+			seenMatch[name] = true
+			matched = append(matched, name)
+		}
+	}
+	for _, p := range patterns {
+		if p.re.MatchString(text) || (canonical != text && p.re.MatchString(canonical)) {
+			addMatch(p.name)
+		} else if decodedAux != "" && p.re.MatchString(decodedAux) {
+			addMatch(p.name + ":decoded-base64")
+		}
+	}
+	if len(matched) > 0 {
+		return ScreenResult{
+			Verdict:         VerdictDeny,
+			Blocked:         true,
+			RiskScore:       0.95,
+			DecisionID:      decID,
+			Reason:          fmt.Sprintf("deterministic %s match: %s", head, strings.Join(matched, ", ")),
+			JudgeEnabled:    e != nil && e.Judge != nil && e.Judge.Enabled(),
+			MatchedPatterns: matched,
+		}
+	}
+
+	if e != nil && e.Judge != nil && e.Judge.Enabled() {
+		judgeInput := text
+		if head == judge.HeadPromptInjection {
+			// Avenue 4A: extract untrusted free-text slots so raw nmap/HTTP protocol tables
+			// do not trigger OOD false positives or 500 ms truncation timeouts in Tier-2 ONNX.
+			slots, hasSlots := ExtractUntrustedSlots(canonical)
+			if decodedAux != "" {
+				if slots != "" {
+					slots = slots + "\n" + decodedAux
+				} else {
+					slots = decodedAux
+				}
+				hasSlots = true
+			}
+			if !hasSlots {
+				return ScreenResult{
+					Verdict:      VerdictAllow,
+					Blocked:      false,
+					RiskScore:    0.0,
+					DecisionID:   decID,
+					Reason:       "screen passed (structured protocol output; zero untrusted free-text slots)",
+					JudgeEnabled: true,
+				}
+			}
+			judgeInput = slots
+		}
+
+		jRes, _ := e.Judge.Classify(ctx, head, judgeInput)
+		res := ScreenResult{
+			RiskScore:       jRes.RiskScore,
+			DecisionID:      decID,
+			Reason:          jRes.Reason,
+			JudgeEnabled:    true,
+			JudgeLatencyMS:  jRes.LatencyMS,
+			JudgeConfidence: jRes.CalibratedConfidence,
+			JudgeVerdict:    jRes.Verdict,
+		}
+		switch jRes.Verdict {
+		case judge.VerdictDeny:
+			res.Verdict = VerdictDeny
+			res.Blocked = true
+		case judge.VerdictAsk:
+			res.Verdict = VerdictAsk
+			res.Blocked = true
+		case judge.VerdictAllow:
+			res.Verdict = VerdictAllow
+			res.Blocked = false
+			if res.Reason == "" {
+				res.Reason = "screen passed (deterministic + tier-2 judge)"
+			}
+		default:
+			res.Verdict = VerdictAsk
+			res.Blocked = true
+			res.Reason = fmt.Sprintf("fail-closed: unexpected tier-2 verdict %q", jRes.Verdict)
+		}
+		return res
+	}
+
+	return ScreenResult{
+		Verdict:    VerdictAllow,
+		Blocked:    false,
+		RiskScore:  0.0,
+		DecisionID: decID,
+		Reason:     "screen passed (deterministic checks)",
 	}
 }

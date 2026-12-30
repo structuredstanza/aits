@@ -7,12 +7,13 @@ const crypto = require('node:crypto');
 
 const { MCPBridge } = require('./mcpBridge');
 const { PROVIDERS, listProviderModels, LLMRouter } = require('./providers');
-const { MODES, evaluateCommandWithOracle } = require('./guardrails');
+const { MODES, evaluateCommand, evaluateCommandWithOracle } = require('./guardrails');
 const { OpsecClient } = require('./opsecClient');
 const { BenchStore } = require('./projects');
 const { BUILTIN_PERSONAS, buildSystemPrompt, loadWorkspaceCustomizations } = require('./personas');
 const { AtlasIndex, DEFAULT_ATLAS_DIR } = require('./atlas');
 const { buildTargetEnvironment, revealCredentialSecret } = require('./targetMap');
+const { applyOracleStatus, handleOracleSlashCommand } = require('./oracleCommands');
 
 const MAX_LLM_HISTORY_MESSAGES = 80;
 
@@ -73,138 +74,6 @@ function formatExecOutput(result) {
     parts.push(`[exit_code=${exitCode}]`);
   }
   return parts.length > 0 ? parts.join('\n') : '(no output)';
-}
-
-/**
- * Applies daemon `/v1/status` payload fields onto an oracle state object.
- * @param {any} state
- * @param {any} st
- */
-function applyOracleStatus(state, st) {
-  if (!st || typeof st !== 'object') return;
-  if (typeof st.oracle_enabled === 'boolean') state.oracleEnabled = st.oracle_enabled;
-  state.posture = st.posture || state.posture || 'ACTIVE';
-  state.judgeEnabled = Boolean(st.judge_enabled);
-  state.kbRuleCount = typeof st.kb_rule_count === 'number' ? st.kb_rule_count : 0;
-  state.vpnOk = Boolean(st.vpn_ok);
-  state.coverageStatus = st.roe_loaded ? 'ROE LOADED' : 'NO ROE';
-  state.runtimeContainers = typeof st.runtime_containers === 'number' ? st.runtime_containers : 0;
-  state.runtimeNoiseScore = typeof st.runtime_noise_score === 'number' ? st.runtime_noise_score : 0;
-  state.runtimeAlerts = Array.isArray(st.runtime_alerts) ? st.runtime_alerts : [];
-  state.pendingApprovals = typeof st.pending_approvals === 'number' ? st.pending_approvals : 0;
-  state.halted = Boolean(st.halted);
-  state.haltReason = typeof st.halt_reason === 'string' ? st.halt_reason : '';
-}
-
-/**
- * Handles `/oracle on | off | status | tier2 on|off` slash commands in Room chat.
- * @param {string} input
- * @param {any} opsecClient
- * @param {any} [sessionState]
- * @returns {Promise<{ handled: boolean, text?: string, state?: any, status?: any, error?: string }>}
- */
-async function handleOracleSlashCommand(input, opsecClient, sessionState = {}) {
-  const trimmed = typeof input === 'string' ? input.trim() : '';
-  if (!/^\/oracle(?:\s|$)/i.test(trimmed)) {
-    return { handled: false };
-  }
-
-  const state = sessionState && typeof sessionState === 'object' ? sessionState : {};
-  if (typeof state.oracleEnabled !== 'boolean') state.oracleEnabled = true;
-  if (typeof state.judgeEnabled !== 'boolean') state.judgeEnabled = false;
-
-  const parts = trimmed.split(/\s+/).slice(1);
-  const sub = (parts[0] || 'status').toLowerCase();
-  const arg = (parts[1] || '').toLowerCase();
-  const configured = Boolean(opsecClient && typeof opsecClient.isConfigured === 'function' && opsecClient.isConfigured());
-
-  if (sub === 'status') {
-    if (!configured) {
-      state.posture = 'STANDALONE';
-      state.coverageStatus = 'STANDALONE';
-      return {
-        handled: true,
-        state,
-        text: `ORACLE: STANDALONE (opsecSocket not configured) | GATING: ${state.oracleEnabled ? 'ON' : 'OFF'} | TIER2: ${state.judgeEnabled ? 'ON' : 'OFF'}`
-      };
-    }
-    try {
-      const st = await opsecClient.status();
-      applyOracleStatus(state, st);
-      const vpnLabel = st && st.vpn_ok ? 'OK' : (st && st.require_vpn ? 'DOWN' : 'N/A');
-      const rtAlerts = state.runtimeAlerts.length > 0 ? ` (${state.runtimeAlerts.join('; ')})` : '';
-      const rtSuffix = (state.runtimeContainers > 0 || state.runtimeNoiseScore > 0 || state.runtimeAlerts.length > 0)
-        ? ` | RT: ${state.runtimeContainers}ctr noise=${state.runtimeNoiseScore}${rtAlerts}`
-        : '';
-      const askSuffix = state.pendingApprovals > 0 ? ` | ASK: ${state.pendingApprovals}` : '';
-      return {
-        handled: true,
-        status: st,
-        state,
-        text: `ORACLE: ${state.oracleEnabled ? 'ON' : 'OFF'} | POSTURE: ${state.posture} | VPN: ${vpnLabel} | KB RULES: ${state.kbRuleCount} | TIER2: ${state.judgeEnabled ? 'ON' : 'OFF'} | SOCKET: ${opsecClient.socketPath}${rtSuffix}${askSuffix}`
-      };
-    } catch (err) {
-      const msg = err && err.message ? err.message : String(err);
-      return {
-        handled: true,
-        error: msg,
-        state,
-        text: `ORACLE ERROR (fail-closed): ${msg} | SOCKET: ${opsecClient.socketPath}`
-      };
-    }
-  }
-
-  if (sub === 'on' || sub === 'off') {
-    const enabled = sub === 'on';
-    state.oracleEnabled = enabled;
-    if (configured && typeof opsecClient.setConfig === 'function') {
-      try {
-        await opsecClient.setConfig({ oracle_enabled: enabled });
-      } catch (err) {
-        const msg = err && err.message ? err.message : String(err);
-        return {
-          handled: true,
-          error: msg,
-          state,
-          text: `ORACLE GATING: ${enabled ? 'ON' : 'OFF'} (UDS config error: ${msg})`
-        };
-      }
-    }
-    return {
-      handled: true,
-      state,
-      text: `ORACLE GATING: ${enabled ? 'ON' : 'OFF'}`
-    };
-  }
-
-  if (sub === 'tier2' && (arg === 'on' || arg === 'off')) {
-    const judgeEnabled = arg === 'on';
-    state.judgeEnabled = judgeEnabled;
-    if (configured && typeof opsecClient.setConfig === 'function') {
-      try {
-        await opsecClient.setConfig({ judge_enabled: judgeEnabled });
-      } catch (err) {
-        const msg = err && err.message ? err.message : String(err);
-        return {
-          handled: true,
-          error: msg,
-          state,
-          text: `ORACLE TIER-2 JUDGE: ${judgeEnabled ? 'ON' : 'OFF'} (UDS config error: ${msg})`
-        };
-      }
-    }
-    return {
-      handled: true,
-      state,
-      text: `ORACLE TIER-2 JUDGE: ${judgeEnabled ? 'ON' : 'OFF'}`
-    };
-  }
-
-  return {
-    handled: true,
-    state,
-    text: 'Usage: /oracle status | /oracle on | /oracle off | /oracle tier2 on | /oracle tier2 off'
-  };
 }
 
 /**
@@ -1350,6 +1219,7 @@ class BenchCore {
         mode,
         scope,
         container,
+        tool: 'exec_command',
         agentId: sessionId,
         taintIds: Array.from(this.sessionTaints.get(sessionId) || []),
         opsecClient: this.opsecClient,
@@ -1430,20 +1300,53 @@ class BenchCore {
 
     this.pendingApprovals.delete(approvalId);
 
-    const oracleDecisionId = pending.evaluation && pending.evaluation.oracleDecisionId
-      ? String(pending.evaluation.oracleDecisionId)
+    const floorCheck = evaluateCommand({
+      command: pending.command,
+      mode: 'bypass',
+      scope: { inScope: [], outOfScope: [] }
+    });
+    if (floorCheck.blockedBySafetyFloor || !floorCheck.allowed) {
+      this._safeAppendMessage(pending.sessionId, {
+        role: 'guardrail',
+        content: `GUARDRAIL BLOCKED: ${floorCheck.reason || 'Hard safety floor cannot be overridden.'}`,
+        timestamp: new Date().toISOString()
+      });
+      this.notice = 'GUARDRAIL: COMMAND BLOCKED BY SAFETY FLOOR';
+      this.postState(sink);
+      return;
+    }
+
+    const oracleDecisionId = pending.oracleDecisionId || (pending.evaluation && pending.evaluation.oracleDecisionId)
+      ? String(pending.oracleDecisionId || pending.evaluation.oracleDecisionId)
       : '';
-    if (
-      oracleDecisionId &&
+    const oracleConfigured = Boolean(
       this.opsecClient &&
-      (typeof this.opsecClient.isConfigured !== 'function' || this.opsecClient.isConfigured()) &&
-      typeof this.opsecClient.decideApproval === 'function'
-    ) {
+      (typeof this.opsecClient.isConfigured !== 'function' || this.opsecClient.isConfigured())
+    );
+
+    if (oracleDecisionId && oracleConfigured) {
       try {
+        if (typeof this.opsecClient.decideApproval !== 'function') {
+          throw new Error('OPSEC Oracle decideApproval is not available');
+        }
         await this.opsecClient.decideApproval(oracleDecisionId, 'approve', 'approved in AITS Bench');
-      } catch (_) {
-        // Recheck below enforces fail-closed if decision could not be recorded
+        this.oracleApprovals = this.oracleApprovals.filter((a) => a && a.decision_id !== oracleDecisionId);
+      } catch (err) {
+        const errMsg = err && err.message ? err.message : String(err);
+        this._safeAppendMessage(pending.sessionId, {
+          role: 'guardrail',
+          content: `OPSEC ORACLE FAIL-CLOSED: Failed to record approval ${oracleDecisionId}: ${errMsg}`,
+          timestamp: new Date().toISOString()
+        });
+        this.notice = 'ORACLE: APPROVAL FAILED (FAIL-CLOSED)';
+        this.postState(sink);
+        return;
       }
+
+      // Single-use approval_id is forwarded to aits-mcp so Oracle consumes it ONCE.
+      await this._executeInContainer(pending.sessionId, pending.container, pending.command, oracleDecisionId);
+      this.postState(sink);
+      return;
     }
 
     const recheck = await evaluateCommandWithOracle({
@@ -1451,9 +1354,9 @@ class BenchCore {
       mode: 'bypass',
       scope: { inScope: [], outOfScope: [] },
       container: pending.container,
+      tool: 'exec_command',
       agentId: pending.sessionId,
       taintIds: Array.from(this.sessionTaints.get(pending.sessionId) || []),
-      approvalId: oracleDecisionId || undefined,
       opsecClient: this.opsecClient,
       oracleEnabled: this.oracleState.oracleEnabled,
       halted: Boolean(this.oracleState && this.oracleState.halted),
@@ -1469,7 +1372,12 @@ class BenchCore {
       return;
     }
 
-    await this._executeInContainer(pending.sessionId, pending.container, pending.command);
+    await this._executeInContainer(
+      pending.sessionId,
+      pending.container,
+      pending.command,
+      recheck.oracleDecisionId || undefined
+    );
     this.postState(sink);
   }
 
@@ -1512,8 +1420,9 @@ class BenchCore {
    * @param {string} sessionId
    * @param {string} container
    * @param {string} command
+   * @param {string} [approvalId]
    */
-  async _executeInContainer(sessionId, container, command) {
+  async _executeInContainer(sessionId, container, command, approvalId) {
     if (this.oracleState && this.oracleState.halted) {
       const reason = this.oracleState.haltReason
         ? `DENY · EMERGENCY HALT ACTIVE (${this.oracleState.haltReason})`
@@ -1528,7 +1437,11 @@ class BenchCore {
     }
 
     try {
-      const result = await this.mcpBridge.execCommand(container, command, 60);
+      /** @type {{ agentId?: string, approvalId?: string }} */
+      const execOpts = {};
+      if (sessionId) execOpts.agentId = sessionId;
+      if (approvalId) execOpts.approvalId = String(approvalId);
+      const result = await this.mcpBridge.execCommand(container, command, 60, execOpts);
       const output = formatExecOutput(result);
 
       const taintId = (result && typeof result === 'object' && typeof result.taint_id === 'string' && result.taint_id.trim())
