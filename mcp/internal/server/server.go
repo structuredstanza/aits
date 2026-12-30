@@ -31,6 +31,7 @@ type Options struct {
 	Redactor       *guard.Redactor
 	Audit          *guard.AuditLogger
 	Opsec          *guard.OpsecClient
+	TaintTracker   *guard.TaintTracker
 	Workflows      []workflow.Workflow
 	MaxOutputBytes int
 	SingleSession  bool // When true (stdio), propagate taint across the whole server session regardless of self-reported agent_id.
@@ -74,6 +75,9 @@ func New(opts Options) *Server {
 	if opts.Audit == nil {
 		opts.Audit = &guard.AuditLogger{}
 	}
+	if opts.TaintTracker == nil {
+		opts.TaintTracker = guard.NewTaintTracker()
+	}
 
 	wfMap := make(map[string]workflow.Workflow, len(opts.Workflows))
 	for _, wf := range opts.Workflows {
@@ -93,7 +97,7 @@ func New(opts Options) *Server {
 		redactor:       opts.Redactor,
 		audit:          opts.Audit,
 		opsec:          opts.Opsec,
-		taint:          guard.NewTaintTracker(),
+		taint:          opts.TaintTracker,
 		singleSession:  opts.SingleSession,
 		workflows:      wfMap,
 		workflowList:   opts.Workflows,

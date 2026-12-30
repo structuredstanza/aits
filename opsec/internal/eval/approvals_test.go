@@ -520,3 +520,94 @@ func TestApprovalQueue_ApprovedExpiryAndEvictionPriority(t *testing.T) {
 		t.Fatal("unexpired approved record was evicted prematurely before older pending records")
 	}
 }
+
+func TestApprovalQueue_PersistenceRestartSingleUseAndExpiry(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "nested", "opsec-approvals.json")
+	now := time.Date(2026, 12, 30, 1, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+
+	// Empty path behaves identically to in-memory NewApprovalQueue.
+	qMem, err := NewPersistentApprovalQueue("", clock)
+	if err != nil {
+		t.Fatalf("NewPersistentApprovalQueue empty path: %v", err)
+	}
+	qMem.Enqueue(ApprovalRecord{DecisionID: "dec-mem", Caller: "mcp", Command: "rm /tmp/m", BindingHash: "bh-m"})
+	if qMem.PendingCount() != 1 {
+		t.Fatalf("expected 1 in-memory pending record, got %d", qMem.PendingCount())
+	}
+
+	// 1. Enqueue pending + approved + soon-to-expire records, then check 0600 permissions.
+	q1, err := NewPersistentApprovalQueue(path, clock)
+	if err != nil {
+		t.Fatalf("NewPersistentApprovalQueue create: %v", err)
+	}
+	q1.Enqueue(ApprovalRecord{
+		DecisionID:  "dec-use",
+		Caller:      "mcp",
+		AgentID:     "agent-1",
+		Command:     "curl -X POST http://10.10.20.14/api",
+		BindingHash: "bh-use",
+		Reason:      "tainted",
+	})
+	if _, err := q1.Decide("dec-use", "approve", "checked"); err != nil {
+		t.Fatalf("Decide approve: %v", err)
+	}
+	q1.Enqueue(ApprovalRecord{
+		DecisionID:  "dec-will-expire",
+		Caller:      "mcp",
+		Command:     "rm /tmp/old",
+		BindingHash: "bh-old",
+		ExpiresAt:   now.Add(1 * time.Minute).Format(time.RFC3339Nano),
+	})
+
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat approvals file: %v", err)
+	}
+	if perm := fi.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("approvals file permissions = %04o, want 0600", perm)
+	}
+
+	// 2. Restart #1 (after 30s): approved record survives and is single-use consumable.
+	now = now.Add(30 * time.Second)
+	q2, err := NewPersistentApprovalQueue(path, clock)
+	if err != nil {
+		t.Fatalf("NewPersistentApprovalQueue reload 1: %v", err)
+	}
+	consumed, ok := q2.ConsumeApproved("dec-use", "bh-use")
+	if !ok || consumed.Status != ApprovalConsumed {
+		t.Fatalf("expected approved record to survive restart and consume once, got ok=%v rec=%+v", ok, consumed)
+	}
+
+	// 3. Restart #2: consumed record must NOT be replayable, and expired record flips to expired on reload.
+	now = now.Add(1 * time.Minute) // past dec-will-expire's 1m ExpiresAt
+	q3, err := NewPersistentApprovalQueue(path, clock)
+	if err != nil {
+		t.Fatalf("NewPersistentApprovalQueue reload 2: %v", err)
+	}
+	if _, ok := q3.ConsumeApproved("dec-use", "bh-use"); ok {
+		t.Fatal("consumed approval must NOT be replayable after second restart")
+	}
+	expired := q3.List(string(ApprovalExpired))
+	if len(expired) != 1 || expired[0].DecisionID != "dec-will-expire" || expired[0].Status != ApprovalExpired {
+		t.Fatalf("expected dec-will-expire to flip to expired on reload, got %+v", expired)
+	}
+
+	// 4. Evaluator Config wiring & corrupt file fail-closed error.
+	ev := NewEvaluator(nil, nil, nil, Config{ApprovalsFile: path})
+	if ev.ApprovalsError != nil || ev.Approvals == nil {
+		t.Fatalf("expected Evaluator Config ApprovalsFile load to succeed, err=%v", ev.ApprovalsError)
+	}
+	corruptPath := filepath.Join(dir, "corrupt.json")
+	if err := os.WriteFile(corruptPath, []byte("{corrupt"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := NewPersistentApprovalQueue(corruptPath, clock); err == nil {
+		t.Fatal("expected corrupt approvals file to return error")
+	}
+	evBad := NewEvaluator(nil, nil, nil, Config{ApprovalsFile: corruptPath})
+	if evBad.ApprovalsError == nil || evBad.Approvals != nil {
+		t.Fatalf("expected corrupt ApprovalsFile on Evaluator to fail closed, err=%v approvals=%v", evBad.ApprovalsError, evBad.Approvals)
+	}
+}

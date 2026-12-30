@@ -18,6 +18,8 @@ type ContainerMetrics struct {
 	SensitivePortHits60s int      `json:"sensitive_port_hits_60s"`
 	TxBytesPerSec        uint64   `json:"tx_bytes_per_sec"`
 	RxBytesPerSec        uint64   `json:"rx_bytes_per_sec"`
+	UDPBurstDatagrams60s uint64   `json:"udp_burst_datagrams_60s,omitempty"`
+	TCPActiveOpens60s    uint64   `json:"tcp_active_opens_60s,omitempty"`
 	OutOfScopeIPs        []string `json:"out_of_scope_ips,omitempty"`
 	RuntimeNoiseScore    int      `json:"runtime_noise_score"`
 	Alerts               []string `json:"alerts,omitempty"`

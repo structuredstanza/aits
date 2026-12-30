@@ -3,9 +3,12 @@ package eval
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -74,12 +77,12 @@ func ComputeApprovalBindingHash(command, tool, agentID, container, roeHash strin
 	return hex.EncodeToString(sum[:])
 }
 
-// ApprovalQueue is a thread-safe in-memory approval store bounded to 256 records.
-// shortcut: in-memory approval queue with 5m TTL clears on daemon restart (fail-closed); upgrade to 0600 disk persistence if multi-hour async approvals are needed.
+// ApprovalQueue is a thread-safe approval store bounded to 256 records with optional 0600 disk persistence.
 type ApprovalQueue struct {
-	Now     func() time.Time
-	mu      sync.Mutex
-	records []ApprovalRecord
+	Now         func() time.Time
+	mu          sync.Mutex
+	records     []ApprovalRecord
+	persistPath string
 }
 
 // NewApprovalQueue constructs an ApprovalQueue with optional clock injection.
@@ -88,6 +91,79 @@ func NewApprovalQueue(now func() time.Time) *ApprovalQueue {
 		now = time.Now
 	}
 	return &ApprovalQueue{Now: now}
+}
+
+// NewPersistentApprovalQueue constructs an ApprovalQueue backed by an atomic 0600 JSON file.
+// An empty path behaves identically to NewApprovalQueue.
+func NewPersistentApprovalQueue(path string, now func() time.Time) (*ApprovalQueue, error) {
+	q := NewApprovalQueue(now)
+	p := strings.TrimSpace(path)
+	if p == "" {
+		return q, nil
+	}
+	q.persistPath = p
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return q, nil
+		}
+		return nil, fmt.Errorf("read approvals %s: %w", p, err)
+	}
+	if err := json.Unmarshal(raw, &q.records); err != nil {
+		return nil, fmt.Errorf("parse approvals %s: %w", p, err)
+	}
+	q.expireLocked(q.nowUTC())
+	return q, nil
+}
+
+func (q *ApprovalQueue) saveLocked() error {
+	if q.persistPath == "" {
+		return nil
+	}
+	dir := filepath.Dir(q.persistPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("mkdir approvals dir %s: %w", dir, err)
+	}
+	recs := q.records
+	if recs == nil {
+		recs = []ApprovalRecord{}
+	}
+	payload, err := json.MarshalIndent(recs, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal approvals: %w", err)
+	}
+	payload = append(payload, '\n')
+
+	tmp, err := os.CreateTemp(dir, ".opsec-approvals-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp approvals: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanup()
+		return err
+	}
+	if _, err := tmp.Write(payload); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, q.persistPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	return nil
 }
 
 func (q *ApprovalQueue) nowUTC() time.Time {
@@ -148,6 +224,7 @@ func (q *ApprovalQueue) Enqueue(rec ApprovalRecord) {
 	for i := range q.records {
 		if q.records[i].DecisionID == rec.DecisionID {
 			q.records[i] = rec
+			_ = q.saveLocked()
 			return
 		}
 	}
@@ -174,6 +251,7 @@ func (q *ApprovalQueue) Enqueue(rec ApprovalRecord) {
 		}
 		q.records = append(q.records[:dropIdx], q.records[dropIdx+1:]...)
 	}
+	_ = q.saveLocked()
 }
 
 // Decide records an operator "approve" or "deny" verdict on a pending, unexpired record.
@@ -197,7 +275,10 @@ func (q *ApprovalQueue) Decide(decisionID, decision, operatorReason string) (App
 		}
 		r := &q.records[i]
 		if r.Status == ApprovalExpired || isRecordExpired(*r, now) {
-			r.Status = ApprovalExpired
+			if r.Status != ApprovalExpired {
+				r.Status = ApprovalExpired
+				_ = q.saveLocked()
+			}
 			return ApprovalRecord{}, fmt.Errorf("approval %s is expired", decisionID)
 		}
 		if r.Status == ApprovalConsumed {
@@ -206,6 +287,7 @@ func (q *ApprovalQueue) Decide(decisionID, decision, operatorReason string) (App
 		if r.Status != ApprovalPending {
 			return ApprovalRecord{}, fmt.Errorf("approval %s is already %s", decisionID, r.Status)
 		}
+		prev := *r
 		if act == "approve" {
 			r.Status = ApprovalApproved
 		} else {
@@ -213,6 +295,10 @@ func (q *ApprovalQueue) Decide(decisionID, decision, operatorReason string) (App
 		}
 		r.OperatorReason = strings.TrimSpace(operatorReason)
 		r.DecidedAt = now.Format(time.RFC3339Nano)
+		if err := q.saveLocked(); err != nil {
+			*r = prev
+			return ApprovalRecord{}, err
+		}
 		return *r, nil
 	}
 	return ApprovalRecord{}, fmt.Errorf("unknown decision_id %q", decisionID)
@@ -241,9 +327,15 @@ func (q *ApprovalQueue) ConsumeApproved(approvalID, bindingHash string) (Approva
 		}
 		if isRecordExpired(*r, now) {
 			r.Status = ApprovalExpired
+			_ = q.saveLocked()
 			return ApprovalRecord{}, false
 		}
+		prevStatus := r.Status
 		r.Status = ApprovalConsumed
+		if err := q.saveLocked(); err != nil {
+			r.Status = prevStatus
+			return ApprovalRecord{}, false
+		}
 		return *r, true
 	}
 	return ApprovalRecord{}, false

@@ -320,3 +320,92 @@ func TestHTTPAllowNonLocalhostOrigin(t *testing.T) {
 		t.Fatalf("expected 200 when AllowNonLocalhost=true with valid Origin, got %d: %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestHTTPServerIssuedSessionLifecycle(t *testing.T) {
+	d := NewDispatcher("aits-mcp", "0.1.0", "test")
+	var gotSessions []string
+	d.RegisterTool(Tool{
+		Name:        "whoami",
+		Description: "Capture ClientSessionFromContext",
+		InputSchema: map[string]any{"type": "object"},
+	}, func(ctx context.Context, args json.RawMessage) (ToolCallResult, error) {
+		sess, _ := ClientSessionFromContext(ctx)
+		gotSessions = append(gotSessions, sess)
+		return TextResult(sess), nil
+	})
+
+	h := NewHTTPHandler(HTTPConfig{Listen: "127.0.0.1:8787"}, d)
+	post := func(body, sessID, auth string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/mcp", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		if sessID != "" {
+			req.Header.Set("Mcp-Session-Id", sessID)
+		}
+		if auth != "" {
+			req.Header.Set("Authorization", auth)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// 1. initialize returns a server-minted Mcp-Session-Id header.
+	initRec := post(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`, "", "")
+	if initRec.Code != http.StatusOK {
+		t.Fatalf("initialize failed: %d %s", initRec.Code, initRec.Body.String())
+	}
+	sid := initRec.Header().Get("Mcp-Session-Id")
+	if !strings.HasPrefix(sid, "aits-sess-") || len(sid) != len("aits-sess-")+32 {
+		t.Fatalf("expected server-issued aits-sess-<32 hex> Mcp-Session-Id, got %q", sid)
+	}
+
+	// 2. Subsequent tools/call with that Mcp-Session-Id succeeds and receives "http-sess:<sid>".
+	callBody := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"whoami","arguments":{}}}`
+	callRec := post(callBody, sid, "")
+	if callRec.Code != http.StatusOK {
+		t.Fatalf("tools/call with valid Mcp-Session-Id failed: %d %s", callRec.Code, callRec.Body.String())
+	}
+	if len(gotSessions) != 1 || gotSessions[0] != "http-sess:"+sid {
+		t.Fatalf("expected ClientSessionFromContext %q, got %v", "http-sess:"+sid, gotSessions)
+	}
+
+	// 3. Forged/unissued Mcp-Session-Id returns HTTP 404.
+	forgedRec := post(callBody, "forged-session-id", "")
+	if forgedRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for forged Mcp-Session-Id, got %d: %s", forgedRec.Code, forgedRec.Body.String())
+	}
+
+	// 4. DELETE revokes the session so subsequent calls with that ID return 404.
+	delReq := httptest.NewRequest(http.MethodDelete, "http://127.0.0.1:8787/mcp", nil)
+	delReq.Header.Set("Mcp-Session-Id", sid)
+	delRec := httptest.NewRecorder()
+	h.ServeHTTP(delRec, delReq)
+	if delRec.Code != http.StatusNoContent {
+		t.Fatalf("expected 204 for DELETE of valid session, got %d: %s", delRec.Code, delRec.Body.String())
+	}
+	afterDelRec := post(callBody, sid, "")
+	if afterDelRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 after DELETE revocation, got %d: %s", afterDelRec.Code, afterDelRec.Body.String())
+	}
+	// DELETE of unknown session also returns 404.
+	delUnknown := httptest.NewRequest(http.MethodDelete, "http://127.0.0.1:8787/mcp", nil)
+	delUnknown.Header.Set("Mcp-Session-Id", sid)
+	delUnknownRec := httptest.NewRecorder()
+	h.ServeHTTP(delUnknownRec, delUnknown)
+	if delUnknownRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for DELETE of revoked session, got %d", delUnknownRec.Code)
+	}
+
+	// 5. Requests without Mcp-Session-Id still work via auth/default fallback.
+	authRec := post(callBody, "", "Bearer caller-secret")
+	if authRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with Authorization fallback, got %d: %s", authRec.Code, authRec.Body.String())
+	}
+	defRec := post(callBody, "", "")
+	if defRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 with default fallback, got %d: %s", defRec.Code, defRec.Body.String())
+	}
+	if len(gotSessions) != 3 || !strings.HasPrefix(gotSessions[1], "http-auth:") || gotSessions[2] != "http-default" {
+		t.Fatalf("unexpected fallback sessions: %v", gotSessions)
+	}
+}

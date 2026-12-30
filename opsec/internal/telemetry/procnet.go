@@ -2,6 +2,7 @@ package telemetry
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/hex"
 	"net"
 	"os"
@@ -208,4 +209,86 @@ func ReadProcNetDev(procRoot string, pid int) (rxBytes, txBytes uint64, ok bool)
 		ok = true
 	}
 	return rxBytes, txBytes, ok
+}
+
+// SNMPCounters holds cumulative per-netns TCP and UDP counters from /proc/<pid>/net/snmp.
+type SNMPCounters struct {
+	TCPActiveOpens  uint64
+	TCPAttemptFails uint64
+	UDPOutDatagrams uint64
+	UDPInDatagrams  uint64
+}
+
+// ReadProcNetSNMP reads /proc/<pid>/net/snmp and parses TCP/UDP kernel counters.
+// Missing or unreadable files are ignored gracefully (returns ok=false).
+func ReadProcNetSNMP(procRoot string, pid int) (SNMPCounters, bool) {
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	raw, err := os.ReadFile(filepath.Join(procRoot, strconv.Itoa(pid), "net", "snmp"))
+	if err != nil {
+		return SNMPCounters{}, false
+	}
+	return ParseProcNetSNMP(raw)
+}
+
+// ParseProcNetSNMP parses Linux's paired header/value Tcp: and Udp: lines from /proc/<pid>/net/snmp.
+func ParseProcNetSNMP(data []byte) (SNMPCounters, bool) {
+	var out SNMPCounters
+	var ok bool
+	headers := make(map[string][]string)
+
+	sc := bufio.NewScanner(bytes.NewReader(data))
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		colon := strings.IndexByte(line, ':')
+		if colon <= 0 {
+			continue
+		}
+		proto := line[:colon]
+		if proto != "Tcp" && proto != "Udp" {
+			continue
+		}
+		fields := strings.Fields(line[colon+1:])
+		if len(fields) == 0 {
+			continue
+		}
+		hdr, haveHdr := headers[proto]
+		if !haveHdr {
+			headers[proto] = fields
+			continue
+		}
+		delete(headers, proto)
+		n := len(hdr)
+		if len(fields) < n {
+			n = len(fields)
+		}
+		for i := 0; i < n; i++ {
+			v, err := strconv.ParseUint(fields[i], 10, 64)
+			if err != nil {
+				continue
+			}
+			switch proto {
+			case "Tcp":
+				switch hdr[i] {
+				case "ActiveOpens":
+					out.TCPActiveOpens = v
+					ok = true
+				case "AttemptFails":
+					out.TCPAttemptFails = v
+					ok = true
+				}
+			case "Udp":
+				switch hdr[i] {
+				case "OutDatagrams":
+					out.UDPOutDatagrams = v
+					ok = true
+				case "InDatagrams":
+					out.UDPInDatagrams = v
+					ok = true
+				}
+			}
+		}
+	}
+	return out, ok
 }

@@ -3,6 +3,11 @@ package guard
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -11,6 +16,9 @@ import (
 const (
 	maxTaintRecordsPerAgent = 64
 	maxTrackedAgents        = 64
+
+	// DefaultTaintTTL is the maximum age of persisted taint records retained across restarts.
+	DefaultTaintTTL = 24 * time.Hour
 )
 
 // TaintRecord tracks a single untrusted output observation for an agent session.
@@ -39,9 +47,9 @@ func ComputeTaintID(container, tool, output string) string {
 }
 
 // TaintTracker is a thread-safe per-agent and session-level registry of untrusted output taint records.
-// shortcut: in-memory taint tracker clears on aits-mcp restart; upgrade to persistent session store if long-lived cross-restart agent sessions are required.
 type TaintTracker struct {
 	mu              sync.RWMutex
+	persistPath     string
 	records         map[string][]TaintRecord
 	agentOrder      []string
 	sessionRecords  []TaintRecord
@@ -51,12 +59,159 @@ type TaintTracker struct {
 	sessionOverflow []TaintRecord
 }
 
+type persistedTaintState struct {
+	Records         map[string][]TaintRecord `json:"records,omitempty"`
+	AgentOrder      []string                 `json:"agent_order,omitempty"`
+	SessionRecords  []TaintRecord            `json:"session_records,omitempty"`
+	OverflowRecords []TaintRecord            `json:"overflow_records,omitempty"`
+	Sessions        map[string][]TaintRecord `json:"sessions,omitempty"`
+	SessionOrder    []string                 `json:"session_order,omitempty"`
+	SessionOverflow []TaintRecord            `json:"session_overflow,omitempty"`
+}
+
 // NewTaintTracker constructs an empty session taint tracker.
 func NewTaintTracker() *TaintTracker {
 	return &TaintTracker{
 		records:  make(map[string][]TaintRecord),
 		sessions: make(map[string][]TaintRecord),
 	}
+}
+
+// NewPersistentTaintTracker constructs a TaintTracker backed by an atomic 0600 JSON file at path.
+// If path is empty, it behaves identically to NewTaintTracker.
+func NewPersistentTaintTracker(path string) (*TaintTracker, error) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return NewTaintTracker(), nil
+	}
+	path = ExpandHomePath(path)
+
+	t := &TaintTracker{
+		persistPath: path,
+		records:     make(map[string][]TaintRecord),
+		sessions:    make(map[string][]TaintRecord),
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return t, nil
+		}
+		return nil, fmt.Errorf("read taint store %s: %w", path, err)
+	}
+
+	var state persistedTaintState
+	if err := json.Unmarshal(data, &state); err != nil {
+		return nil, fmt.Errorf("parse taint store %s: %w", path, err)
+	}
+
+	cutoff := time.Now().UTC().Add(-DefaultTaintTTL)
+	t.records, t.agentOrder = pruneBuckets(state.Records, state.AgentOrder, cutoff)
+	t.sessions, t.sessionOrder = pruneBuckets(state.Sessions, state.SessionOrder, cutoff)
+	t.sessionRecords = pruneRecords(state.SessionRecords, cutoff)
+	t.overflowRecords = pruneRecords(state.OverflowRecords, cutoff)
+	t.sessionOverflow = pruneRecords(state.SessionOverflow, cutoff)
+	return t, nil
+}
+
+func pruneRecords(list []TaintRecord, cutoff time.Time) []TaintRecord {
+	if len(list) == 0 {
+		return nil
+	}
+	out := make([]TaintRecord, 0, len(list))
+	for _, r := range list {
+		ts, err := time.Parse(time.RFC3339, r.Timestamp)
+		if err == nil && !ts.Before(cutoff) {
+			out = append(out, r)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+func pruneBuckets(src map[string][]TaintRecord, order []string, cutoff time.Time) (map[string][]TaintRecord, []string) {
+	dst := make(map[string][]TaintRecord, len(src))
+	for k, list := range src {
+		if kept := pruneRecords(list, cutoff); len(kept) > 0 {
+			dst[k] = kept
+		}
+	}
+	seen := make(map[string]struct{}, len(dst))
+	keptOrder := make([]string, 0, len(dst))
+	for _, k := range order {
+		if _, ok := dst[k]; ok {
+			if _, dup := seen[k]; !dup {
+				seen[k] = struct{}{}
+				keptOrder = append(keptOrder, k)
+			}
+		}
+	}
+	for k := range dst {
+		if _, ok := seen[k]; !ok {
+			keptOrder = append(keptOrder, k)
+		}
+	}
+	return dst, keptOrder
+}
+
+func (t *TaintTracker) persistLocked() error {
+	if t.persistPath == "" {
+		return nil
+	}
+	state := persistedTaintState{
+		Records:         t.records,
+		AgentOrder:      t.agentOrder,
+		SessionRecords:  t.sessionRecords,
+		OverflowRecords: t.overflowRecords,
+		Sessions:        t.sessions,
+		SessionOrder:    t.sessionOrder,
+		SessionOverflow: t.sessionOverflow,
+	}
+	data, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(t.persistPath)
+	if dir != "" && dir != "." {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return err
+		}
+	} else {
+		dir = "."
+	}
+	tmp, err := os.CreateTemp(dir, ".mcp-taint.*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, t.persistPath); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
 }
 
 func recordBoundedLRU(m map[string][]TaintRecord, order *[]string, overflow *[]TaintRecord, key string, rec TaintRecord) {
@@ -117,6 +272,7 @@ func (t *TaintTracker) Record(agentID, container, tool, output, screenStatus str
 
 	recordBoundedLRU(t.records, &t.agentOrder, &t.overflowRecords, norm, rec)
 	t.sessionRecords = appendCapped(t.sessionRecords, rec, maxTaintRecordsPerAgent)
+	_ = t.persistLocked()
 	return rec
 }
 
@@ -132,6 +288,7 @@ func (t *TaintTracker) RecordSession(sessionKey string, rec TaintRecord) {
 		t.sessions = make(map[string][]TaintRecord)
 	}
 	recordBoundedLRU(t.sessions, &t.sessionOrder, &t.sessionOverflow, sessionKey, rec)
+	_ = t.persistLocked()
 }
 
 // SessionKeyTaintIDs returns active taint IDs bound to sessionKey (or overflow if evicted).

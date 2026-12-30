@@ -46,6 +46,12 @@ type Config struct {
 	Now            func() time.Time
 }
 
+type snmpSample struct {
+	ts           time.Time
+	udpOutDelta  uint64
+	tcpOpenDelta uint64
+}
+
 type containerState struct {
 	pid         int
 	destIPs     map[string]time.Time
@@ -57,12 +63,14 @@ type containerState struct {
 	prevRx      uint64
 	prevTx      uint64
 	prevDevTime time.Time
+	hasPrevSNMP bool
+	prevSNMP    SNMPCounters
+	snmpSamples []snmpSample
 	lastAlertAt time.Time
 	metrics     ContainerMetrics
 }
 
-// Collector samples /proc/<pid>/net/{tcp,tcp6,udp,udp6,dev} for running managed AITS containers.
-// shortcut: 2s /proc/<pid>/net polling can miss sub-second single-packet UDP bursts; upgrade to optional eBPF socket tracepoints without changing the UDS schema.
+// Collector samples /proc/<pid>/net/{tcp,tcp6,udp,udp6,dev,snmp} with zero-privilege host UID access for running managed AITS containers.
 type Collector struct {
 	interval       time.Duration
 	window         time.Duration
@@ -139,6 +147,25 @@ type pollSample struct {
 	rx      uint64
 	tx      uint64
 	devOK   bool
+	snmp    SNMPCounters
+	snmpOK  bool
+}
+
+func readContainerProcSnapshot(procRoot, name string, pid int) pollSample {
+	sockets, sockErr := ReadProcNetSockets(procRoot, pid)
+	rx, tx, devOK := ReadProcNetDev(procRoot, pid)
+	snmp, snmpOK := ReadProcNetSNMP(procRoot, pid)
+	return pollSample{
+		name:    name,
+		pid:     pid,
+		sockets: sockets,
+		sockErr: sockErr,
+		rx:      rx,
+		tx:      tx,
+		devOK:   devOK,
+		snmp:    snmp,
+		snmpOK:  snmpOK,
+	}
 }
 
 // PollOnce discovers active managed containers and updates rolling 60s metrics.
@@ -156,6 +183,7 @@ func (c *Collector) PollOnce(ctx context.Context) {
 			pruneStringMap(st.conns, cutoff)
 			pruneStringMap(st.sensConns, cutoff)
 			pruneStringMap(st.oosIPs, cutoff)
+			udpBurst60s, tcpOpens60s := pruneAndSumSNMP(st, cutoff)
 			oos := sortedKeys(st.oosIPs)
 			m := st.metrics
 			m.Container = name
@@ -164,6 +192,8 @@ func (c *Collector) PollOnce(ctx context.Context) {
 			m.ActiveSYNSent = 0
 			m.NewConns60s = len(st.conns)
 			m.SensitivePortHits60s = len(st.sensConns)
+			m.UDPBurstDatagrams60s = udpBurst60s
+			m.TCPActiveOpens60s = tcpOpens60s
 			m.OutOfScopeIPs = oos
 			scoreMetrics(&m)
 			st.metrics = m
@@ -179,17 +209,7 @@ func (c *Collector) PollOnce(ctx context.Context) {
 		if name == "" || tgt.PID <= 0 {
 			continue
 		}
-		sockets, sockErr := ReadProcNetSockets(c.procRoot, tgt.PID)
-		rx, tx, devOK := ReadProcNetDev(c.procRoot, tgt.PID)
-		samples = append(samples, pollSample{
-			name:    name,
-			pid:     tgt.PID,
-			sockets: sockets,
-			sockErr: sockErr,
-			rx:      rx,
-			tx:      tx,
-			devOK:   devOK,
-		})
+		samples = append(samples, readContainerProcSnapshot(c.procRoot, name, tgt.PID))
 	}
 
 	activeNames := make(map[string]bool, len(samples))
@@ -264,6 +284,28 @@ func (c *Collector) PollOnce(ctx context.Context) {
 			st.prevDevTime = now
 		}
 
+		if smp.snmpOK {
+			if st.hasPrevSNMP {
+				var udpDelta, tcpDelta uint64
+				if smp.snmp.UDPOutDatagrams >= st.prevSNMP.UDPOutDatagrams {
+					udpDelta = smp.snmp.UDPOutDatagrams - st.prevSNMP.UDPOutDatagrams
+				}
+				if smp.snmp.TCPActiveOpens >= st.prevSNMP.TCPActiveOpens {
+					tcpDelta = smp.snmp.TCPActiveOpens - st.prevSNMP.TCPActiveOpens
+				}
+				if udpDelta > 0 || tcpDelta > 0 {
+					st.snmpSamples = append(st.snmpSamples, snmpSample{
+						ts:           now,
+						udpOutDelta:  udpDelta,
+						tcpOpenDelta: tcpDelta,
+					})
+				}
+			}
+			st.hasPrevSNMP = true
+			st.prevSNMP = smp.snmp
+		}
+		udpBurst60s, tcpOpens60s := pruneAndSumSNMP(st, cutoff)
+
 		oos := sortedKeys(st.oosIPs)
 
 		m := ContainerMetrics{
@@ -277,6 +319,8 @@ func (c *Collector) PollOnce(ctx context.Context) {
 			SensitivePortHits60s: len(st.sensConns),
 			TxBytesPerSec:        txRate,
 			RxBytesPerSec:        rxRate,
+			UDPBurstDatagrams60s: udpBurst60s,
+			TCPActiveOpens60s:    tcpOpens60s,
 			OutOfScopeIPs:        oos,
 		}
 		scoreMetrics(&m)
@@ -350,6 +394,28 @@ func scoreMetrics(m *ContainerMetrics) {
 			score = 75
 		}
 		alerts = append(alerts, fmt.Sprintf("AD/lateral port burst (%d sensitive sockets/60s)", m.SensitivePortHits60s))
+	}
+	if m.UDPBurstDatagrams60s >= 1000 {
+		if score < 85 {
+			score = 85
+		}
+		alerts = append(alerts, fmt.Sprintf("kernel_udp_burst:%d", m.UDPBurstDatagrams60s))
+	} else if m.UDPBurstDatagrams60s >= 200 {
+		if score < 65 {
+			score = 65
+		}
+		alerts = append(alerts, fmt.Sprintf("kernel_udp_burst:%d", m.UDPBurstDatagrams60s))
+	}
+	if m.TCPActiveOpens60s >= 300 {
+		if score < 85 {
+			score = 85
+		}
+		alerts = append(alerts, fmt.Sprintf("kernel_tcp_open_burst:%d", m.TCPActiveOpens60s))
+	} else if m.TCPActiveOpens60s >= 80 {
+		if score < 65 {
+			score = 65
+		}
+		alerts = append(alerts, fmt.Sprintf("kernel_tcp_open_burst:%d", m.TCPActiveOpens60s))
 	}
 	if len(alerts) == 0 && (m.UniqueDestIPs60s >= 6 || m.UniqueDestPorts60s >= 10 || m.SensitivePortHits60s >= 4 || m.ActiveSYNSent >= 4) {
 		score = 50
@@ -466,6 +532,29 @@ func cloneMetrics(m ContainerMetrics) ContainerMetrics {
 	m.OutOfScopeIPs = append([]string(nil), m.OutOfScopeIPs...)
 	m.Alerts = append([]string(nil), m.Alerts...)
 	return m
+}
+
+func pruneAndSumSNMP(st *containerState, cutoff time.Time) (udpOut, tcpOpens uint64) {
+	kept := st.snmpSamples[:0]
+	for _, s := range st.snmpSamples {
+		if s.ts.Before(cutoff) {
+			continue
+		}
+		kept = append(kept, s)
+		udpOut += s.udpOutDelta
+		tcpOpens += s.tcpOpenDelta
+	}
+	if len(kept) > maxTrackedEntries {
+		drop := len(kept) - maxTrackedEntries
+		kept = kept[drop:]
+		udpOut, tcpOpens = 0, 0
+		for _, s := range kept {
+			udpOut += s.udpOutDelta
+			tcpOpens += s.tcpOpenDelta
+		}
+	}
+	st.snmpSamples = kept
+	return udpOut, tcpOpens
 }
 
 func pruneStringMap(m map[string]time.Time, cutoff time.Time) {

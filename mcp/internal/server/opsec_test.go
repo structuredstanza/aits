@@ -843,6 +843,20 @@ func TestServerWave12HardeningCoverage(t *testing.T) {
 	// while distinct Mcp-Session-Id sessions remain isolated.
 	h := protocol.NewHTTPHandler(protocol.HTTPConfig{Listen: "127.0.0.1:8787"}, srv.Dispatcher())
 	evalReqs = nil
+	initHTTP := func() string {
+		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("HTTP initialize failed: %d %s", rec.Code, rec.Body.String())
+		}
+		sid := rec.Header().Get("Mcp-Session-Id")
+		if sid == "" {
+			t.Fatal("expected server-issued Mcp-Session-Id from initialize")
+		}
+		return sid
+	}
 	postHTTP := func(sessID, agentID string) {
 		body := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"exec_command","arguments":{"container_name":"aits-acme","command":"id","agent_id":"` + agentID + `"}}}`
 		req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8787/mcp", strings.NewReader(body))
@@ -856,9 +870,11 @@ func TestServerWave12HardeningCoverage(t *testing.T) {
 			t.Fatalf("HTTP tools/call failed: %d %s", rec.Code, rec.Body.String())
 		}
 	}
-	postHTTP("room-a", "agent-x")
-	postHTTP("room-a", "agent-y-rotated")
-	postHTTP("room-b", "agent-z")
+	roomA := initHTTP()
+	roomB := initHTTP()
+	postHTTP(roomA, "agent-x")
+	postHTTP(roomA, "agent-y-rotated")
+	postHTTP(roomB, "agent-z")
 	if len(evalReqs) != 3 {
 		t.Fatalf("expected 3 HTTP eval requests, got %d", len(evalReqs))
 	}

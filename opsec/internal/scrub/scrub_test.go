@@ -781,8 +781,8 @@ func TestScrub_RehydrateDollarAndSecretCacheCap(t *testing.T) {
 	for i := 0; i < maxSecretCacheEntries+25; i++ {
 		_ = sc.Scrub(fmt.Sprintf("token=AKIA%016d", i))
 	}
-	if len(sc.secretCache) > maxSecretCacheEntries {
-		t.Fatalf("secretCache exceeded cap %d: got %d", maxSecretCacheEntries, len(sc.secretCache))
+	if sc.secretCache.Len() > maxSecretCacheEntries {
+		t.Fatalf("secretCache exceeded cap %d: got %d", maxSecretCacheEntries, sc.secretCache.Len())
 	}
 }
 
@@ -869,5 +869,50 @@ client_names: ["Acme Corp."]
 	}
 	if got := scClient.Rehydrate(resClient.Scrubbed); !strings.Contains(got, "Acme Corp.") {
 		t.Fatalf("expected 'Acme Corp.' to rehydrate, got %q", got)
+	}
+}
+
+func TestLRUCache_EvictionOrderAndCap(t *testing.T) {
+	c := newLRUCache[string, int](3)
+	c.Put("a", 1)
+	c.Put("b", 2)
+	c.Put("c", 3)
+	if c.Len() != 3 {
+		t.Fatalf("Len = %d, want 3", c.Len())
+	}
+
+	// Touch "a" via Get so "b" becomes least-recently-used.
+	if v, ok := c.Get("a"); !ok || v != 1 {
+		t.Fatalf("Get(a) = %d, %v; want 1, true", v, ok)
+	}
+	// Update "c" via Put so order from MRU->LRU is c, a, b.
+	c.Put("c", 30)
+
+	// Inserting "d" must evict "b", keeping "a", "c", "d".
+	c.Put("d", 4)
+	if c.Len() != 3 {
+		t.Fatalf("Len after eviction = %d, want 3", c.Len())
+	}
+	if _, ok := c.Get("b"); ok {
+		t.Fatal("expected least-recently-used key 'b' to be evicted")
+	}
+	if v, ok := c.Get("a"); !ok || v != 1 {
+		t.Fatalf("expected hot key 'a' to remain, got %d, %v", v, ok)
+	}
+	if v, ok := c.Get("c"); !ok || v != 30 {
+		t.Fatalf("expected updated key 'c' to remain with 30, got %d, %v", v, ok)
+	}
+	if v, ok := c.Get("d"); !ok || v != 4 {
+		t.Fatalf("expected new key 'd' to remain, got %d, %v", v, ok)
+	}
+
+	// Zero-cap cache never stores entries.
+	z := newLRUCache[string, int](0)
+	z.Put("x", 1)
+	if z.Len() != 0 {
+		t.Fatalf("zero-cap cache Len = %d, want 0", z.Len())
+	}
+	if _, ok := z.Get("x"); ok {
+		t.Fatal("zero-cap cache Get should return false")
 	}
 }

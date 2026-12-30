@@ -1,9 +1,13 @@
 package guard
 
 import (
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestComputeTaintIDDeterministic(t *testing.T) {
@@ -154,5 +158,105 @@ func TestTaintTrackerSessionKeyIsolationAndOverflow(t *testing.T) {
 	}
 	if got := tr.SessionKeyTaintIDs("http-sess:room-1"); len(got) == 0 {
 		t.Fatal("expected evicted session key to retain overflow taint")
+	}
+}
+
+func TestPersistentTaintTrackerRoundTripTTLAndFailClosed(t *testing.T) {
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "nested", "mcp-taint.json")
+
+	// Empty path behaves identically to in-memory tracker.
+	memTr, err := NewPersistentTaintTracker("")
+	if err != nil {
+		t.Fatalf("empty path failed: %v", err)
+	}
+	memTr.Record("agent-mem", "aits-acme", "exec_command", "out", "clean")
+
+	// Non-existent file starts clean and creates 0600 store on first Record/RecordSession.
+	tr, err := NewPersistentTaintTracker(storePath)
+	if err != nil {
+		t.Fatalf("NewPersistentTaintTracker(non-existent) failed: %v", err)
+	}
+	recA := tr.Record("agent-a", "aits-acme", "exec_command", "nmap-out", "clean")
+	tr.RecordSession("http-sess:aits-sess-1234", recA)
+
+	info, err := os.Stat(storePath)
+	if err != nil {
+		t.Fatalf("expected persisted file at %s: %v", storePath, err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o600 {
+		t.Fatalf("expected file mode 0600, got %o", mode)
+	}
+
+	// Reload in a new TaintTracker instance.
+	reloaded, err := NewPersistentTaintTracker(storePath)
+	if err != nil {
+		t.Fatalf("reload failed: %v", err)
+	}
+	if !reloaded.IsTainted("agent-a") || !reloaded.IsSessionTainted() {
+		t.Fatal("expected agent and session taint to survive reload")
+	}
+	if ids := reloaded.TaintIDs("agent-a"); len(ids) != 1 || ids[0] != recA.TaintID {
+		t.Fatalf("unexpected reloaded agent taint IDs: %v", ids)
+	}
+	if sids := reloaded.SessionKeyTaintIDs("http-sess:aits-sess-1234"); len(sids) != 1 || sids[0] != recA.TaintID {
+		t.Fatalf("unexpected reloaded session-key taint IDs: %v", sids)
+	}
+
+	// Inject an expired (>24h) record + bucket alongside fresh records and verify TTL pruning.
+	raw, err := os.ReadFile(storePath)
+	if err != nil {
+		t.Fatalf("read store failed: %v", err)
+	}
+	var state persistedTaintState
+	if err := json.Unmarshal(raw, &state); err != nil {
+		t.Fatalf("unmarshal store failed: %v", err)
+	}
+	expiredRec := TaintRecord{
+		TaintID:      "tnt-000000000old",
+		AgentID:      "agent-expired",
+		Container:    "aits-acme",
+		Tool:         "exec_command",
+		ScreenStatus: "clean",
+		Timestamp:    time.Now().UTC().Add(-(DefaultTaintTTL + time.Hour)).Format(time.RFC3339),
+	}
+	state.Records["agent-expired"] = []TaintRecord{expiredRec}
+	state.AgentOrder = append(state.AgentOrder, "agent-expired")
+	state.Sessions["http-sess:expired"] = []TaintRecord{expiredRec}
+	state.SessionOrder = append(state.SessionOrder, "http-sess:expired")
+	state.SessionRecords = append(state.SessionRecords, expiredRec)
+
+	updatedRaw, err := json.Marshal(state)
+	if err != nil {
+		t.Fatalf("marshal updated state failed: %v", err)
+	}
+	if err := os.WriteFile(storePath, updatedRaw, 0o600); err != nil {
+		t.Fatalf("write updated store failed: %v", err)
+	}
+
+	pruned, err := NewPersistentTaintTracker(storePath)
+	if err != nil {
+		t.Fatalf("reload after TTL injection failed: %v", err)
+	}
+	if pruned.IsTainted("agent-expired") {
+		t.Fatal("expected expired agent taint to be pruned on reload")
+	}
+	if got := pruned.SessionKeyTaintIDs("http-sess:expired"); len(got) != 0 {
+		t.Fatalf("expected expired HTTP session bucket to be pruned, got %v", got)
+	}
+	if !pruned.IsTainted("agent-a") || len(pruned.SessionKeyTaintIDs("http-sess:aits-sess-1234")) != 1 {
+		t.Fatal("expected fresh records to remain active after pruning")
+	}
+	if pruned.TrackedAgentCount() != 1 {
+		t.Fatalf("expected empty expired agent bucket dropped, got count %d", pruned.TrackedAgentCount())
+	}
+
+	// Corrupt JSON must fail closed.
+	corruptPath := filepath.Join(dir, "corrupt.json")
+	if err := os.WriteFile(corruptPath, []byte("{not-json"), 0o600); err != nil {
+		t.Fatalf("write corrupt file failed: %v", err)
+	}
+	if _, err := NewPersistentTaintTracker(corruptPath); err == nil {
+		t.Fatal("expected error loading corrupt taint store (fail closed)")
 	}
 }

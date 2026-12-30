@@ -302,3 +302,102 @@ func TestCollector_SpoofedContainerFallsBackToWorstCase(t *testing.T) {
 		t.Fatalf("spoofed container 'nonexistent' should fall back to worst-case noise/OOS, got score=%d oos=%v alerts=%v", score, oos, alerts)
 	}
 }
+
+func writeProcNetSNMPFixture(t *testing.T, procRoot string, pid int, activeOpens, attemptFails, inDatagrams, outDatagrams uint64) {
+	t.Helper()
+	netDir := filepath.Join(procRoot, fmt.Sprintf("%d", pid), "net")
+	if err := os.MkdirAll(netDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	snmp := fmt.Sprintf(
+		"Ip: Forwarding DefaultTTL InReceives\nIp: 2 64 100\n"+
+			"Tcp: RtoAlgorithm RtoMin RtoMax MaxConn ActiveOpens PassiveOpens AttemptFails EstabResets CurrEstab InSegs OutSegs RetransSegs InErrs OutRsts InCsumErrors\n"+
+			"Tcp: 1 200 120000 -1 %d 0 %d 0 0 10 10 0 0 0 0\n"+
+			"Udp: InDatagrams NoPorts InErrors OutDatagrams RcvbufErrors SndbufErrors InCsumErrors IgnoredMulti MemErrors\n"+
+			"Udp: %d 0 0 %d 0 0 0 0 0\n",
+		activeOpens, attemptFails, inDatagrams, outDatagrams,
+	)
+	if err := os.WriteFile(filepath.Join(netDir, "snmp"), []byte(snmp), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestParseProcNetSNMP(t *testing.T) {
+	raw := []byte(`Ip: Forwarding DefaultTTL
+Ip: 2 64
+Tcp: RtoAlgorithm RtoMin RtoMax MaxConn ActiveOpens PassiveOpens AttemptFails EstabResets
+Tcp: 1 200 120000 -1 412 5 17 2
+Udp: InDatagrams NoPorts InErrors OutDatagrams RcvbufErrors
+Udp: 901 3 0 1550 0
+`)
+	got, ok := ParseProcNetSNMP(raw)
+	if !ok {
+		t.Fatal("ParseProcNetSNMP returned ok=false")
+	}
+	if got.TCPActiveOpens != 412 || got.TCPAttemptFails != 17 || got.UDPInDatagrams != 901 || got.UDPOutDatagrams != 1550 {
+		t.Fatalf("unexpected SNMPCounters: %+v", got)
+	}
+	if _, ok := ParseProcNetSNMP([]byte("Ip: Forwarding\nIp: 2\n")); ok {
+		t.Fatal("expected ok=false when Tcp/Udp lines are absent")
+	}
+	if _, ok := ReadProcNetSNMP(t.TempDir(), 99999); ok {
+		t.Fatal("expected ok=false for missing snmp file")
+	}
+}
+
+func TestCollector_SNMPSubSecondBurstsWithEmptySocketTables(t *testing.T) {
+	procRoot := t.TempDir()
+	now := time.Date(2026, 12, 30, 1, 0, 0, 0, time.UTC)
+	col := NewCollector(Config{
+		ProcRoot: procRoot,
+		Now:      func() time.Time { return now },
+		ListContainers: func(context.Context) ([]ContainerTarget, error) {
+			return []ContainerTarget{{Name: "aits-burst", PID: 6001}}, nil
+		},
+	})
+
+	// Baseline poll: completely empty /proc/<pid>/net/{tcp,tcp6,udp} + baseline SNMP counters.
+	writeProcNetFixture(t, procRoot, 6001, nil, nil, nil, 0, 0)
+	writeProcNetSNMPFixture(t, procRoot, 6001, 10, 0, 20, 100)
+	col.PollOnce(context.Background())
+
+	if score, _, _ := col.ContainerNoise("aits-burst"); score != 0 {
+		t.Fatalf("baseline score = %d, want 0", score)
+	}
+
+	// Sub-second burst finished before poll 2: +500 UDP OutDatagrams and +120 TCP ActiveOpens, sockets still empty.
+	now = now.Add(2 * time.Second)
+	writeProcNetSNMPFixture(t, procRoot, 6001, 130, 0, 20, 600)
+	col.PollOnce(context.Background())
+
+	score, alerts, _ := col.ContainerNoise("aits-burst")
+	if score != 65 {
+		t.Fatalf("burst score = %d, want 65 (alerts=%v)", score, alerts)
+	}
+	snap := col.Snapshot()
+	if len(snap) != 1 || snap[0].UDPBurstDatagrams60s != 500 || snap[0].TCPActiveOpens60s != 120 {
+		t.Fatalf("unexpected SNMP burst metrics: %+v", snap)
+	}
+	joined := strings.Join(alerts, " | ")
+	if !strings.Contains(joined, "kernel_udp_burst:500") || !strings.Contains(joined, "kernel_tcp_open_burst:120") {
+		t.Fatalf("expected kernel_udp_burst:500 and kernel_tcp_open_burst:120 in alerts, got %v", alerts)
+	}
+
+	// Escalate over 1000 UDP / 300 TCP ActiveOpens within the 60s window -> score 85.
+	now = now.Add(2 * time.Second)
+	writeProcNetSNMPFixture(t, procRoot, 6001, 320, 0, 20, 1150)
+	col.PollOnce(context.Background())
+	score, alerts, _ = col.ContainerNoise("aits-burst")
+	if score != 85 {
+		t.Fatalf("high burst score = %d, want 85 (alerts=%v)", score, alerts)
+	}
+
+	// Counter wrap/reset (new < prev) must not underflow to huge uint64; after 65s window expires, score returns to 0.
+	now = now.Add(65 * time.Second)
+	writeProcNetSNMPFixture(t, procRoot, 6001, 1, 0, 1, 5)
+	col.PollOnce(context.Background())
+	score, alerts, _ = col.ContainerNoise("aits-burst")
+	if score != 0 || len(alerts) != 0 {
+		t.Fatalf("after 60s expiry and counter reset, got score=%d alerts=%v, want 0, []", score, alerts)
+	}
+}

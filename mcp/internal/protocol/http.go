@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -14,6 +15,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -36,10 +38,72 @@ func ClientSessionFromContext(ctx context.Context) (string, bool) {
 	return v, ok && v != ""
 }
 
-func httpSessionKey(r *http.Request) string {
-	if sessID := strings.TrimSpace(r.Header.Get("Mcp-Session-Id")); sessID != "" {
-		return "http-sess:" + sessID
+const maxIssuedSessions = 256
+
+type sessionRegistry struct {
+	mu       sync.Mutex
+	sessions map[string]struct{}
+	order    []string
+}
+
+func newSessionRegistry() *sessionRegistry {
+	return &sessionRegistry{
+		sessions: make(map[string]struct{}),
 	}
+}
+
+func (r *sessionRegistry) issue() (string, error) {
+	var buf [16]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", err
+	}
+	sid := "aits-sess-" + hex.EncodeToString(buf[:])
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for len(r.sessions) >= maxIssuedSessions && len(r.order) > 0 {
+		victim := r.order[0]
+		r.order = r.order[1:]
+		delete(r.sessions, victim)
+	}
+	r.sessions[sid] = struct{}{}
+	r.order = append(r.order, sid)
+	return sid, nil
+}
+
+func (r *sessionRegistry) touch(sid string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.sessions[sid]; !ok {
+		return false
+	}
+	for i, id := range r.order {
+		if id == sid {
+			copy(r.order[i:], r.order[i+1:])
+			r.order[len(r.order)-1] = sid
+			break
+		}
+	}
+	return true
+}
+
+func (r *sessionRegistry) revoke(sid string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if _, ok := r.sessions[sid]; !ok {
+		return false
+	}
+	delete(r.sessions, sid)
+	for i, id := range r.order {
+		if id == sid {
+			r.order = append(r.order[:i], r.order[i+1:]...)
+			break
+		}
+	}
+	return true
+}
+
+func httpFallbackSessionKey(r *http.Request) string {
 	if auth := strings.TrimSpace(r.Header.Get("Authorization")); auth != "" {
 		sum := sha256.Sum256([]byte(auth))
 		return "http-auth:" + hex.EncodeToString(sum[:8])
@@ -99,6 +163,7 @@ func NewHTTPHandler(cfg HTTPConfig, d *Dispatcher) http.Handler {
 	tokenBytes := []byte(cfg.AuthToken)
 	listenHost, _, _ := net.SplitHostPort(cfg.Listen)
 	localhostOnly := isLocalhost(listenHost)
+	issuedSessions := newSessionRegistry()
 
 	mux := http.NewServeMux()
 	mcpHandler := func(w http.ResponseWriter, r *http.Request) {
@@ -141,7 +206,30 @@ func NewHTTPHandler(cfg HTTPConfig, d *Dispatcher) http.Handler {
 				})
 				return
 			}
-			ctx := WithClientSession(r.Context(), httpSessionKey(r))
+			var peek struct {
+				Method string `json:"method"`
+			}
+			_ = json.Unmarshal(body, &peek)
+
+			ctx := r.Context()
+			if peek.Method == "initialize" {
+				sid, err := issuedSessions.issue()
+				if err != nil {
+					http.Error(w, `{"error":"failed to issue session"}`, http.StatusInternalServerError)
+					return
+				}
+				ctx = WithClientSession(ctx, "http-sess:"+sid)
+				w.Header().Set("Mcp-Session-Id", sid)
+			} else if sessID := strings.TrimSpace(r.Header.Get("Mcp-Session-Id")); sessID != "" {
+				if !issuedSessions.touch(sessID) {
+					http.Error(w, `{"error":"unknown or expired Mcp-Session-Id"}`, http.StatusNotFound)
+					return
+				}
+				ctx = WithClientSession(ctx, "http-sess:"+sessID)
+			} else {
+				ctx = WithClientSession(ctx, httpFallbackSessionKey(r))
+			}
+
 			resp := d.HandleRaw(ctx, body)
 			if resp == nil {
 				// JSON-RPC notification acknowledged per Streamable HTTP spec.
@@ -150,6 +238,11 @@ func NewHTTPHandler(cfg HTTPConfig, d *Dispatcher) http.Handler {
 			}
 			writeJSON(w, http.StatusOK, resp)
 		case http.MethodDelete:
+			sessID := strings.TrimSpace(r.Header.Get("Mcp-Session-Id"))
+			if sessID == "" || !issuedSessions.revoke(sessID) {
+				http.Error(w, `{"error":"unknown or expired Mcp-Session-Id"}`, http.StatusNotFound)
+				return
+			}
 			w.WriteHeader(http.StatusNoContent)
 		default:
 			w.Header().Set("Allow", "POST, DELETE")

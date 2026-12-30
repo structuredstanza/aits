@@ -152,6 +152,13 @@ func resolveAITSHome() string {
 	return filepath.Join(home, ".aits")
 }
 
+func defaultApprovalsPath() string {
+	if aitsHome := resolveAITSHome(); aitsHome != "" {
+		return filepath.Join(aitsHome, "opsec-approvals.json")
+	}
+	return filepath.Join(".aits", "opsec-approvals.json")
+}
+
 func loadKB(dir string) (*kb.Index, error) {
 	return loadKBWithManifest(dir, "")
 }
@@ -224,6 +231,7 @@ func cmdServe(args []string) int {
 	kbBundle := fs.String("kb-bundle", "", "Alias for --kb-dir (compiled JSON bundle path)")
 	toolManifest := fs.String("tool-manifest", "", "Optional build-time tool manifest JSON path")
 	auditLog := fs.String("audit-log", defaultAuditLogPath(), "JSONL/NDJSON audit log path for signed decision receipts")
+	approvalsFile := fs.String("approvals-file", defaultApprovalsPath(), "0600 JSON persistence file for human approvals (pass \"\" to disable)")
 	judgeSock := fs.String("judge-socket", judge.DefaultSocketPath(), "Tier-2 UDS judge socket path (0600)")
 	judgeEnabled := fs.Bool("judge-enabled", false, "Enable Tier-2 UDS HALO Judge")
 	judgeRequired := fs.Bool("judge-required", false, "Fail-closed DENY (instead of ASK) when Tier-2 judge fails")
@@ -269,7 +277,11 @@ func cmdServe(args []string) int {
 		return 1
 	}
 
-	ev := eval.NewEvaluator(r, roeErr, idx)
+	ev := eval.NewEvaluator(r, roeErr, idx, eval.Config{ApprovalsFile: *approvalsFile})
+	if ev.ApprovalsError != nil {
+		fmt.Fprintf(os.Stderr, "error loading approvals file %s: %v\n", *approvalsFile, ev.ApprovalsError)
+		return 1
+	}
 	ev.AuditLogPath = *auditLog
 	if *resolveDNS {
 		ev.ResolveDNS = true

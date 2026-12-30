@@ -66,6 +66,7 @@ func main() {
 		workflowsDir      = flag.String("workflows-dir", "", "Directory containing YAML workflow definitions")
 		redact            = flag.Bool("redact", false, "Enable regex secret/PII redaction on tool outputs")
 		auditLogPath      = flag.String("audit-log", "", "Path to structured JSONL audit log file")
+		taintStorePath    = flag.String("taint-store", "~/.aits/mcp-taint.json", "Path to persistent 0600 JSON taint store (empty disables persistence)")
 		opsecSocket       = flag.String("opsec-socket", os.Getenv("AITS_OPSEC_SOCKET"), "Path to AITS Oracle Unix domain socket (or env AITS_OPSEC_SOCKET)")
 		noOpsec           = flag.Bool("no-opsec", false, "Disable automatic detection of ~/.aits/opsec.sock")
 		showVersion       = flag.Bool("version", false, "Print version and exit")
@@ -107,6 +108,15 @@ func main() {
 		logger.Fatalf("audit log error: %v", err)
 	}
 
+	taintPath := ""
+	if trimmed := strings.TrimSpace(*taintStorePath); trimmed != "" {
+		taintPath = guard.ExpandHomePath(trimmed)
+	}
+	taintTracker, err := guard.NewPersistentTaintTracker(taintPath)
+	if err != nil {
+		logger.Fatalf("taint store error: %v", err)
+	}
+
 	homeDir, _ := os.UserHomeDir()
 	sock, autoDetected := resolveOpsecSocket(*opsecSocket, *noOpsec, homeDir)
 	var opsecClient *guard.OpsecClient
@@ -131,7 +141,7 @@ func main() {
 	jobs := exec.NewJobManager(rt, pool, 256*1024)
 
 	transportMode := strings.ToLower(strings.TrimSpace(*transport))
-	// shortcut: HTTP mode isolates taint by agent_id across multi-client requests; upgrade to server-issued session tokens if untrusted multi-tenant HTTP clients share one server.
+	// Stdio uses one server-wide taint session; HTTP binds taint per server-issued Mcp-Session-Id (or auth/default fallback).
 	singleSession := transportMode == "stdio"
 
 	srv := server.New(server.Options{
@@ -142,6 +152,7 @@ func main() {
 		Redactor:       redactor,
 		Audit:          auditLogger,
 		Opsec:          opsecClient,
+		TaintTracker:   taintTracker,
 		Workflows:      wfs,
 		MaxOutputBytes: *maxOutputBytes,
 		SingleSession:  singleSession,

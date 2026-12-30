@@ -83,9 +83,9 @@ type Scrubber struct {
 	knownDomains    []string
 	knownClients    []string
 	customRegexes   []*regexp.Regexp
-	dynRegexCache   map[string]*regexp.Regexp
+	dynRegexCache   *lruCache[string, *regexp.Regexp]
 	redactionSeq    int
-	secretCache     map[[32]byte]string // in-memory per-run dedup only (hashed, capped), never written to disk
+	secretCache     *lruCache[[32]byte, string] // in-memory per-run dedup only (hashed, bounded LRU), never written to disk
 }
 
 const (
@@ -119,8 +119,8 @@ func New(opts Options) (*Scrubber, error) {
 			Forward:  make(map[string]string),
 			Reverse:  make(map[string]string),
 		},
-		dynRegexCache: make(map[string]*regexp.Regexp),
-		secretCache:   make(map[[32]byte]string),
+		dynRegexCache: newLRUCache[string, *regexp.Regexp](maxDynRegexCacheEntries),
+		secretCache:   newLRUCache[[32]byte, string](maxSecretCacheEntries),
 	}
 
 	if opts.RoE != nil {
@@ -370,16 +370,12 @@ func (s *Scrubber) Scrub(text string) Result {
 
 	nextSecretPlaceholder := func(secret string) string {
 		sum := sha256.Sum256([]byte(secret))
-		if existing, ok := s.secretCache[sum]; ok {
+		if existing, ok := s.secretCache.Get(sum); ok {
 			return existing
 		}
 		s.redactionSeq++
 		ph := fmt.Sprintf("[REDACTED_SECRET_%02d]", s.redactionSeq)
-		if len(s.secretCache) >= maxSecretCacheEntries {
-			// shortcut: clear on cap hit instead of LRU; upgrade if steady-state reuse across >4096 secrets matters
-			clear(s.secretCache)
-		}
-		s.secretCache[sum] = ph
+		s.secretCache.Put(sum, ph)
 		return ph
 	}
 
@@ -1509,15 +1505,11 @@ func wordBoundPattern(literal string, caseInsensitive bool) string {
 }
 
 func (s *Scrubber) compiledDynRegex(pattern string) *regexp.Regexp {
-	if re, ok := s.dynRegexCache[pattern]; ok {
+	if re, ok := s.dynRegexCache.Get(pattern); ok {
 		return re
 	}
 	re := regexp.MustCompile(pattern)
-	if len(s.dynRegexCache) >= maxDynRegexCacheEntries {
-		// shortcut: clear on cap hit instead of LRU; upgrade if >2048 distinct dynamic patterns thrash
-		clear(s.dynRegexCache)
-	}
-	s.dynRegexCache[pattern] = re
+	s.dynRegexCache.Put(pattern, re)
 	return re
 }
 

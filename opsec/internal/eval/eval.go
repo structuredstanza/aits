@@ -151,16 +151,22 @@ type dnsCacheEntry struct {
 	expiresAt time.Time
 }
 
+// Config configures optional Evaluator persistence and behavior.
+type Config struct {
+	ApprovalsFile string
+}
+
 // Evaluator runs the fail-closed OPSEC evaluation pipeline.
 type Evaluator struct {
-	RoE           *roe.RoE
-	RoEError      error
-	KB            *kb.Index
-	VPN           VPNChecker
-	Judge         *judge.Client
-	Telemetry     TelemetryProvider
-	Approvals     *ApprovalQueue
-	OracleEnabled *atomic.Bool
+	RoE            *roe.RoE
+	RoEError       error
+	KB             *kb.Index
+	VPN            VPNChecker
+	Judge          *judge.Client
+	Telemetry      TelemetryProvider
+	Approvals      *ApprovalQueue
+	ApprovalsError error
+	OracleEnabled  *atomic.Bool
 	AuditLogPath  string
 	Now           func() time.Time
 	BurstWindow   time.Duration
@@ -184,7 +190,7 @@ type Evaluator struct {
 }
 
 // NewEvaluator constructs an Evaluator with safe defaults.
-func NewEvaluator(r *roe.RoE, roeErr error, idx *kb.Index) *Evaluator {
+func NewEvaluator(r *roe.RoE, roeErr error, idx *kb.Index, cfgs ...Config) *Evaluator {
 	if idx == nil {
 		idx = kb.DefaultIndex()
 	}
@@ -200,12 +206,26 @@ func NewEvaluator(r *roe.RoE, roeErr error, idx *kb.Index) *Evaluator {
 		BurstWindow:   DefaultBurstWindow,
 		BurstLimit:    DefaultBurstLimit,
 	}
-	ev.Approvals = NewApprovalQueue(func() time.Time {
+	nowFn := func() time.Time {
 		if ev.Now != nil {
 			return ev.Now()
 		}
 		return time.Now()
-	})
+	}
+	var approvalsFile string
+	if len(cfgs) > 0 {
+		approvalsFile = strings.TrimSpace(cfgs[0].ApprovalsFile)
+	}
+	if approvalsFile != "" {
+		q, err := NewPersistentApprovalQueue(approvalsFile, nowFn)
+		if err != nil {
+			ev.ApprovalsError = err
+		} else {
+			ev.Approvals = q
+		}
+	} else {
+		ev.Approvals = NewApprovalQueue(nowFn)
+	}
 	return ev
 }
 
