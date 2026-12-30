@@ -1,8 +1,12 @@
 # AITS Core — Active Directory & Internal Network Profile (Podman / OCI Containerfile)
-# Layered on aits/base:latest with isolated apt, uv tool, and Go binaries.
+# Layered on stable BASE_OS_IMAGE with AITS binaries/scripts stamped last from AITS_RUNTIME_IMAGE.
 
 ARG BASE_IMAGE=aits/base:latest
-FROM ${BASE_IMAGE}
+ARG BASE_OS_IMAGE=${BASE_IMAGE}
+ARG AITS_OVERLAY_IMAGE=scratch
+
+FROM ${AITS_OVERLAY_IMAGE} AS aits-overlay
+FROM ${BASE_OS_IMAGE}
 
 LABEL org.opencontainers.image.title="AITS Core AD" \
       org.opencontainers.image.description="Active Directory & internal network profile (impacket, netexec, certipy-ad, bloodyad, coercer, krbrelayx, responder, mitm6, ligolo-ng, chisel)" \
@@ -11,7 +15,9 @@ LABEL org.opencontainers.image.title="AITS Core AD" \
 ENV AITS_IMAGE=ad
 
 # Core AD, internal network, coercion, relay, credential, pivoting & discovery packages
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=cache,id=aits-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=aits-apt-lists,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
       nmap \
       masscan \
       arp-scan \
@@ -49,22 +55,27 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       libxslt1-dev \
       zlib1g-dev \
       gcc \
-      python3-dev \
-    && rm -rf /var/lib/apt/lists/*
+      python3-dev
 
 # Isolated Python AD suites via uv (Python 3.12 ensures prebuilt wheels incl. lxml)
-RUN uv tool install --python 3.12 impacket \
+RUN --mount=type=cache,id=aits-uv-cache,target=/root/.cache/uv,sharing=shared \
+    uv tool install --python 3.12 impacket \
     && uv tool install --python 3.12 certipy-ad \
     && uv tool install --python 3.12 bloodyad \
     && uv tool install --python 3.12 bloodhound \
     && uv tool install --python 3.12 donpapi \
-    && uv tool install --python 3.12 adidnsdump \
-    && uv cache clean
+    && uv tool install --python 3.12 adidnsdump
 
-# Tunneling & pivoting Go binaries in /opt/tools/bin
-RUN go install github.com/jpillora/chisel@latest \
-    && go install github.com/nicocha30/ligolo-ng/cmd/proxy@latest \
-    && go install github.com/nicocha30/ligolo-ng/cmd/agent@latest \
+# Tunneling & pivoting Go binaries in /opt/tools/bin (parallel with shared cache)
+RUN --mount=type=cache,id=aits-go-mod,target=/opt/tools/go/pkg/mod,sharing=shared \
+    --mount=type=cache,id=aits-go-build,target=/root/.cache/go-build,sharing=shared \
+    printf '%s\n' \
+      github.com/jpillora/chisel@latest \
+      github.com/nicocha30/ligolo-ng/cmd/proxy@latest \
+      github.com/nicocha30/ligolo-ng/cmd/agent@latest \
+    | xargs -r -P 3 -I {} go install {} \
     && mv /opt/tools/bin/proxy /opt/tools/bin/ligolo-proxy \
-    && mv /opt/tools/bin/agent /opt/tools/bin/ligolo-agent \
-    && go clean -cache -modcache
+    && mv /opt/tools/bin/agent /opt/tools/bin/ligolo-agent
+
+# Final single-layer AITS runtime overlay (no-op when AITS_OVERLAY_IMAGE=scratch; fast cache-hit stamp with aits/overlay)
+COPY --from=aits-overlay / /

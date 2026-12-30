@@ -1,8 +1,12 @@
 # AITS Core — Full Profile (Web + AD + Network + Exploitation + OSINT Superset)
-# Layered cleanly on aits/base:latest with isolated apt, uv tool, and Go binaries.
+# Layered on stable BASE_OS_IMAGE with AITS binaries/scripts stamped last from AITS_RUNTIME_IMAGE.
 
 ARG BASE_IMAGE=aits/base:latest
-FROM ${BASE_IMAGE}
+ARG BASE_OS_IMAGE=${BASE_IMAGE}
+ARG AITS_OVERLAY_IMAGE=scratch
+
+FROM ${AITS_OVERLAY_IMAGE} AS aits-overlay
+FROM ${BASE_OS_IMAGE}
 
 LABEL org.opencontainers.image.title="AITS Core Full" \
       org.opencontainers.image.description="Full offensive security superset (web + ad + network + exploitation + osint)" \
@@ -11,7 +15,9 @@ LABEL org.opencontainers.image.title="AITS Core Full" \
 ENV AITS_IMAGE=full
 
 # Comprehensive Kali Rolling offensive toolset (Web + AD + Network + Brute-force + MITM + DB + OSINT)
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN --mount=type=cache,id=aits-apt-cache,target=/var/cache/apt,sharing=locked \
+    --mount=type=cache,id=aits-apt-lists,target=/var/lib/apt/lists,sharing=locked \
+    apt-get update && apt-get install -y --no-install-recommends \
       nmap \
       masscan \
       rustscan \
@@ -84,28 +90,31 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       python3-dev \
     && if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
          apt-get install -y --no-install-recommends odat; \
-       fi \
-    && rm -rf /var/lib/apt/lists/*
+       fi
 
-# Combined isolated Go binaries into /opt/tools/bin
-RUN go install github.com/ffuf/ffuf/v2@latest \
-    && go install github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest \
-    && go install github.com/projectdiscovery/httpx/cmd/httpx@latest \
-    && go install github.com/projectdiscovery/katana/cmd/katana@latest \
-    && go install github.com/hahwul/dalfox/v2@latest \
-    && go install github.com/jpillora/chisel@latest \
-    && go install github.com/nicocha30/ligolo-ng/cmd/proxy@latest \
-    && go install github.com/nicocha30/ligolo-ng/cmd/agent@latest \
+# Combined isolated Go binaries into /opt/tools/bin (parallel with shared cache)
+RUN --mount=type=cache,id=aits-go-mod,target=/opt/tools/go/pkg/mod,sharing=shared \
+    --mount=type=cache,id=aits-go-build,target=/root/.cache/go-build,sharing=shared \
+    printf '%s\n' \
+      github.com/ffuf/ffuf/v2@latest \
+      github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest \
+      github.com/projectdiscovery/httpx/cmd/httpx@latest \
+      github.com/projectdiscovery/katana/cmd/katana@latest \
+      github.com/hahwul/dalfox/v2@latest \
+      github.com/jpillora/chisel@latest \
+      github.com/nicocha30/ligolo-ng/cmd/proxy@latest \
+      github.com/nicocha30/ligolo-ng/cmd/agent@latest \
+      github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest \
+      github.com/projectdiscovery/dnsx/cmd/dnsx@latest \
+      github.com/tomnomnom/assetfinder@latest \
+      github.com/lc/gau/v2/cmd/gau@latest \
+    | xargs -r -P 4 -I {} go install {} \
     && mv /opt/tools/bin/proxy /opt/tools/bin/ligolo-proxy \
-    && mv /opt/tools/bin/agent /opt/tools/bin/ligolo-agent \
-    && go install github.com/projectdiscovery/subfinder/v2/cmd/subfinder@latest \
-    && go install github.com/projectdiscovery/dnsx/cmd/dnsx@latest \
-    && go install github.com/tomnomnom/assetfinder@latest \
-    && go install github.com/lc/gau/v2/cmd/gau@latest \
-    && go clean -cache -modcache
+    && mv /opt/tools/bin/agent /opt/tools/bin/ligolo-agent
 
-# Combined isolated Python tools via uv (Python 3.12 ensures prebuilt wheels incl. lxml)
-RUN uv tool install --python 3.12 arjun \
+# Combined isolated Python tools via uv (shared wheel/Python cache)
+RUN --mount=type=cache,id=aits-uv-cache,target=/root/.cache/uv,sharing=shared \
+    uv tool install --python 3.12 arjun \
     && uv tool install --python 3.12 dirsearch \
     && uv tool install --python 3.12 impacket \
     && uv tool install --python 3.12 certipy-ad \
@@ -115,5 +124,7 @@ RUN uv tool install --python 3.12 arjun \
     && uv tool install --python 3.12 adidnsdump \
     && uv tool install --python 3.12 sherlock-project \
     && uv tool install --python 3.12 holehe \
-    && uv tool install --python 3.12 shodan \
-    && uv cache clean
+    && uv tool install --python 3.12 shodan
+
+# Final single-layer AITS runtime overlay (no-op when AITS_OVERLAY_IMAGE=scratch; fast cache-hit stamp with aits/overlay)
+COPY --from=aits-overlay / /
