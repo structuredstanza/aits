@@ -23,7 +23,7 @@ BASE_IMAGE        ?= $(IMAGE_PREFIX)/base:$(IMAGE_TAG)
 endif
 
 .PHONY: help build build-mcp build-sentinel build-trace build-opsec build-oracle test test-tui test-mcp test-sentinel test-opsec test-studio test-e2e vet vet-tui vet-mcp vet-sentinel vet-opsec install uninstall install-codium package-bench release-local clean \
-        image-base image-web image-ad image-osint image-full rebuild-images rebuild-all \
+        image-base image-web image-ad image-osint image-full prune-images rebuild-images rebuild-all \
         lint-scripts lint-studio up down status
 
 help: ## Show available targets
@@ -121,44 +121,52 @@ clean: ## Remove build artifacts
 	rm -rf "$(BIN_DIR)" "$(CURDIR)/dist"
 	find "$(OPSEC_DIR)" -type d -name __pycache__ -exec rm -rf {} +
 
-image-base: ## Build aits/base image (set INSTALL_DESKTOP=true for XFCE+noVNC)
+image-base: ## Build aits/base image (set INSTALL_DESKTOP=true for XFCE+noVNC) and prune dangling layers
 	$(CONTAINER_RUNTIME) build \
 		--build-arg INSTALL_DESKTOP=$(INSTALL_DESKTOP) \
 		-t "$(IMAGE_PREFIX)/base:$(IMAGE_TAG)" \
 		-f "$(WORKSTATION_DIR)/images/base/Dockerfile" \
 		"$(CURDIR)"
+	$(CONTAINER_RUNTIME) image prune -f
 
-image-web: ## Build aits/web image layered on $(BASE_IMAGE)
+image-web: ## Build aits/web image layered on $(BASE_IMAGE) and prune dangling layers
 	$(CONTAINER_RUNTIME) build \
 		--build-arg BASE_IMAGE="$(BASE_IMAGE)" \
 		-t "$(IMAGE_PREFIX)/web:$(IMAGE_TAG)" \
 		-f "$(WORKSTATION_DIR)/images/web/Dockerfile" \
 		"$(WORKSTATION_DIR)/images/web"
+	$(CONTAINER_RUNTIME) image prune -f
 
-image-ad: ## Build aits/ad image layered on $(BASE_IMAGE)
+image-ad: ## Build aits/ad image layered on $(BASE_IMAGE) and prune dangling layers
 	$(CONTAINER_RUNTIME) build \
 		--build-arg BASE_IMAGE="$(BASE_IMAGE)" \
 		-t "$(IMAGE_PREFIX)/ad:$(IMAGE_TAG)" \
 		-f "$(WORKSTATION_DIR)/images/ad/Dockerfile" \
 		"$(WORKSTATION_DIR)/images/ad"
+	$(CONTAINER_RUNTIME) image prune -f
 
-image-osint: ## Build aits/osint image layered on $(BASE_IMAGE)
+image-osint: ## Build aits/osint image layered on $(BASE_IMAGE) and prune dangling layers
 	$(CONTAINER_RUNTIME) build \
 		--build-arg BASE_IMAGE="$(BASE_IMAGE)" \
 		-t "$(IMAGE_PREFIX)/osint:$(IMAGE_TAG)" \
 		-f "$(WORKSTATION_DIR)/images/osint/Dockerfile" \
 		"$(WORKSTATION_DIR)/images/osint"
+	$(CONTAINER_RUNTIME) image prune -f
 
-image-full: ## Build aits/full image layered on $(BASE_IMAGE)
+image-full: ## Build aits/full image layered on $(BASE_IMAGE) and prune dangling layers
 	$(CONTAINER_RUNTIME) build \
 		--build-arg BASE_IMAGE="$(BASE_IMAGE)" \
 		-t "$(IMAGE_PREFIX)/full:$(IMAGE_TAG)" \
 		-f "$(WORKSTATION_DIR)/images/full/Dockerfile" \
 		"$(WORKSTATION_DIR)/images/full"
+	$(CONTAINER_RUNTIME) image prune -f
 
-rebuild-images: image-base image-web image-ad image-osint image-full ## Rebuild base and all layered AITS Podman images
+prune-images: ## Remove dangling (<none>) container build images without touching tagged images
+	$(CONTAINER_RUNTIME) image prune -f
 
-rebuild-all: vet test build image-base ## Vet, test, rebuild all Go binaries, and rebuild local aits/base:latest image
+rebuild-images: image-base image-web image-ad image-osint image-full prune-images ## Rebuild base + all layered AITS images and prune dangling layers
+
+rebuild-all: vet test build image-base prune-images ## Vet, test, rebuild all Go binaries, rebuild aits/base:latest, and prune dangling layers
 
 lint-scripts: ## Validate shell scripts syntax with bash -n (and zsh -n if installed)
 	@set -euo pipefail; \
